@@ -1,0 +1,30 @@
+[package]
+name = "spinewriter"
+version = "0.1.0"
+description = "A fast EPUB code editor"
+edition = "2024"
+
+[lib]
+# The `_lib` suffix avoids a name clash between the lib and bin targets on Windows.
+name = "spinewriter_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+quick-xml = "0.42.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tauri = { version = "~2.12", features = [] }
+tauri-plugin-dialog = "2.8.4"
+uuid = { version = "1.29.3", features = ["v4"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+# Release profile tuned for size and startup. See https://tauri.app/concept/size/
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
