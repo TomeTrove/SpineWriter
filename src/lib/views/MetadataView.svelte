@@ -9,14 +9,16 @@
 
   let meta = $state<Metadata | null>(null);
   /** Authors and contributors as one list, each with a role. Split back into the fields on save. */
-  type Role = "aut" | "nrt" | "trl" | "ill";
-  type Person = { name: string; role: Role };
-  const ROLES: { code: Role; label: string }[] = [
-    { code: "aut", label: "Author" },
-    { code: "nrt", label: "Narrator" },
-    { code: "trl", label: "Translator" },
-    { code: "ill", label: "Illustrator" },
-  ];
+  type Person = { name: string; role: string };
+  /**
+   * The roles offered for a person: those in the settings. A role the book uses that the settings
+   * no longer list is still offered (under its own code), so the book's value is not lost.
+   */
+  function roleOptions(current: string): { code: string; label: string }[] {
+    const roles = settings.current.roles;
+    if (!current || roles.some((r) => r.code === current)) return roles;
+    return [...roles, { code: current, label: current }];
+  }
   let people = $state<Person[]>([]);
   let error = $state<string | null>(null);
   /** The book's cover: the path of its image in the working book. */
@@ -122,19 +124,15 @@
   function peopleFrom(m: Metadata): Person[] {
     return [
       ...m.creators.map((name): Person => ({ name, role: "aut" })),
-      ...m.narrators.map((name): Person => ({ name, role: "nrt" })),
-      ...m.translators.map((name): Person => ({ name, role: "trl" })),
-      ...m.artists.map((name): Person => ({ name, role: "ill" })),
+      ...m.contributors.map((c): Person => ({ name: c.name, role: c.role })),
     ];
   }
 
-  /** Writes the people list back into the four metadata fields, then saves. */
+  /** Writes the people list back into the metadata fields (authors apart from the rest), then saves. */
   function changePeople() {
     if (!meta) return;
     meta.creators = people.filter((p) => p.role === "aut").map((p) => p.name);
-    meta.narrators = people.filter((p) => p.role === "nrt").map((p) => p.name);
-    meta.translators = people.filter((p) => p.role === "trl").map((p) => p.name);
-    meta.artists = people.filter((p) => p.role === "ill").map((p) => p.name);
+    meta.contributors = people.filter((p) => p.role !== "aut").map((p) => ({ name: p.name, role: p.role }));
     commit();
   }
 
@@ -147,11 +145,11 @@
     changePeople();
   }
 
-  function addRow(list: string[]) {
-    list.push("");
+  function addSubject() {
+    meta!.subjects.push({ label: "", authority: "", term: "" });
   }
 
-  function removeRow(list: string[], index: number) {
+  function removeRow<T>(list: T[], index: number) {
     list.splice(index, 1);
     commit();
   }
@@ -193,7 +191,7 @@
         <div class="row">
           <input type="text" bind:value={person.name} onchange={changePeople} aria-label="Person {i + 1}" />
           <select bind:value={person.role} onchange={changePeople} aria-label="Role for person {i + 1}">
-            {#each ROLES as role (role.code)}
+            {#each roleOptions(person.role) as role (role.code)}
               <option value={role.code}>{role.label}</option>
             {/each}
           </select>
@@ -224,7 +222,7 @@
       {#each meta.subjects as _subject, i (i)}
         <div class="row">
           <SubjectInput
-            bind:value={meta.subjects[i]}
+            bind:subject={meta.subjects[i]}
             ariaLabel="Subject {i + 1}"
             taken={meta.subjects.filter((_, j) => j !== i)}
             onCommit={commit}
@@ -232,7 +230,7 @@
           <button type="button" onclick={() => removeRow(meta!.subjects, i)} aria-label="Remove subject">×</button>
         </div>
       {/each}
-      <button type="button" class="add" onclick={() => addRow(meta!.subjects)}>Add subject</button>
+      <button type="button" class="add" onclick={addSubject}>Add subject</button>
     </fieldset>
 
     <div class="two-up">
@@ -255,6 +253,11 @@
     <label>
       <span>Rights</span>
       <input type="text" bind:value={meta.rights} onchange={commit} />
+    </label>
+
+    <label>
+      <span>ISBN</span>
+      <input type="text" bind:value={meta.isbn} onchange={commit} placeholder="978-0-306-40615-7" />
     </label>
 
     <label>

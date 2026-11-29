@@ -24,6 +24,29 @@ export interface FormatOptions {
 /** Only the options that differ from the global ones need to be written. */
 export type Overrides = Partial<Record<LanguageId, Partial<FormatOptions>>>;
 
+/**
+ * A subject suggestion. `label` is the heading. `authority` names the scheme it comes from (for
+ * example "BISAC") and `term` is its code in that scheme. A term is only kept with an authority,
+ * as EPUB 3 §5.5.3.2.5 requires.
+ */
+export interface SubjectEntry {
+  label: string;
+  authority?: string;
+  term?: string;
+}
+
+/** A contributor role: its MARC relator code (three lowercase letters) and the label shown for it. */
+export interface RoleEntry {
+  code: string;
+  label: string;
+}
+
+/** Values pre-filled when a new book is created. */
+export interface NewBookDefaults {
+  language: string;
+  rights: string;
+}
+
 /** The subjects offered as suggestions in the Metadata tab when the settings file has none. */
 export const DEFAULT_SUBJECTS: readonly string[] = [
   "Fiction",
@@ -44,7 +67,6 @@ export const DEFAULT_SUBJECTS: readonly string[] = [
   "Cooking",
   "Travel",
   "Nature",
-  "Art & design",
   "Music",
   "Poetry",
   "Drama",
@@ -56,18 +78,35 @@ export const DEFAULT_SUBJECTS: readonly string[] = [
   "Horror",
   "Thriller",
   "Historical fiction",
-  "Children’s",
-  "Young adult",
   "Reference",
   "Humour",
 ];
+
+/** Subject schemes offered when naming a subject's authority. Any scheme (even a URL) can be typed. */
+export const DEFAULT_SUBJECT_SCHEMES: readonly string[] = ["BISAC", "Thema"];
+
+/** The contributor roles offered in the Metadata tab. Authors are always first. */
+export const DEFAULT_ROLES: readonly RoleEntry[] = [
+  { code: "aut", label: "Author" },
+  { code: "nrt", label: "Narrator" },
+  { code: "trl", label: "Translator" },
+  { code: "ill", label: "Illustrator" },
+  { code: "edt", label: "Editor" },
+];
+
+export const DEFAULT_NEW_BOOK: NewBookDefaults = { language: "en", rights: "" };
 
 export interface Settings {
   version: 1;
   format: FormatOptions;
   overrides: Overrides;
   /** Subject suggestions for the Metadata tab. Any subject can still be typed. */
-  subjects: string[];
+  subjects: SubjectEntry[];
+  /** Scheme names offered for a subject's authority. */
+  subjectSchemes: string[];
+  /** Contributor roles offered for people in the Metadata tab. */
+  roles: RoleEntry[];
+  newBook: NewBookDefaults;
 }
 
 export const DEFAULT_FORMAT: FormatOptions = {
@@ -86,31 +125,183 @@ export const DEFAULT_FORMAT: FormatOptions = {
   insertFinalNewline: true,
 };
 
+/**
+ * The top-level BISAC categories (BISG, 2025 edition), each with its top-level code. They are
+ * suggested with the scheme "BISAC".
+ */
+export const BISAC_DEFAULTS: readonly { label: string; term: string }[] = [
+  { label: "Fiction", term: "FIC000000" },
+  { label: "Biography & Autobiography", term: "BIO000000" },
+  { label: "History", term: "HIS000000" },
+  { label: "Business & Economics", term: "BUS000000" },
+  { label: "Cooking", term: "CKB000000" },
+  { label: "Computers", term: "COM000000" },
+  { label: "Health & Fitness", term: "HEA000000" },
+  { label: "Juvenile Fiction", term: "JUV000000" },
+  { label: "Juvenile Nonfiction", term: "JNF000000" },
+  { label: "Young Adult Fiction", term: "YAF000000" },
+  { label: "Young Adult Nonfiction", term: "YAN000000" },
+  { label: "Science", term: "SCI000000" },
+  { label: "Mathematics", term: "MAT000000" },
+  { label: "Medical", term: "MED000000" },
+  { label: "Philosophy", term: "PHI000000" },
+  { label: "Psychology", term: "PSY000000" },
+  { label: "Religion", term: "REL000000" },
+  { label: "Self-Help", term: "SEL000000" },
+  { label: "Poetry", term: "POE000000" },
+  { label: "Drama", term: "DRA000000" },
+  { label: "Literary Criticism", term: "LIT000000" },
+  { label: "Education", term: "EDU000000" },
+  { label: "Travel", term: "TRV000000" },
+  { label: "Nature", term: "NAT000000" },
+  { label: "Art", term: "ART000000" },
+];
+
+/**
+ * Thema (EDItEUR, version 1.7) codes for headings that have no BISAC category. Checked against
+ * the Thema section pages.
+ */
+export const THEMA_DEFAULTS: readonly { label: string; term: string }[] = [
+  { label: "Technology", term: "TB" },
+  { label: "Politics & society", term: "JP" },
+  { label: "Music", term: "AV" },
+  { label: "Religion & spirituality", term: "QR" },
+  { label: "Fantasy", term: "FM" },
+  { label: "Science fiction", term: "FL" },
+  { label: "Mystery & crime", term: "FF" },
+  { label: "Romance", term: "FR" },
+  { label: "Horror", term: "FK" },
+  { label: "Thriller", term: "FH" },
+  { label: "Historical fiction", term: "FV" },
+  { label: "Reference", term: "GB" },
+  { label: "Humour", term: "FU" },
+];
+
+/**
+ * The built-in suggestions in one sorted list, with each heading once. A heading that is a BISAC
+ * category keeps its BISAC code; otherwise a heading that has a Thema code keeps that. Other
+ * headings stay plain.
+ */
+export function defaultSubjects(): SubjectEntry[] {
+  const bisac = new Set(BISAC_DEFAULTS.map((s) => s.label.toLowerCase()));
+  const thema = THEMA_DEFAULTS.filter((s) => !bisac.has(s.label.toLowerCase()));
+  const coded = new Set([...bisac, ...thema.map((s) => s.label.toLowerCase())]);
+  const plain: SubjectEntry[] = DEFAULT_SUBJECTS.filter((label) => !coded.has(label.toLowerCase())).map((label) => ({ label }));
+  const bisacEntries: SubjectEntry[] = BISAC_DEFAULTS.map(({ label, term }) => ({ label, authority: "BISAC", term }));
+  const themaEntries: SubjectEntry[] = thema.map(({ label, term }) => ({ label, authority: "Thema", term }));
+  return [...plain, ...bisacEntries, ...themaEntries].sort((a, b) => a.label.localeCompare(b.label));
+}
+
 export const DEFAULTS: Settings = {
   version: 1,
   format: { ...DEFAULT_FORMAT },
   overrides: {},
-  subjects: [...DEFAULT_SUBJECTS],
+  subjects: defaultSubjects(),
+  subjectSchemes: [...DEFAULT_SUBJECT_SCHEMES],
+  roles: DEFAULT_ROLES.map((r) => ({ ...r })),
+  newBook: { ...DEFAULT_NEW_BOOK },
 };
 
+/** A trimmed text value, or undefined when it is not text or is blank. */
+function cleanText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/** Identity used to drop repeats. Case counts only when a scheme gives the heading its meaning. */
+function subjectKey(s: SubjectEntry): string {
+  const label = s.authority ? s.label : s.label.toLowerCase();
+  return JSON.stringify([label, s.authority ?? "", s.term ?? ""]);
+}
+
+/** One subject from a string (a heading) or an object. Returns null when it has no heading. */
+function readSubject(item: unknown): SubjectEntry | null {
+  if (typeof item === "string") {
+    const label = cleanText(item);
+    return label ? { label } : null;
+  }
+  if (typeof item !== "object" || item === null) return null;
+  const raw = item as Record<string, unknown>;
+  const label = cleanText(raw.label);
+  if (!label) return null;
+  const authority = cleanText(raw.authority);
+  // A term is only meaningful within a scheme (EPUB 3 §5.5.3.2.5), so it is dropped without one.
+  const term = authority ? cleanText(raw.term) : undefined;
+  const entry: SubjectEntry = { label };
+  if (authority) entry.authority = authority;
+  if (term) entry.term = term;
+  return entry;
+}
+
 /**
- * The subject suggestions from a parsed file: text entries, trimmed, without blanks or repeats
- * (case ignored). A value that is not a list gives the defaults; an empty list is kept, so
- * suggestions can be turned off.
+ * The subject suggestions from a parsed file: trimmed, without blanks or repeats. A value that
+ * is not a list gives the defaults; an empty list is kept, so suggestions can be turned off.
  */
-function readSubjects(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [...DEFAULT_SUBJECTS];
+function readSubjects(raw: unknown): SubjectEntry[] {
+  if (!Array.isArray(raw)) return defaultSubjects();
   const seen = new Set<string>();
-  const subjects: string[] = [];
+  const subjects: SubjectEntry[] = [];
   for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const subject = item.trim();
-    const key = subject.toLowerCase();
-    if (subject === "" || seen.has(key)) continue;
+    const entry = readSubject(item);
+    if (!entry) continue;
+    const key = subjectKey(entry);
+    if (seen.has(key)) continue;
     seen.add(key);
-    subjects.push(subject);
+    subjects.push(entry);
   }
   return subjects;
+}
+
+/** Scheme names: trimmed text, without blanks or repeats (case ignored). */
+function readSchemes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_SUBJECT_SCHEMES];
+  const seen = new Set<string>();
+  const schemes: string[] = [];
+  for (const item of raw) {
+    const scheme = cleanText(item);
+    if (!scheme || seen.has(scheme.toLowerCase())) continue;
+    seen.add(scheme.toLowerCase());
+    schemes.push(scheme);
+  }
+  return schemes;
+}
+
+const ROLE_CODE = /^[a-z]{3}$/;
+
+/**
+ * The contributor roles from a parsed file. A code must be three lowercase letters and be
+ * unique, and a label must be text. Authors ("aut") are always present and come first.
+ */
+function readRoles(raw: unknown): RoleEntry[] {
+  if (!Array.isArray(raw)) return DEFAULT_ROLES.map((r) => ({ ...r }));
+  const seen = new Set<string>();
+  const roles: RoleEntry[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const code = typeof (item as Record<string, unknown>).code === "string" ? ((item as Record<string, unknown>).code as string).trim() : "";
+    const label = cleanText((item as Record<string, unknown>).label);
+    if (!ROLE_CODE.test(code) || !label || seen.has(code)) continue;
+    seen.add(code);
+    roles.push({ code, label });
+  }
+  const author = roles.findIndex((r) => r.code === "aut");
+  if (author < 0) roles.unshift({ code: "aut", label: "Author" });
+  else if (author > 0) roles.unshift(...roles.splice(author, 1));
+  return roles;
+}
+
+/** A language tag such as "en" or "en-GB". */
+const LANGUAGE_TAG = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/;
+
+function readNewBook(raw: unknown): NewBookDefaults {
+  const out: NewBookDefaults = { ...DEFAULT_NEW_BOOK };
+  if (typeof raw !== "object" || raw === null) return out;
+  const r = raw as Record<string, unknown>;
+  const language = cleanText(r.language);
+  if (language && LANGUAGE_TAG.test(language)) out.language = language;
+  if (typeof r.rights === "string") out.rights = r.rights.trim();
+  return out;
 }
 
 /** The type each option must have, so a bad value in the file falls back to its default. */
@@ -166,6 +357,24 @@ export function fromJson(parsed: unknown): Settings {
       }
     }
   }
-  return { version: 1, format, overrides, subjects: readSubjects(root.subjects) };
+  return {
+    version: 1,
+    format,
+    overrides,
+    subjects: readSubjects(root.subjects),
+    subjectSchemes: readSchemes(root.subjectSchemes),
+    roles: readRoles(root.roles),
+    newBook: readNewBook(root.newBook),
+  };
 }
 
+/**
+ * The settings as written to settings.json. A subject with no scheme is written as its plain
+ * heading, so a file that people edit by hand stays short.
+ */
+export function toJson(s: Settings): Record<string, unknown> {
+  return {
+    ...s,
+    subjects: s.subjects.map((subject) => (subject.authority || subject.term ? subject : subject.label)),
+  };
+}

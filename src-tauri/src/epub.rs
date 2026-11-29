@@ -558,9 +558,18 @@ const CONTAINER_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 const STYLE_CSS: &str = "body {\n  font-family: serif;\n  line-height: 1.5;\n  margin: 5%;\n}\n";
 
-/// Creates a new, valid EPUB 3 book with one empty chapter at `dest`.
-pub fn create(dest: &Path, title: &str) -> Result<(), String> {
+/// Creates a new, valid EPUB 3 book with one empty chapter at `dest`. `language` (a language tag,
+/// "en" when blank) and `rights` (left out when blank) are the defaults from the settings.
+pub fn create(dest: &Path, title: &str, language: &str, rights: &str) -> Result<(), String> {
     let title = xml_escape(title);
+    let language = match language.trim() {
+        "" => "en".to_string(),
+        tag => xml_escape(tag),
+    };
+    let rights_line = match rights.trim() {
+        "" => String::new(),
+        text => format!("\n    <dc:rights>{}</dc:rights>", xml_escape(text)),
+    };
     let identifier = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let modified = iso_utc_now();
 
@@ -570,7 +579,7 @@ pub fn create(dest: &Path, title: &str) -> Result<(), String> {
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="book-id">{identifier}</dc:identifier>
     <dc:title>{title}</dc:title>
-    <dc:language>en</dc:language>
+    <dc:language>{language}</dc:language>{rights_line}
     <meta property="dcterms:modified">{modified}</meta>
   </metadata>
   <manifest>
@@ -997,17 +1006,18 @@ pub struct Metadata {
     pub publisher: String,
     pub description: String,
     pub date: String,
-    pub subjects: Vec<String>,
+    /// Subjects, each with its scheme and code when it has them (see `subjects`).
+    pub subjects: Vec<crate::subjects::Subject>,
     pub rights: String,
     /// Series name and position, kept in the package file by `people`.
     pub series: String,
     pub series_index: String,
-    pub narrators: Vec<String>,
-    pub translators: Vec<String>,
-    /// Illustrators (MARC role "ill").
-    pub artists: Vec<String>,
+    /// People with a role other than author: narrators, translators, illustrators, editors, ….
+    pub contributors: Vec<crate::people::Contributor>,
     /// Read from the OPF, never written by `apply_metadata`.
     pub identifier: String,
+    /// The ISBN as 10 or 13 characters (no hyphens); empty when the book has none.
+    pub isbn: String,
 }
 
 impl Metadata {
@@ -1027,27 +1037,30 @@ impl Metadata {
             publisher: clean(&self.publisher),
             description: clean(&self.description),
             date: clean(&self.date),
-            subjects: clean_list(&self.subjects),
+            subjects: self.subjects.iter().filter_map(|s| s.cleaned()).collect(),
             rights: clean(&self.rights),
             series: clean(&self.series),
             series_index: clean(&self.series_index),
-            narrators: clean_list(&self.narrators),
-            translators: clean_list(&self.translators),
-            artists: clean_list(&self.artists),
+            contributors: self
+                .contributors
+                .iter()
+                .map(|c| crate::people::Contributor { name: clean(&c.name), role: clean(&c.role) })
+                .filter(|c| !c.name.is_empty() && !c.role.is_empty())
+                .collect(),
             identifier: String::new(),
+            isbn: crate::identifiers::normalize(&self.isbn),
         }
     }
 }
 
 /// Dublin Core element local names that `apply_metadata` writes, in output order.
-const FIELD_ORDER: [&str; 8] = [
+const FIELD_ORDER: [&str; 7] = [
     "title",
     "creator",
     "language",
     "publisher",
     "description",
     "date",
-    "subject",
     "rights",
 ];
 
@@ -1111,14 +1124,7 @@ pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
                 "publisher" => m.publisher = read_value(&mut reader, &e)?,
                 "description" => m.description = read_value(&mut reader, &e)?,
                 "date" => m.date = read_value(&mut reader, &e)?,
-                "subject" => m.subjects.push(read_value(&mut reader, &e)?),
                 "rights" => m.rights = read_value(&mut reader, &e)?,
-                "identifier" => {
-                    let v = read_value(&mut reader, &e)?;
-                    if m.identifier.is_empty() {
-                        m.identifier = v;
-                    }
-                }
                 _ => depth += 1,
             },
             Event::Start(_) if in_meta => depth += 1,
@@ -1127,12 +1133,14 @@ pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
         }
     }
 
+    m.subjects = crate::subjects::read(opf)?;
+    let ids = crate::identifiers::read(opf)?;
+    m.identifier = ids.book_id;
+    m.isbn = ids.isbn;
     let people = crate::people::read(opf)?;
     m.series = people.series;
     m.series_index = people.series_index;
-    m.narrators = people.narrators;
-    m.translators = people.translators;
-    m.artists = people.artists;
+    m.contributors = people.contributors;
     Ok(m)
 }
 
@@ -1178,6 +1186,9 @@ fn single(value: &str) -> VecDeque<String> {
 /// changed, the input is returned as-is.
 pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
     let wanted = m.writable();
+    if !wanted.isbn.is_empty() && !crate::identifiers::is_valid_isbn(&wanted.isbn) {
+        return Err(format!("\"{}\" is not a valid ISBN. Check the digits (ISBN-10 or ISBN-13).", m.isbn.trim()));
+    }
     if parse_metadata(opf)?.writable() == wanted {
         return Ok(opf.to_string());
     }
@@ -1203,7 +1214,6 @@ pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
     queues.insert("publisher", single(&wanted.publisher));
     queues.insert("description", single(&wanted.description));
     queues.insert("date", single(&wanted.date));
-    queues.insert("subject", wanted.subjects.iter().cloned().collect());
     queues.insert("rights", single(&wanted.rights));
 
     let mut out: Vec<Event<'static>> = Vec::with_capacity(events.len());
@@ -1299,11 +1309,11 @@ pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
     let people = crate::people::People {
         series: wanted.series.clone(),
         series_index: wanted.series_index.clone(),
-        narrators: wanted.narrators.clone(),
-        translators: wanted.translators.clone(),
-        artists: wanted.artists.clone(),
+        contributors: wanted.contributors.clone(),
     };
-    crate::people::write(&text, &people)
+    let text = crate::people::write(&text, &people)?;
+    let text = crate::subjects::write(&text, &wanted.subjects)?;
+    crate::identifiers::write(&text, &wanted.isbn)
 }
 
 #[cfg(test)]
@@ -1485,7 +1495,7 @@ mod tests {
         let dir = temp_dir("create");
         let path = dir.join("New Book.epub");
 
-        create(&path, "Tom & Jerry <Vol. 1>").unwrap();
+        create(&path, "Tom & Jerry <Vol. 1>", "", "").unwrap();
         let book = open(&path).unwrap();
 
         assert_eq!(book.title, "Tom & Jerry <Vol. 1>");
@@ -1499,6 +1509,24 @@ mod tests {
         drop(first);
 
         assert!(!tmp_path(&path).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_books_take_the_language_and_rights_given() {
+        let dir = temp_dir("create-defaults");
+        let path = dir.join("Defaults.epub");
+
+        create(&path, "Book", "fr-CA", "CC BY 4.0 & more").unwrap();
+        let back = parse_metadata(&read_text(&path, "OEBPS/content.opf").unwrap()).unwrap();
+        assert_eq!(back.language, "fr-CA");
+        assert_eq!(back.rights, "CC BY 4.0 & more");
+
+        // Blank rights are left out, and a blank language falls back to English.
+        create(&path, "Book", "  ", " ").unwrap();
+        let back = parse_metadata(&read_text(&path, "OEBPS/content.opf").unwrap()).unwrap();
+        assert_eq!(back.language, "en");
+        assert_eq!(back.rights, "");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1671,7 +1699,7 @@ mod tests {
         assert_eq!(m.title, "Old Title");
         assert_eq!(m.creators, vec!["Ann Author", "Bob Writer"]);
         assert_eq!(m.language, "en");
-        assert_eq!(m.subjects, vec!["Fiction"]);
+        assert_eq!(m.subjects, vec![crate::subjects::Subject { label: "Fiction".into(), ..Default::default() }]);
         assert_eq!(m.description, "Old description.");
         assert_eq!(m.rights, "All rights reserved");
         assert_eq!(m.identifier, "urn:uuid:1234");
@@ -1694,7 +1722,7 @@ mod tests {
         assert_eq!(back.creators, vec!["Ann Author", "Cy Third"]);
         assert_eq!(back.publisher, "Acme Press");
         assert_eq!(back.description, "");
-        assert_eq!(back.subjects, vec!["Fiction"]);
+        assert_eq!(back.subjects, vec![crate::subjects::Subject { label: "Fiction".into(), ..Default::default() }]);
         assert_eq!(back.identifier, "urn:uuid:1234");
 
         assert!(out.contains(r#"id="c1""#));
@@ -1720,17 +1748,19 @@ mod tests {
         m.title = "Book".into();
         m.series = "The Lantern Saga".into();
         m.series_index = "2".into();
-        m.narrators = vec!["Nora Voice".into()];
-        m.translators = vec!["Tom Words".into()];
-        m.artists = vec!["Ida Ink".into()];
+        let person = |name: &str, role: &str| crate::people::Contributor { name: name.into(), role: role.into() };
+        m.contributors = vec![
+            person("Nora Voice", "nrt"),
+            person("Tom Words", "trl"),
+            person("Ida Ink", "ill"),
+            person("Eve Editor", "edt"),
+        ];
         let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title></metadata></package>";
         let written = apply_metadata(opf, &m).unwrap();
         let back = parse_metadata(&written).unwrap();
         assert_eq!(back.series, "The Lantern Saga");
         assert_eq!(back.series_index, "2");
-        assert_eq!(back.narrators, vec!["Nora Voice"]);
-        assert_eq!(back.translators, vec!["Tom Words"]);
-        assert_eq!(back.artists, vec!["Ida Ink"]);
+        assert_eq!(back.contributors, m.contributors, "every role round-trips, in order");
         // A second write with the same values changes nothing.
         assert_eq!(apply_metadata(&written, &m).unwrap(), written);
     }
@@ -1739,11 +1769,12 @@ mod tests {
     fn other_contributors_are_kept_when_people_are_rewritten() {
         let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">            <dc:title>Book</dc:title>            <dc:contributor id=\"ed\">Eve Editor</dc:contributor>            <meta refines=\"#ed\" property=\"role\" scheme=\"marc:relators\">edt</meta>            <dc:contributor id=\"old\">Old Narrator</dc:contributor>            <meta refines=\"#old\" property=\"role\" scheme=\"marc:relators\">nrt</meta>            </metadata></package>";
         let mut m = parse_metadata(opf).unwrap();
-        assert_eq!(m.narrators, vec!["Old Narrator"]);
-        m.narrators = vec!["New Narrator".into()];
+        assert!(m.contributors.iter().any(|c| c.name == "Old Narrator" && c.role == "nrt"));
+        m.contributors.retain(|c| c.role != "nrt");
+        m.contributors.push(crate::people::Contributor { name: "New Narrator".into(), role: "nrt".into() });
         let written = apply_metadata(opf, &m).unwrap();
         let back = parse_metadata(&written).unwrap();
-        assert_eq!(back.narrators, vec!["New Narrator"]);
+        assert!(back.contributors.iter().any(|c| c.name == "New Narrator" && c.role == "nrt"));
         assert!(written.contains("Eve Editor"), "the editor credit is kept");
         assert!(!written.contains("Old Narrator"), "the replaced narrator is gone");
     }

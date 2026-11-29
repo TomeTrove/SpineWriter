@@ -2,10 +2,12 @@
   import { ui, type SettingsPage } from "../ui.svelte";
   import FormattingSettings from "./settings/FormattingSettings.svelte";
   import GeneralSettings from "./settings/GeneralSettings.svelte";
+  import MetadataSettings from "./settings/MetadataSettings.svelte";
 
   const PAGES: { id: SettingsPage; label: string }[] = [
     { id: "general", label: "General" },
     { id: "formatting", label: "Formatting" },
+    { id: "metadata", label: "Metadata" },
   ];
 </script>
 
@@ -24,6 +26,8 @@
   <div class="page">
     {#if ui.settingsPage === "formatting"}
       <FormattingSettings />
+    {:else if ui.settingsPage === "metadata"}
+      <MetadataSettings />
     {:else}
       <GeneralSettings />
     {/if}

@@ -16,7 +16,7 @@ function loadView(): View {
 }
 
 /** The pages of the Settings tab. The page shown is kept while the app runs. */
-export type SettingsPage = "general" | "formatting";
+export type SettingsPage = "general" | "formatting" | "metadata";
 
 class Ui {
   view = $state<View>(loadView());

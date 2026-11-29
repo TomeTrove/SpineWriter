@@ -2,9 +2,21 @@
   import { onMount } from "svelte";
   import { api } from "../../api";
   import { notify } from "../../notify.svelte";
+  import { settings } from "../../settings.svelte";
 
   let folder = $state("");
   let error = $state<string | null>(null);
+  let settingsError = $state<string | null>(null);
+
+  /** Opens settings.json's folder in the file manager with the file selected. */
+  async function revealSettings(): Promise<void> {
+    try {
+      await api.revealSettings();
+      settingsError = null;
+    } catch (e) {
+      settingsError = String(e);
+    }
+  }
 
   onMount(async () => {
     try {
@@ -48,6 +60,23 @@
     </div>
     {#if error}
       <p class="error" role="alert">{error}</p>
+    {/if}
+  </section>
+
+  <section>
+    <h3>Settings file</h3>
+    <p class="hint">
+      Formatting and other settings are kept in settings.json. Open its folder to back it up, share it, or edit it in any editor.
+    </p>
+    <div class="folder">
+      <span class="label">File</span>
+      <code title={settings.path}>{settings.path || "…"}</code>
+    </div>
+    <div class="actions">
+      <button type="button" onclick={revealSettings} disabled={!settings.path}>Show in file explorer</button>
+    </div>
+    {#if settingsError}
+      <p class="error" role="alert">{settingsError}</p>
     {/if}
   </section>
 </div>

@@ -7,10 +7,21 @@ The Metadata tab edits the book's Dublin Core fields. Each change is written int
 ## Fields
 
 - **Title**, **Language** and **Publication date**
-- **Authors and contributors** is one list. Each row has a name and a role: Author, Narrator (audiobook reader), Translator or Illustrator. Add or remove rows as you need. Authors are listed first in the book.
+- **Authors and contributors** is one list. Each row has a name and a role. Authors come first in the book. Other roles are narrator (audiobook reader), translator, illustrator, editor and any other role you add in [Settings](#settings). Add or remove rows as you need.
 - **Publisher**, **Subjects**, **Description** and **Rights**
 - **Series** and **Number in series** (for example 2 or 1.5) record the book's place in a series.
-- **Identifier** is shown for reference and cannot be changed here.
+- **ISBN** is the book's ISBN-10 or ISBN-13. Hyphens and spaces are fine. The check digit is verified before the book is saved, and a wrong one shows an error. The ISBN is stored as a second identifier, marked as an ISBN the way EPUB 3 specifies. Clear the field to remove it.
+- **Identifier** is the book's own identifier, shown for reference, and cannot be changed here.
+
+## Subjects
+
+Each subject row has three parts:
+
+- **Heading**: the subject itself, for example "FICTION / Occult & Supernatural". Type any heading, or pick a suggestion from the list.
+- **Scheme**: the classification it comes from, such as BISAC. Leave it empty for a plain subject. A scheme can also be a web address.
+- **Code**: the code for the heading within that scheme, such as `FIC024000`. This box is only available once a scheme is set, because a code means nothing without one.
+
+Picking a suggestion that has a scheme fills in all three parts. The scheme and code are written to the package file the way EPUB 3 specifies, so other readers and libraries can use them.
 
 ## Cover
 
@@ -19,4 +30,15 @@ The cover appears at the top of the tab.
 - **Add cover…** or **Change cover…** chooses an image (jpg, png, gif, webp or svg). The image is copied into the book's `images` folder when you save, and the package file marks it as the cover, for both EPUB 3 and EPUB 2 readers.
 - **Remove cover** clears the cover mark. The image stays in the book as an ordinary file.
 
-A new cover shows "New cover. It appears here after you save" until the book is saved, because the preview comes from the saved book.
+The preview shows the chosen image straight away, before you save.
+
+## Settings
+
+Settings > **Metadata** holds the choices the Metadata tab offers. They are saved in `settings.json`, next to the formatting settings.
+
+- **Subject suggestions**: the headings offered as you type a subject, each with an optional scheme and code. Use **Reset to built-in list** to go back to the defaults. Clear a suggestion's heading to remove it.
+- **Subject schemes**: the schemes offered in the Scheme box.
+- **Contributor roles**: each role is a MARC relator code (three lowercase letters, such as `edt` for editor) and a label. Authors cannot be removed. A book that uses a role no longer in this list still shows it, so nothing is lost.
+- **New book**: the language and rights text filled in when you create a book. Leave rights empty to add none.
+
+To back up or share these choices, open the file from Settings > General with **Show in file explorer**.

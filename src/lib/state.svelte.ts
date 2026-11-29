@@ -5,6 +5,7 @@ import { notify } from "./notify.svelte";
 import { baseName, isEditable, isEpubPath, isMediaPath, isReadOnly } from "./util";
 import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
+import { settings } from "./settings.svelte";
 import { reader } from "./reader.svelte";
 import { addItem, manifestIds, removeItem, setCover, spinePaths } from "./files/opf";
 import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
@@ -178,7 +179,8 @@ class Store {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const dest = await save({ filters: [EPUB_FILTER], defaultPath: "Untitled.epub" });
     if (!dest) return;
-    const book = await api.createEpub(dest);
+    const { language, rights } = settings.current.newBook;
+    const book = await api.createEpub(dest, language, rights);
     this.adopt(book);
     notify.success(`Created ${baseName(book.path)}`);
   }

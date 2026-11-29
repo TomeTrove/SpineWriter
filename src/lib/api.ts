@@ -46,6 +46,19 @@ export interface Par {
   end_ms: number;
 }
 
+/** A person with a role: `role` is a MARC relator code such as "nrt". */
+export interface Contributor {
+  name: string;
+  role: string;
+}
+
+/** A subject of the book. `authority` and `term` are empty when it has no scheme (see subjects.rs). */
+export interface Subject {
+  label: string;
+  authority: string;
+  term: string;
+}
+
 /** Dublin Core fields of the book, as edited in the Metadata tab. */
 export interface Metadata {
   title: string;
@@ -54,17 +67,17 @@ export interface Metadata {
   publisher: string;
   description: string;
   date: string;
-  subjects: string[];
+  subjects: Subject[];
   rights: string;
   /** Series name and position (the book's collection). */
   series: string;
   series_index: string;
-  narrators: string[];
-  translators: string[];
-  /** Illustrators. */
-  artists: string[];
+  /** People with a role other than author (narrator, translator, illustrator, editor, …). */
+  contributors: Contributor[];
   /** Read-only: shown in the form but never written. */
   identifier: string;
+  /** ISBN-10 or ISBN-13 digits, with or without hyphens. Empty when the book has none. */
+  isbn: string;
 }
 
 /** Where a file of the saved book gets its bytes from (see `Source` in epub.rs). */
@@ -122,7 +135,8 @@ export const api = {
   openEpub: (path: string) => invoke<BookInfo>("open_epub", { path }),
 
   /** Creates a new book at `dest` (title from the file name) and returns it opened. */
-  createEpub: (dest: string) => invoke<BookInfo>("create_epub", { dest }),
+  createEpub: (dest: string, language: string, rights: string) =>
+    invoke<BookInfo>("create_epub", { dest, language, rights }),
 
   readText: (name: string) => invoke<string>("read_text", { name }),
 
@@ -186,4 +200,7 @@ export const api = {
   writeSettings: (json: string) => invoke<void>("write_settings", { json }),
 
   settingsPath: () => invoke<string>("settings_path"),
+
+  /** Opens settings.json's folder in the file manager, with the file selected. */
+  revealSettings: () => invoke<void>("reveal_settings"),
 };

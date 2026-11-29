@@ -1,4 +1,5 @@
 mod epub;
+mod identifiers;
 mod people;
 mod media;
 mod range;
@@ -7,6 +8,7 @@ mod recent;
 mod scripts;
 mod settings;
 mod smil;
+mod subjects;
 mod unpack;
 
 use unpack::UnpackCache;
@@ -500,10 +502,13 @@ async fn open_audio(
     Ok(info)
 }
 
-/// Creates a new book at `dest` (title taken from the file name) and opens it.
+/// Creates a new book at `dest` (title taken from the file name) and opens it. `language` and
+/// `rights` are the new-book defaults from the settings.
 #[tauri::command]
 async fn create_epub(
     dest: String,
+    language: String,
+    rights: String,
     app: AppHandle,
     state: State<'_, BookState>,
 ) -> Result<epub::BookInfo, String> {
@@ -515,7 +520,7 @@ async fn create_epub(
     let info = blocking({
         let p = p.clone();
         move || {
-            epub::create(&p, &title)?;
+            epub::create(&p, &title, &language, &rights)?;
             epub::open(&p)
         }
     })
@@ -770,7 +775,8 @@ pub fn run() {
             scripts::export_file,
             settings::read_settings,
             settings::write_settings,
-            settings::settings_path
+            settings::settings_path,
+            settings::reveal_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

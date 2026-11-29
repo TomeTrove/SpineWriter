@@ -1,7 +1,7 @@
 // The formatter settings. They live in settings.json in the app data folder, so they can be
 // backed up or shared. A file that is not valid JSON never replaces the last good settings.
 import { api } from "./api";
-import { DEFAULTS, DEFAULT_FORMAT, fromJson, type FormatOptions, type LanguageId, type Overrides, type Settings } from "./format/options.ts";
+import { DEFAULTS, DEFAULT_FORMAT, fromJson, toJson, type FormatOptions, type LanguageId, type Overrides, type Settings } from "./format/options.ts";
 
 export { DEFAULTS, DEFAULT_FORMAT, LANGUAGES, fromJson } from "./format/options.ts";
 export type { FormatOptions, LanguageId, Overrides, Settings } from "./format/options.ts";
@@ -52,7 +52,7 @@ class SettingsStore {
 
   async save(): Promise<void> {
     try {
-      await api.writeSettings(JSON.stringify($state.snapshot(this.current), null, 2));
+      await api.writeSettings(JSON.stringify(toJson($state.snapshot(this.current)), null, 2));
       this.problem = null;
     } catch (e) {
       this.problem = `Could not save settings: ${e}`;

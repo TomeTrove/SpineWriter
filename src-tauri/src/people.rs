@@ -1,9 +1,10 @@
-//! Narrators, translators, artists (illustrators) and the series of a book. They live in the
-//! package file as contributors with a role, and as `meta` elements, which the Dublin Core
-//! fields in `epub.rs` do not cover.
+//! Contributors with a role (narrators, translators, illustrators, editors, and any other MARC
+//! relator) and the series of a book. They live in the package file as `dc:contributor` elements
+//! with a `role` refinement, and as `meta` elements, which the Dublin Core fields in `epub.rs` do
+//! not cover.
 //!
-//! Only the elements this module manages are replaced when a book is written. Other contributors
-//! (an editor, say) and every other element are left as they are.
+//! Only the elements this module manages are replaced when a book is written. Contributors with
+//! no role (and every other element) are left as they are.
 
 use std::collections::HashSet;
 
@@ -13,34 +14,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::epub::{attr, dc_prefix, xml_escape};
 
-/// MARC relator codes for the roles this module manages.
-const NARRATOR: &str = "nrt";
-const TRANSLATOR: &str = "trl";
-const ILLUSTRATOR: &str = "ill";
+/// A person with a role: `role` is a MARC relator code such as "nrt".
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Contributor {
+    pub name: String,
+    pub role: String,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct People {
     pub series: String,
     /// The position in the series, as text (for example "2" or "1.5").
     pub series_index: String,
-    pub narrators: Vec<String>,
-    pub translators: Vec<String>,
-    pub artists: Vec<String>,
+    pub contributors: Vec<Contributor>,
 }
 
-/// One direct child of `<metadata>`: its local name, attributes, and text.
-struct Item {
-    name: String,
+/// One direct child of `<metadata>`: its local name, attributes, and text. The text is not
+/// trimmed, so callers trim it (or collapse it) themselves.
+pub(crate) struct Item {
+    pub(crate) name: String,
     attrs: Vec<(String, String)>,
-    text: String,
+    pub(crate) text: String,
 }
 
 impl Item {
-    fn get(&self, key: &str) -> Option<&str> {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
-    fn is_meta(&self, property: &str) -> bool {
+    pub(crate) fn is_meta(&self, property: &str) -> bool {
         self.name == "meta" && self.get("property") == Some(property)
     }
 }
@@ -50,9 +52,10 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 }
 
 /// The direct children of `<metadata>` in document order.
-fn items(opf: &str) -> Result<Vec<Item>, String> {
+pub(crate) fn items(opf: &str) -> Result<Vec<Item>, String> {
     let mut reader = Reader::from_str(opf);
-    reader.config_mut().trim_text(true);
+    // Text is kept whole: with trimming on, the spaces around an entity such as `&amp;` are lost.
+    reader.config_mut().trim_text(false);
 
     let mut out = Vec::new();
     let mut in_meta = false;
@@ -76,6 +79,14 @@ fn items(opf: &str) -> Result<Vec<Item>, String> {
                 if let Some(current) = open.as_mut() {
                     let raw = t.into_inner();
                     let text = quick_xml::escape::unescape(&raw).map_err(err)?;
+                    current.text.push_str(&text);
+                }
+            }
+            // Entities such as `&amp;` arrive as their own events.
+            Event::GeneralRef(r) if in_meta && depth == 1 => {
+                if let Some(current) = open.as_mut() {
+                    let entity = format!("&{};", r.xml10_content());
+                    let text = quick_xml::escape::unescape(&entity).map_err(err)?;
                     current.text.push_str(&text);
                 }
             }
@@ -120,7 +131,7 @@ fn role_of<'a>(items: &'a [Item], id: &str) -> Option<&'a str> {
         .map(|i| i.text.trim())
 }
 
-/// Reads the narrators, translators, artists and series of a package file.
+/// Reads the contributors with a role and the series of a package file.
 pub fn read(opf: &str) -> Result<People, String> {
     let items = items(opf)?;
     let mut people = People::default();
@@ -128,11 +139,8 @@ pub fn read(opf: &str) -> Result<People, String> {
     for i in items.iter().filter(|i| i.name == "contributor") {
         let Some(id) = i.get("id") else { continue };
         let name = i.text.trim().to_string();
-        match role_of(&items, id) {
-            Some(NARRATOR) => people.narrators.push(name),
-            Some(TRANSLATOR) => people.translators.push(name),
-            Some(ILLUSTRATOR) => people.artists.push(name),
-            _ => {}
+        if let Some(role) = role_of(&items, id).filter(|r| !r.is_empty()) {
+            people.contributors.push(Contributor { name, role: role.to_string() });
         }
     }
 
@@ -187,17 +195,17 @@ fn is_managed(e: &BytesStart, managed: &HashSet<String>, collections: &HashSet<S
     }
 }
 
-/// Writes `people` into the package file. The narrators, translators, artists and series it
-/// replaces are removed first; everything else in the file is kept.
+/// Writes `people` into the package file. The contributors with a role and the series it replaces
+/// are removed first; everything else in the file is kept.
 pub fn write(opf: &str, people: &People) -> Result<String, String> {
     let before = items(opf)?;
 
-    // The contributors that carry one of our roles, and the series collections.
+    // The contributors that carry a role, and the series collections.
     let managed: HashSet<String> = before
         .iter()
         .filter(|i| i.name == "contributor")
         .filter_map(|i| i.get("id").map(|id| (id, role_of(&before, id))))
-        .filter(|(_, role)| matches!(role, Some(NARRATOR) | Some(TRANSLATOR) | Some(ILLUSTRATOR)))
+        .filter(|(_, role)| role.is_some_and(|r| !r.is_empty()))
         .map(|(id, _)| id.to_string())
         .collect();
     let collections: HashSet<String> = before
@@ -254,23 +262,21 @@ pub fn write(opf: &str, people: &People) -> Result<String, String> {
 /// The XML for the people and series, to go at the end of `<metadata>`.
 fn snippet(people: &People, prefix: &str) -> String {
     let mut xml = String::new();
-    let groups = [
-        (NARRATOR, "narrator", &people.narrators),
-        (TRANSLATOR, "translator", &people.translators),
-        (ILLUSTRATOR, "artist", &people.artists),
-    ];
-    for (role, label, names) in groups {
-        let names = names.iter().map(|n| n.trim()).filter(|n| !n.is_empty());
-        for (n, name) in names.enumerate() {
-            let id = format!("sw-{label}-{}", n + 1);
-            xml.push_str(&format!(
-                "\n    <{prefix}:contributor id=\"{id}\">{}</{prefix}:contributor>",
-                xml_escape(name)
-            ));
-            xml.push_str(&format!(
-                "\n    <meta refines=\"#{id}\" property=\"role\" scheme=\"marc:relators\">{role}</meta>"
-            ));
-        }
+    let contributors = people
+        .contributors
+        .iter()
+        .map(|c| (c.name.trim(), c.role.trim()))
+        .filter(|(name, role)| !name.is_empty() && !role.is_empty());
+    for (n, (name, role)) in contributors.enumerate() {
+        let id = format!("sw-contributor-{}", n + 1);
+        xml.push_str(&format!(
+            "\n    <{prefix}:contributor id=\"{id}\">{}</{prefix}:contributor>",
+            xml_escape(name)
+        ));
+        xml.push_str(&format!(
+            "\n    <meta refines=\"#{id}\" property=\"role\" scheme=\"marc:relators\">{}</meta>",
+            xml_escape(role)
+        ));
     }
     let series = people.series.trim();
     if !series.is_empty() {
@@ -297,7 +303,7 @@ fn snippet(people: &People, prefix: &str) -> String {
 
 /// Puts `snippet` in front of the whitespace and `</...metadata>` closing tag, so the
 /// indentation of the file is kept. Returns the text unchanged when there is no snippet.
-fn insert_before_metadata_close(text: &str, snippet: &str) -> String {
+pub(crate) fn insert_before_metadata_close(text: &str, snippet: &str) -> String {
     if snippet.is_empty() {
         return text.to_string();
     }
