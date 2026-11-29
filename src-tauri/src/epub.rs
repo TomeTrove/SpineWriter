@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
@@ -21,6 +22,7 @@ pub enum Kind {
     Text,
     Image,
     Font,
+    Audio,
     Other,
 }
 
@@ -39,6 +41,7 @@ impl Kind {
             "txt" | "md" | "json" | "smil" | "js" => Kind::Text,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Kind::Image,
             "ttf" | "otf" | "woff" | "woff2" => Kind::Font,
+            "mp3" | "m4a" | "m4b" | "wav" | "aac" | "ogg" | "oga" | "opus" | "flac" => Kind::Audio,
             _ => Kind::Other,
         }
     }
@@ -469,8 +472,85 @@ pub fn mime_for(name: &str) -> &'static str {
         "otf" => "font/otf",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
+        "mp3" => "audio/mpeg",
+        "m4a" | "m4b" => "audio/mp4",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
         _ => "application/octet-stream",
     }
+}
+
+/// The most recently decompressed deflated entry. Ranged reads of compressed audio
+/// would otherwise inflate the whole entry for every 2 MB chunk.
+pub struct CachedEntry {
+    pub book: PathBuf,
+    pub name: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Uncompressed size of an entry.
+pub fn entry_size(book: &Path, name: &str) -> Result<u64, String> {
+    let mut zip = ZipArchive::new(File::open(book).map_err(err)?).map_err(err)?;
+    let file = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+    Ok(file.size())
+}
+
+/// Reads `len` bytes of an entry starting at `start`.
+///
+/// Stored entries are read by seeking, so only the requested bytes are read from disk.
+/// Compressed entries are decompressed once and kept in `cache`.
+pub fn read_range(
+    book: &Path,
+    name: &str,
+    start: u64,
+    len: u64,
+    cache: &Mutex<Option<CachedEntry>>,
+) -> Result<Vec<u8>, String> {
+    let mut zip = ZipArchive::new(File::open(book).map_err(err)?).map_err(err)?;
+    let stored = {
+        let file = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        file.compression() == CompressionMethod::Stored
+    };
+
+    if stored {
+        let mut file = zip.by_name_seek(name).map_err(|e| format!("{name}: {e}"))?;
+        let size = file.size();
+        // Never read past the end of the entry.
+        let len = len.min(size.saturating_sub(start));
+        file.seek(SeekFrom::Start(start)).map_err(err)?;
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact(&mut buf).map_err(err)?;
+        return Ok(buf);
+    }
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let cached = guard
+        .as_ref()
+        .filter(|c| c.book == book && c.name == name)
+        .map(|c| c.bytes.clone());
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let mut buf = Vec::new();
+            zip.by_name(name)
+                .map_err(|e| format!("{name}: {e}"))?
+                .read_to_end(&mut buf)
+                .map_err(err)?;
+            let bytes = Arc::new(buf);
+            *guard = Some(CachedEntry {
+                book: book.to_path_buf(),
+                name: name.to_string(),
+                bytes: bytes.clone(),
+            });
+            bytes
+        }
+    };
+
+    let from = (start as usize).min(bytes.len());
+    let to = ((start + len) as usize).min(bytes.len());
+    Ok(bytes[from..to].to_vec())
 }
 
 /// Dublin Core fields shown in the metadata form. Identifier is read-only.
@@ -1013,6 +1093,50 @@ mod tests {
         let out = apply_metadata(OPF_META, &m).unwrap();
         assert!(out.contains("Tom &amp; Jerry &lt;Vol. 2&gt;"));
         assert_eq!(parse_metadata(&out).unwrap().title, "Tom & Jerry <Vol. 2>");
+    }
+
+    #[test]
+    fn audio_kinds_and_mime_types() {
+        for (name, mime) in [
+            ("a/clip.mp3", "audio/mpeg"),
+            ("a/book.m4b", "audio/mp4"),
+            ("a/song.M4A", "audio/mp4"),
+            ("a/tone.wav", "audio/wav"),
+        ] {
+            assert_eq!(Kind::from_name(name), Kind::Audio, "{name}");
+            assert_eq!(mime_for(name), mime, "{name}");
+        }
+    }
+
+    #[test]
+    fn ranged_reads_match_for_stored_and_deflated_entries() {
+        let dir = temp_dir("ranges");
+        let path = dir.join("media.epub");
+        // Deterministic bytes so the comparison is meaningful.
+        let audio: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+
+        let mut w = ZipWriter::new(File::create(&path).unwrap());
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("mimetype", stored).unwrap();
+        w.write_all(b"application/epub+zip").unwrap();
+        w.start_file("audio/stored.mp3", stored).unwrap();
+        w.write_all(&audio).unwrap();
+        w.start_file("audio/deflated.mp3", deflated).unwrap();
+        w.write_all(&audio).unwrap();
+        w.finish().unwrap();
+
+        let cache = Mutex::new(None);
+        for name in ["audio/stored.mp3", "audio/deflated.mp3"] {
+            assert_eq!(entry_size(&path, name).unwrap(), audio.len() as u64);
+            let got = read_range(&path, name, 1_000, 4_000, &cache).unwrap();
+            assert_eq!(got, audio[1_000..5_000].to_vec(), "{name}");
+            // Reading to the end must not run past the entry.
+            let tail = read_range(&path, name, 49_990, 2_000, &cache).unwrap();
+            assert_eq!(tail, audio[49_990..].to_vec(), "{name}");
+        }
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

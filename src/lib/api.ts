@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type Kind = "html" | "css" | "xml" | "text" | "image" | "font" | "other";
+export type Kind = "html" | "css" | "xml" | "text" | "image" | "font" | "audio" | "other";
 
 export interface EntryInfo {
   name: string;

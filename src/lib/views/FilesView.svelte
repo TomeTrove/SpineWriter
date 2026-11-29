@@ -5,6 +5,7 @@
   import Tabs from "../Tabs.svelte";
   import Editor from "../Editor.svelte";
   import ImageView from "../ImageView.svelte";
+  import AudioView from "./AudioView.svelte";
 </script>
 
 <div class="files">
@@ -28,6 +29,8 @@
           <Editor />
         {:else if entry.kind === "image"}
           <ImageView name={entry.name} />
+        {:else if entry.kind === "audio"}
+          <AudioView name={entry.name} size={entry.size} />
         {:else}
           <div class="empty">Binary file · {entry.size.toLocaleString()} bytes · not editable</div>
         {/if}

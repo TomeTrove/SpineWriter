@@ -1,4 +1,5 @@
 mod epub;
+mod range;
 mod recent;
 
 use std::collections::HashMap;
@@ -12,6 +13,10 @@ use tauri::{AppHandle, Emitter, Manager, State, Wry};
 /// The EPUB currently open. Editor text lives in the frontend; Rust only needs the path.
 #[derive(Default)]
 pub struct BookState(Mutex<Option<PathBuf>>);
+
+/// Holds the last decompressed compressed-audio entry, so ranged reads don't re-inflate it.
+#[derive(Default)]
+pub struct EntryCache(Mutex<Option<epub::CachedEntry>>);
 
 /// Unsaved text the reader should show instead of the archive's version.
 /// Set by the frontend before the reader is shown, cleared when a book is opened or saved.
@@ -69,10 +74,36 @@ fn error_response() -> tauri::http::Response<Vec<u8>> {
 
 /// Serves one resource of the open book to the reader: unsaved overlay text first,
 /// then the archive.
-fn serve_epub(app: &AppHandle, uri_path: &str) -> tauri::http::Response<Vec<u8>> {
+/// Audio is served in byte ranges (for seeking). Unsaved text never applies to audio.
+fn serve_audio(app: &AppHandle, name: &str, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    let Ok(book) = current_path(&app.state::<BookState>()) else {
+        return error_response();
+    };
+    let Ok(total) = epub::entry_size(&book, name) else {
+        return error_response();
+    };
+    let cache = app.state::<EntryCache>();
+    range::respond(
+        range::plan(range_header, total),
+        total,
+        epub::mime_for(name),
+        |start, len| epub::read_range(&book, name, start, len, &cache.0),
+    )
+    .unwrap_or_else(|_| error_response())
+}
+
+fn serve_epub(
+    app: &AppHandle,
+    uri_path: &str,
+    range_header: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
     let name = epub::percent_decode(uri_path)
         .trim_start_matches('/')
         .to_string();
+
+    if epub::mime_for(&name).starts_with("audio/") {
+        return serve_audio(app, &name, range_header);
+    }
 
     let overlay = app
         .state::<Overlay>()
@@ -308,14 +339,22 @@ pub fn run() {
     tauri::Builder::default()
         .manage(BookState::default())
         .manage(Overlay::default())
+        .manage(EntryCache::default())
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("epub", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let path = request.uri().path().to_string();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             tauri::async_runtime::spawn(async move {
-                let response = tauri::async_runtime::spawn_blocking(move || serve_epub(&app, &path))
-                    .await
-                    .unwrap_or_else(|_| error_response());
+                let response = tauri::async_runtime::spawn_blocking(move || {
+                    serve_epub(&app, &path, range.as_deref())
+                })
+                .await
+                .unwrap_or_else(|_| error_response());
                 responder.respond(response);
             });
         })
