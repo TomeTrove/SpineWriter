@@ -10,7 +10,37 @@ A fast, code-level EPUB editor (XHTML, CSS, OPF) built with Tauri 2, Svelte 5 an
 - **Large videos inside an EPUB** are unpacked to the app's cache folder before they play (needs free disk space about the size of the video; one video at a time; the folder is emptied when the app starts and exits). This is what makes seeking fast.
 - **Read-aloud (EPUB 3 media overlays):** chapters with a media overlay are read sentence by sentence, with the current sentence highlighted. Click a sentence to jump to it, use the sentence controls, or change the speed.
 
-Audio playback relies on the system web view. On Windows (WebView2), mp3, wav and AAC (m4a/m4b) play out of the box. On macOS and Linux, AAC support depends on the system's media codecs (on Linux, GStreamer's AAC plugins).
+- **Find & Replace:** search every text file in the book (unsaved edits included), with match case, whole word, and regex (`$1`, `$<name>` in replacements). Click a match to open it, replace one match, all matches in a file, or all matches in the book. Replacements are unsaved edits until you save.
+- **Scripts:** run small TypeScript scripts over the open book from the Scripts tab (or File > Run Script…). See [Scripts](#scripts).
+
+Audio playback relies on the system web view.
+
+## Scripts
+
+Scripts are TypeScript files in a scripts folder (default: the app data folder's `scripts` folder; change it with **Choose folder…** in the Scripts tab). They use the same API as the epub-scripter CLI, so most existing scripts run unchanged:
+
+```ts
+import { defineScript } from "spinewriter"; // "epub-scripter" works too
+
+export default defineScript(async (epub, ctx) => {
+  ctx.log(epub.title, epub.authors);
+  epub.setMeta("publisher", "Me");
+  await epub.forEachChapter(async (chapter) => {
+    const $ = await chapter.dom(); // editable cheerio DOM; calling dom() marks the chapter for saving
+    $("img").remove();
+  });
+  await epub.replaceText("colour", "color");
+});
+```
+
+- Scripts run in a sandbox: a separate worker with no network, no file system and no access to the app. They may import `epub-scripter`/`spinewriter`, `cheerio` and `yaml`.
+- Changes become **unsaved edits**: they appear as dirty files, you can review them, and Save or discard them as usual. A dry run shows what would change without applying it.
+- `ctx.exportFile(name, text)` writes a file next to the open book (for example a glossary). It asks before replacing an existing file.
+- Cancel stops a run immediately and applies nothing. If you edit a file while a script runs, that file is skipped rather than overwritten.
+- Scripts can read and write text entries (chapters, the OPF, stylesheets). Binary files cannot be written or removed yet.
+- `spinewriter.d.ts` in the scripts folder gives editors type checking for the API.
+
+Scripts that use `node:fs` or `node:path` need changing to `ctx.exportFile`; the Scripts tab says so when it happens. On Windows (WebView2), mp3, wav and AAC (m4a/m4b) play out of the box. On macOS and Linux, AAC support depends on the system's media codecs (on Linux, GStreamer's AAC plugins).
 
 ## Development
 

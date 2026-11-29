@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://media.localhost media://localhost; frame-src http://epub.localhost epub://localhost; media-src 'self' http://epub.localhost epub://localhost http://media.localhost media://localhost blob:"
+      "csp": "default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://media.localhost media://localhost; frame-src http://epub.localhost epub://localhost; media-src 'self' http://epub.localhost epub://localhost http://media.localhost media://localhost blob:"
     }
   },
   "bundle": {

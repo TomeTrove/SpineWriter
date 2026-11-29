@@ -9,6 +9,19 @@
   let view: EditorView | undefined;
   let alive = true;
   let run = 0;
+  /** The file whose text the view currently shows. */
+  let shown: string | null = null;
+
+  /** Selects and scrolls to the range the Find tab asked for, if it is for the shown file. */
+  function applyReveal(): void {
+    const request = store.reveal;
+    if (!request || !view || request.name !== shown) return;
+    view.dispatch({
+      selection: { anchor: request.from, head: request.to },
+      scrollIntoView: true,
+    });
+    store.reveal = null;
+  }
 
   $effect(() => {
     const name = store.active;
@@ -23,8 +36,16 @@
       if (!alive || current !== run) return;
       view ??= cm.createView(container);
       view.setState(state);
+      shown = name;
+      applyReveal();
       view.focus();
     })().catch((e) => (store.error = String(e)));
+  });
+
+  // A reveal request for the file already on screen does not reload the view, so handle it here too.
+  $effect(() => {
+    void store.reveal;
+    applyReveal();
   });
 
   // Text changed from outside the editor (e.g. the Metadata tab): show the new text.

@@ -3,6 +3,7 @@ mod media;
 mod range;
 mod reader_script;
 mod recent;
+mod scripts;
 mod smil;
 mod unpack;
 
@@ -50,7 +51,7 @@ fn set_path(state: &BookState, path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn current_path(state: &BookState) -> Result<PathBuf, String> {
+pub(crate) fn current_path(state: &BookState) -> Result<PathBuf, String> {
     state
         .0
         .lock()
@@ -60,7 +61,7 @@ fn current_path(state: &BookState) -> Result<PathBuf, String> {
 }
 
 /// Runs file I/O on a blocking thread so the UI never waits on zip work.
-async fn blocking<T, F>(f: F) -> Result<T, String>
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -343,6 +344,9 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
 
     let sep_open = PredefinedMenuItem::separator(app)?;
     let sep_save = PredefinedMenuItem::separator(app)?;
+    let find = MenuItem::with_id(app, "find", "Find in Book…", true, Some("CmdOrCtrl+Shift+F"))?;
+    let run_script = MenuItem::with_id(app, "run_script", "Run Script…", true, None::<&str>)?;
+    let sep_quit = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
 
     let file_menu = Submenu::with_items(
@@ -357,6 +361,9 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
             &save,
             &save_as,
             &sep_save,
+            &find,
+            &run_script,
+            &sep_quit,
             &quit,
         ],
     )?;
@@ -632,6 +639,10 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(RecentStore::load(data_dir.join("recent.json")));
+            app.manage(scripts::ScriptsFolder::load(
+                data_dir.join("scripts.json"),
+                data_dir.join("scripts"),
+            ));
 
             // Unpacked videos live in the cache folder and are removed at startup and exit.
             let unpack_cache = unpack::UnpackCache::new(
@@ -671,7 +682,13 @@ pub fn run() {
             open_audio,
             open_entry_audio,
             read_overlay,
-            prepare_entry
+            prepare_entry,
+            scripts::scripts_dir,
+            scripts::set_scripts_dir,
+            scripts::list_scripts,
+            scripts::read_script,
+            scripts::new_script,
+            scripts::export_file
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

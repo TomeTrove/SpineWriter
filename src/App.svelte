@@ -10,6 +10,9 @@
   import MetadataView from "./lib/views/MetadataView.svelte";
   import ReaderView from "./lib/views/ReaderView.svelte";
   import PlaceholderView from "./lib/views/PlaceholderView.svelte";
+  import ScriptsView from "./lib/views/ScriptsView.svelte";
+  import FindView from "./lib/views/FindView.svelte";
+  import { find } from "./lib/find/find.svelte";
   import { media } from "./lib/media.svelte";
   import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
   import Toasts from "./lib/Toasts.svelte";
@@ -46,6 +49,11 @@
     else if (id === "open") run(openWithDialog);
     else if (id === "save") run(() => store.save());
     else if (id === "save_as") run(() => store.saveAs());
+    else if (id === "run_script") ui.setView("scripts");
+    else if (id === "find") {
+      ui.setView("find");
+      find.requestFocus();
+    }
     else if (id.startsWith(RECENT_PREFIX)) run(() => store.openAny(id.slice(RECENT_PREFIX.length)));
   }
 
@@ -112,6 +120,10 @@
         <MetadataView />
       {:else if ui.view === "reader"}
         <ReaderView />
+      {:else if ui.view === "find"}
+        <FindView />
+      {:else if ui.view === "scripts"}
+        <ScriptsView />
       {:else if ui.view === "claude"}
         <PlaceholderView title="Claude" text="Ask Claude about this book. Coming soon." />
       {:else}

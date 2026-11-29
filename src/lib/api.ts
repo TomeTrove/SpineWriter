@@ -136,4 +136,22 @@ export const api = {
   /** Returns the OPF text with its metadata replaced. */
   applyMetadata: (opf: string, metadata: Metadata) =>
     invoke<string>("apply_metadata", { opf, metadata }),
+
+  /** Folder holding the user's scripts (created with the examples on first use). */
+  scriptsDir: () => invoke<string>("scripts_dir"),
+
+  /** Lets the user point the Scripts tab at another folder. */
+  setScriptsDir: (path: string) => invoke<string>("set_scripts_dir", { path }),
+
+  /** File names of the scripts in the scripts folder, sorted. */
+  listScripts: () => invoke<string[]>("list_scripts"),
+
+  readScript: (name: string) => invoke<string>("read_script", { name }),
+
+  /** Creates a script from the template; returns its file name. */
+  newScript: (name: string) => invoke<string>("new_script", { name }),
+
+  /** Writes a file next to the open book. Rejects with "exists:..." when it is there and overwrite is false. */
+  exportFile: (name: string, text: string, overwrite: boolean) =>
+    invoke<void>("export_file", { name, text, overwrite }),
 };

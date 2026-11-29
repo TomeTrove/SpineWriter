@@ -1,6 +1,6 @@
-export type View = "files" | "metadata" | "reader" | "claude" | "settings";
+export type View = "files" | "metadata" | "reader" | "find" | "scripts" | "claude" | "settings";
 
-const VIEWS: View[] = ["files", "metadata", "reader", "claude", "settings"];
+const VIEWS: View[] = ["files", "metadata", "reader", "find", "scripts", "claude", "settings"];
 const STORAGE_KEY = "spinewriter.view";
 
 function loadView(): View {

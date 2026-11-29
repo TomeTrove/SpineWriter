@@ -123,6 +123,16 @@ class Store {
     this.active = name;
   }
 
+  /** A text range the editor should select and scroll to (set by the Find tab). */
+  reveal = $state<{ name: string; from: number; to: number } | null>(null);
+
+  /** Opens the file in the Files tab with the given range selected. */
+  revealMatch(name: string, from: number, to: number): void {
+    ui.setView("files");
+    this.openFile(name);
+    this.reveal = { name, from, to };
+  }
+
   activate(name: string): void {
     this.active = name;
   }
