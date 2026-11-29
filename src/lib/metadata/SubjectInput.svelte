@@ -1,7 +1,7 @@
 <script lang="ts">
-  // A text field with suggestions from the common subjects. The list is drawn by the app, so it
+  // A text field with suggestions from the subjects in settings.json. The list is drawn by the app, so it
   // matches the field's width and the app's colours. Typing any subject is still allowed.
-  import { COMMON_SUBJECTS } from "./subjects.ts";
+  import { settings } from "../settings.svelte";
 
   let {
     value = $bindable(""),
@@ -18,7 +18,7 @@
     const query = value.trim().toLowerCase();
     // Subjects the book already has in other rows are not offered again.
     const used = new Set(taken.map((t) => t.trim().toLowerCase()));
-    return COMMON_SUBJECTS.filter(
+    return settings.current.subjects.filter(
       (s) => s.toLowerCase().includes(query) && s.toLowerCase() !== query && !used.has(s.toLowerCase()),
     ).sort((a, b) => a.localeCompare(b));
   });

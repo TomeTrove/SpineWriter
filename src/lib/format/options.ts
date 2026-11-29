@@ -24,10 +24,50 @@ export interface FormatOptions {
 /** Only the options that differ from the global ones need to be written. */
 export type Overrides = Partial<Record<LanguageId, Partial<FormatOptions>>>;
 
+/** The subjects offered as suggestions in the Metadata tab when the settings file has none. */
+export const DEFAULT_SUBJECTS: readonly string[] = [
+  "Fiction",
+  "Non-fiction",
+  "Biography & autobiography",
+  "History",
+  "Science",
+  "Technology",
+  "Mathematics",
+  "Philosophy",
+  "Religion & spirituality",
+  "Psychology",
+  "Self-help",
+  "Business & economics",
+  "Politics & society",
+  "Education",
+  "Health & fitness",
+  "Cooking",
+  "Travel",
+  "Nature",
+  "Art & design",
+  "Music",
+  "Poetry",
+  "Drama",
+  "Literary criticism",
+  "Fantasy",
+  "Science fiction",
+  "Mystery & crime",
+  "Romance",
+  "Horror",
+  "Thriller",
+  "Historical fiction",
+  "Children’s",
+  "Young adult",
+  "Reference",
+  "Humour",
+];
+
 export interface Settings {
   version: 1;
   format: FormatOptions;
   overrides: Overrides;
+  /** Subject suggestions for the Metadata tab. Any subject can still be typed. */
+  subjects: string[];
 }
 
 export const DEFAULT_FORMAT: FormatOptions = {
@@ -46,7 +86,32 @@ export const DEFAULT_FORMAT: FormatOptions = {
   insertFinalNewline: true,
 };
 
-export const DEFAULTS: Settings = { version: 1, format: { ...DEFAULT_FORMAT }, overrides: {} };
+export const DEFAULTS: Settings = {
+  version: 1,
+  format: { ...DEFAULT_FORMAT },
+  overrides: {},
+  subjects: [...DEFAULT_SUBJECTS],
+};
+
+/**
+ * The subject suggestions from a parsed file: text entries, trimmed, without blanks or repeats
+ * (case ignored). A value that is not a list gives the defaults; an empty list is kept, so
+ * suggestions can be turned off.
+ */
+function readSubjects(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_SUBJECTS];
+  const seen = new Set<string>();
+  const subjects: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const subject = item.trim();
+    const key = subject.toLowerCase();
+    if (subject === "" || seen.has(key)) continue;
+    seen.add(key);
+    subjects.push(subject);
+  }
+  return subjects;
+}
 
 /** The type each option must have, so a bad value in the file falls back to its default. */
 const TYPES: Record<keyof FormatOptions, "number" | "boolean" | string[]> = {
@@ -101,6 +166,6 @@ export function fromJson(parsed: unknown): Settings {
       }
     }
   }
-  return { version: 1, format, overrides };
+  return { version: 1, format, overrides, subjects: readSubjects(root.subjects) };
 }
 
