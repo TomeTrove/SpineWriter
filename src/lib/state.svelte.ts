@@ -1,14 +1,29 @@
 import { SvelteSet } from "svelte/reactivity";
 import type { EditorState } from "@codemirror/state";
-import { api, runSave, type BookInfo, type EntryInfo, type Kind } from "./api";
+import { api, runSave, type BookInfo, type EntryInfo, type Kind, type LayoutEntry } from "./api";
 import { notify } from "./notify.svelte";
-import { baseName, isEpubPath, isMediaPath, isReadOnly } from "./util";
+import { baseName, isEditable, isEpubPath, isMediaPath, isReadOnly } from "./util";
 import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
 import { reader } from "./reader.svelte";
+import { addItem, manifestIds, removeItem } from "./files/opf";
+import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
+import { dirOf, joinPath, kindFor, manifestId, mediaTypeFor, relativeHref, validatePath } from "./files/paths";
+import { chapterTemplate } from "./files/templates";
 
 const DIALOG_TITLE = "SpineWriter";
 const EPUB_FILTER = { name: "EPUB", extensions: ["epub"] };
+/** Files the structure tools never move, delete or replace. */
+const PROTECTED_NAMES = new Set(["mimetype", "META-INF/container.xml"]);
+
+/**
+ * Where the bytes of a file in the working book come from. Archive files are copied from the
+ * saved book on save; text is held in the editor; disk files are copied in from disk on save.
+ */
+export type Origin =
+  | { kind: "archive"; name: string }
+  | { kind: "text"; spine: boolean }
+  | { kind: "disk"; path: string };
 
 class Store {
   book = $state<BookInfo | null>(null);
@@ -30,12 +45,56 @@ class Store {
    */
   private states = new Map<string, EditorState>();
 
+  /**
+   * Structural changes not yet saved: every file of the working book, keyed by its current
+   * name. Null while the structure is the same as the saved book's.
+   */
+  files = $state<Record<string, Origin> | null>(null);
+  /** Folders created with no file in them yet. Shown in the tree; cleared on save. */
+  emptyFolders = $state<string[]>([]);
+
+  /** True when files were added, moved or deleted, or the book has unsaved text. */
   get hasDirty(): boolean {
-    return this.dirty.size > 0;
+    return this.dirty.size > 0 || this.files !== null || this.emptyFolders.length > 0;
+  }
+
+  /** The book's entries as they are now, with pending moves, deletions and additions applied. */
+  get entries(): EntryInfo[] {
+    if (!this.book) return [];
+    if (this.files === null) return this.book.entries;
+    const sizes = new Map(this.book.entries.map((e) => [e.name, e.size]));
+    return Object.entries(this.files).map(([name, origin]) => ({
+      name,
+      size: origin.kind === "archive" ? (sizes.get(origin.name) ?? 0) : 0,
+      kind: kindFor(name),
+    }));
+  }
+
+  /** Reading order as it is now: the saved order minus deleted files, with new chapters at the end. */
+  get spineNow(): string[] {
+    if (!this.book) return [];
+    if (this.files === null) return this.book.spine;
+    const currentFor = new Map<string, string>();
+    for (const [name, origin] of Object.entries(this.files)) {
+      if (origin.kind === "archive") currentFor.set(origin.name, name);
+    }
+    const kept = this.book.spine.map((archive) => currentFor.get(archive)).filter((n): n is string => !!n);
+    const added = Object.entries(this.files)
+      .filter(([, origin]) => origin.kind === "text" && origin.spine)
+      .map(([name]) => name);
+    return [...kept, ...added];
+  }
+
+  /** Name of the file inside the saved book, or null for a file that is not saved yet. */
+  archiveName(name: string): string | null {
+    if (!this.book) return null;
+    if (this.files === null) return name;
+    const origin = this.files[name];
+    return origin?.kind === "archive" ? origin.name : null;
   }
 
   get activeEntry(): EntryInfo | undefined {
-    return this.book?.entries.find((e) => e.name === this.active);
+    return this.entries.find((e) => e.name === this.active);
   }
 
   get title(): string {
@@ -43,7 +102,7 @@ class Store {
   }
 
   kindOf(name: string): Kind {
-    return this.book?.entries.find((e) => e.name === name)?.kind ?? "other";
+    return kindFor(name);
   }
 
   /** Asks before throwing away unsaved edits. Resolves true when it is safe to continue. */
@@ -85,7 +144,6 @@ class Store {
     await this.open(path);
   }
 
-  /** Asks for a location, then creates a new book there and opens it. */
   /** Refuses to replace the open book while a save runs. Shows a warning when it does. */
   private blockedBySave(): boolean {
     if (!this.saving) return false;
@@ -113,6 +171,8 @@ class Store {
     this.active = null;
     this.dirty.clear();
     this.states.clear();
+    this.files = null;
+    this.emptyFolders = [];
     this.revision++;
     const first = book.spine[0];
     if (first) this.openFile(first);
@@ -139,6 +199,17 @@ class Store {
 
   async closeTab(name: string): Promise<void> {
     if (this.dirty.has(name)) {
+      // A new file has nothing on disk to go back to, so discarding its tab deletes it.
+      if (this.files?.[name]?.kind === "text") {
+        const { ask } = await import("@tauri-apps/plugin-dialog");
+        const discard = await ask(`"${baseName(name)}" is new and unsaved. Close and delete it?`, {
+          title: DIALOG_TITLE,
+          kind: "warning",
+        });
+        if (!discard) return;
+        await this.deleteFiles([name], { confirmed: true });
+        return;
+      }
       const { ask } = await import("@tauri-apps/plugin-dialog");
       const discard = await ask(`"${baseName(name)}" has unsaved changes. Close and discard them?`, {
         title: DIALOG_TITLE,
@@ -148,9 +219,15 @@ class Store {
       this.dirty.delete(name);
       this.states.delete(name);
     }
-    const index = this.tabs.indexOf(name);
-    this.tabs = this.tabs.filter((t) => t !== name);
-    if (this.active === name) {
+    this.closeTabs(new Set([name]));
+  }
+
+  /** Removes tabs for these names; the active tab moves to a neighbour when it was one of them. */
+  private closeTabs(names: Set<string>): void {
+    const index = this.tabs.findIndex((t) => names.has(t));
+    if (index < 0) return;
+    this.tabs = this.tabs.filter((t) => !names.has(t));
+    if (this.active !== null && names.has(this.active)) {
       this.active = this.tabs[Math.min(index, this.tabs.length - 1)] ?? null;
     }
   }
@@ -162,14 +239,28 @@ class Store {
   async loadState(name: string): Promise<EditorState> {
     const kept = this.states.get(name);
     if (kept) return kept;
-    const [cm, text] = await Promise.all([import("./cm"), api.readText(name)]);
-    return cm.makeState(this.kindOf(name), text, (state) => this.edited(name, state), isReadOnly(name));
+    const [cm, text] = await Promise.all([import("./cm"), this.readArchive(name)]);
+    return cm.makeState(kindFor(name), text, (state) => this.edited(name, state), isReadOnly(name));
   }
 
   private edited(name: string, state: EditorState): void {
     this.states.set(name, state);
     this.dirty.add(name);
     this.revision++;
+  }
+
+  /** Text of a file as saved in the book. Throws for a file that has not been saved yet. */
+  private async readArchive(name: string): Promise<string> {
+    const archive = this.archiveName(name);
+    if (archive === null) throw new Error(`"${baseName(name)}" has not been saved yet.`);
+    return api.readText(archive);
+  }
+
+  /** Bytes of a file as saved in the book (for example an image). */
+  async readBytes(name: string): Promise<Uint8Array> {
+    const archive = this.archiveName(name);
+    if (archive === null) throw new Error(`"${baseName(name)}" has not been saved yet.`);
+    return api.readBytes(archive);
   }
 
   /** Unsaved text of every dirty file, keyed by entry name. */
@@ -180,7 +271,7 @@ class Store {
   /** Current text of a file: unsaved text if it is dirty, otherwise what is on disk. */
   async currentText(name: string): Promise<string> {
     const state = this.states.get(name);
-    return state ? state.doc.toString() : api.readText(name);
+    return state ? state.doc.toString() : this.readArchive(name);
   }
 
   /**
@@ -205,6 +296,257 @@ class Store {
     return changes;
   }
 
+  // ------------------------------------------------------------ structure
+
+  /** The current listing: the working structure if there is one, else the saved book's files. */
+  private listing(): Record<string, Origin> {
+    if (this.files !== null) return this.files;
+    const origins: Record<string, Origin> = {};
+    // mimetype is listed (read-only, protected) so it stays visible; the writer always puts it first.
+    for (const entry of this.book?.entries ?? []) {
+      origins[entry.name] = { kind: "archive", name: entry.name };
+    }
+    return origins;
+  }
+
+  /** Starts a working structure from the saved book, if there is not one yet. */
+  private ensureFiles(): Record<string, Origin> {
+    if (this.files === null) this.files = this.listing();
+    return this.files;
+  }
+
+  /** Refuses structural changes while a save is writing the book. */
+  private canChange(): boolean {
+    if (!this.book) return false;
+    if (this.saving) {
+      notify.warning("Wait for the save to finish before changing files.");
+      return false;
+    }
+    return true;
+  }
+
+  private fail(message: string): false {
+    notify.warning(message);
+    return false;
+  }
+
+  private isProtected(name: string): boolean {
+    return PROTECTED_NAMES.has(name) || name === this.book?.opf_path;
+  }
+
+  /**
+   * Moves or renames files. `moves` maps each current name to its new name. Links in the
+   * book's text files are updated to match, and the package file lists the new paths.
+   */
+  async moveFiles(moves: Map<string, string>): Promise<boolean> {
+    if (!this.canChange() || moves.size === 0) return false;
+    const listing = this.listing();
+
+    const targets = new Map<string, string>();
+    for (const [from, rawTo] of moves) {
+      if (!(from in listing)) return this.fail(`"${from}" is not in the book.`);
+      if (this.isProtected(from)) return this.fail(`"${baseName(from)}" cannot be moved.`);
+      const checked = validatePath(rawTo);
+      if (!checked.ok) return this.fail(checked.error);
+      if (targets.has(checked.path)) return this.fail(`Two files would be called "${checked.path}".`);
+      if (checked.path in listing && !moves.has(checked.path)) {
+        return this.fail(`"${checked.path}" already exists.`);
+      }
+      targets.set(checked.path, from);
+    }
+    // Map each source to its checked destination (validatePath may trim slashes).
+    const mapping = new Map<string, string>();
+    for (const [to, from] of targets) mapping.set(from, to);
+
+    // Links are worked out against the current text, before anything is renamed.
+    const mapTarget = (target: string) => mapping.get(target) ?? null;
+    const updates: { name: string; text: string }[] = [];
+    for (const name of Object.keys(listing)) {
+      if (!hasReferences(name) || !isEditable(kindFor(name)) || isReadOnly(name)) continue;
+      const newName = mapping.get(name) ?? name;
+      const text = await this.currentText(name);
+      const rewritten = rewriteRefs(text, { oldPath: name, newPath: newName }, mapTarget);
+      if (rewritten !== text) updates.push({ name: newName, text: rewritten });
+    }
+
+    const next: Record<string, Origin> = {};
+    for (const [name, origin] of Object.entries(listing)) next[mapping.get(name) ?? name] = origin;
+
+    // Unsaved edits follow their file: the editor is rebuilt under the new name.
+    const oldStates = new Map(this.states);
+    this.states.clear();
+    const cm = await import("./cm");
+    for (const [name, state] of oldStates) {
+      const to = mapping.get(name) ?? name;
+      if (to === name) {
+        this.states.set(name, state);
+        continue;
+      }
+      const rebuilt = await cm.makeState(kindFor(to), state.doc.toString(), (s) => this.edited(to, s), isReadOnly(to));
+      this.states.set(to, rebuilt);
+    }
+    const dirtyNow = [...this.dirty];
+    this.dirty.clear();
+    for (const name of dirtyNow) this.dirty.add(mapping.get(name) ?? name);
+    this.tabs = [...new Set(this.tabs.map((t) => mapping.get(t) ?? t))];
+    if (this.active !== null) this.active = mapping.get(this.active) ?? this.active;
+
+    this.files = next;
+    for (const update of updates) await this.setText(update.name, update.text);
+    this.revision++;
+    return true;
+  }
+
+  /** Other files that link to any of `names`: where each link is and how it is written. */
+  async linksTo(names: string[]): Promise<{ file: string; href: string }[]> {
+    const gone = new Set(names);
+    const found: { file: string; href: string }[] = [];
+    for (const name of Object.keys(this.listing())) {
+      if (gone.has(name) || !hasReferences(name) || !isEditable(kindFor(name))) continue;
+      const text = await this.currentText(name);
+      for (const target of names) {
+        for (const href of referencesTo(text, name, target)) found.push({ file: name, href });
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Deletes files (edits to them are dropped) and removes them from the package file's manifest
+   * and spine. Links to them are not changed; they are listed by `referencesTo` before this runs.
+   */
+  async deleteFiles(names: string[], options: { confirmed?: boolean } = {}): Promise<boolean> {
+    if (!this.canChange() || names.length === 0) return false;
+    const listing = this.listing();
+    for (const name of names) {
+      if (!(name in listing)) return this.fail(`"${name}" is not in the book.`);
+      if (this.isProtected(name)) return this.fail(`"${baseName(name)}" cannot be deleted.`);
+    }
+    if (!options.confirmed) {
+      const { ask } = await import("@tauri-apps/plugin-dialog");
+      const label = names.length === 1 ? `"${baseName(names[0])}"` : `${names.length} files`;
+      const ok = await ask(`Delete ${label}? It is removed when you save.`, { title: DIALOG_TITLE, kind: "warning" });
+      if (!ok) return false;
+    }
+
+    const opf = this.book!.opf_path;
+    let opfText = await this.currentText(opf);
+    for (const name of names) opfText = removeItem(opfText, opf, name).opf;
+
+    const next = { ...this.ensureFiles() };
+    for (const name of names) {
+      delete next[name];
+      this.states.delete(name);
+      this.dirty.delete(name);
+    }
+    this.files = next;
+    this.closeTabs(new Set(names));
+    await this.setText(opf, opfText);
+    this.revision++;
+    return true;
+  }
+
+  /** Creates a text file (for example a chapter), adds it to the manifest, and opens it for editing. */
+  async createText(path: string, text: string, spine: boolean): Promise<boolean> {
+    if (!this.canChange()) return false;
+    const checked = validatePath(path);
+    if (!checked.ok) return this.fail(checked.error);
+    const name = checked.path;
+    if (name in this.listing()) return this.fail(`"${name}" already exists.`);
+
+    const next = { ...this.ensureFiles(), [name]: { kind: "text" as const, spine } };
+    this.files = next;
+    const cm = await import("./cm");
+    this.edited(name, await cm.makeState(kindFor(name), text, (s) => this.edited(name, s), false));
+    await this.addToManifest(name, spine);
+    this.openFile(name);
+    this.revision++;
+    return true;
+  }
+
+  /** Creates a chapter from the template, linked to the book's first stylesheet. */
+  async createChapter(path: string): Promise<boolean> {
+    const checked = validatePath(path);
+    if (!checked.ok) return this.fail(checked.error);
+    const sheet = Object.keys(this.listing())
+      .filter((n) => n.endsWith(".css"))
+      .sort()[0];
+    const href = sheet ? relativeHref(dirOf(checked.path), sheet) : null;
+    return this.createText(checked.path, chapterTemplate(baseName(checked.path).replace(/\.[^.]*$/, ""), href), true);
+  }
+
+  /**
+   * Adds files from disk into `folder`. Binary files are copied in on save. Fails without
+   * changing anything if any of the names is already taken.
+   */
+  async addFromDisk(diskPaths: string[], folder: string): Promise<boolean> {
+    if (!this.canChange() || diskPaths.length === 0) return false;
+    let dir = "";
+    if (folder.trim() !== "") {
+      const checkedFolder = validatePath(folder);
+      if (!checkedFolder.ok) return this.fail(checkedFolder.error);
+      dir = checkedFolder.path;
+    }
+
+    const listing = this.listing();
+    const planned: { path: string; disk: string }[] = [];
+    for (const disk of diskPaths) {
+      const checked = validatePath(joinPath(dir, disk.split(/[\\/]/).pop() ?? ""));
+      if (!checked.ok) return this.fail(checked.error);
+      if (checked.path in listing || planned.some((p) => p.path === checked.path)) {
+        return this.fail(`"${checked.path}" already exists.`);
+      }
+      planned.push({ path: checked.path, disk });
+    }
+
+    const next = { ...this.ensureFiles() };
+    for (const { path, disk } of planned) next[path] = { kind: "disk", path: disk };
+    this.files = next;
+
+    const opf = this.book!.opf_path;
+    let opfText = await this.currentText(opf);
+    const ids = manifestIds(opfText);
+    for (const { path } of planned) {
+      const id = manifestId(path, ids);
+      ids.add(id);
+      opfText = addItem(opfText, { id, path, mediaType: mediaTypeFor(path), opfPath: opf, spine: false });
+    }
+    await this.setText(opf, opfText);
+    this.revision++;
+    return true;
+  }
+
+  /** Records a folder that has no files yet, so it can be a target for new files. */
+  createFolder(path: string): boolean {
+    if (!this.canChange()) return false;
+    const checked = validatePath(path);
+    if (!checked.ok) return this.fail(checked.error);
+    const folder = checked.path;
+    const exists =
+      Object.keys(this.listing()).some((n) => n.startsWith(`${folder}/`)) || this.emptyFolders.includes(folder);
+    if (exists) return this.fail(`"${folder}" already exists.`);
+    this.emptyFolders = [...this.emptyFolders, folder];
+    return true;
+  }
+
+  /** Adds a new file's manifest item (and spine entry for a chapter) to the package file. */
+  private async addToManifest(path: string, spine: boolean): Promise<void> {
+    const opf = this.book!.opf_path;
+    const text = await this.currentText(opf);
+    const id = manifestId(path, manifestIds(text));
+    await this.setText(opf, addItem(text, { id, path, mediaType: mediaTypeFor(path), opfPath: opf, spine }));
+  }
+
+  /** Throws away every unsaved change by reopening the book as it is on disk. */
+  async discardAll(): Promise<void> {
+    if (!this.book || this.blockedBySave()) return;
+    const book = await api.openEpub(this.book.path);
+    this.adopt(book);
+    notify.info("Discarded unsaved changes.");
+  }
+
+  // ----------------------------------------------------------------- saving
+
   async save(): Promise<void> {
     if (!this.book) return;
     await this.commit(null);
@@ -216,6 +558,21 @@ class Store {
     const dest = await save({ filters: [EPUB_FILTER], defaultPath: this.title || "book.epub" });
     if (!dest) return;
     await this.commit(dest);
+  }
+
+  /** What the save writes for each file of a changed structure. */
+  private buildLayout(states: Map<string, EditorState>): LayoutEntry[] {
+    const layout: LayoutEntry[] = [];
+    for (const [name, origin] of Object.entries(this.files ?? {})) {
+      if (states.has(name) || origin.kind === "text") {
+        layout.push({ name, from: { kind: "text" } });
+      } else if (origin.kind === "archive") {
+        layout.push({ name, from: { kind: "archive", name: origin.name } });
+      } else {
+        layout.push({ name, from: { kind: "disk", path: origin.path } });
+      }
+    }
+    return layout;
   }
 
   /**
@@ -232,6 +589,7 @@ class Store {
     // Snapshot the states being saved so edits made during the save are not lost.
     const snapshot = new Map(this.states);
     const changes = Store.toChanges(snapshot);
+    const layout = this.files === null ? null : this.buildLayout(snapshot);
     const name = baseName(dest ?? this.book.path);
     const progress = notify.progress(`Saving ${name}…`, {
       actions: [{ label: "Cancel", run: () => void api.cancelSave() }],
@@ -241,10 +599,15 @@ class Store {
     this.saveDone = new Promise<void>((resolve) => (finish = resolve));
     this.saving = true;
     try {
-      const outcome = await runSave(dest, changes, (p) => {
-        const fraction = p.total > 0 ? p.done / p.total : 0;
-        progress.update(fraction, `Saving ${name}… ${Math.floor(fraction * 100)}%`);
-      });
+      const outcome = await runSave(
+        dest,
+        changes,
+        (p) => {
+          const fraction = p.total > 0 ? p.done / p.total : 0;
+          progress.update(fraction, `Saving ${name}… ${Math.floor(fraction * 100)}%`);
+        },
+        layout,
+      );
 
       if (outcome.status === "ok" && outcome.book) {
         this.book = outcome.book;
@@ -254,6 +617,8 @@ class Store {
             this.states.delete(n);
           }
         }
+        this.files = null;
+        this.emptyFolders = [];
         this.revision++;
         progress.succeed(dest ? `Saved as ${baseName(dest)}` : `Saved ${name}`);
       } else if (outcome.status === "cancelled") {

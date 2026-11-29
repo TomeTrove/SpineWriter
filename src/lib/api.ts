@@ -60,6 +60,15 @@ export interface Metadata {
   identifier: string;
 }
 
+/** Where a file of the saved book gets its bytes from (see `Source` in epub.rs). */
+export type LayoutSource = { kind: "archive"; name: string } | { kind: "text" } | { kind: "disk"; path: string };
+
+/** One file of the saved book, in order. Files left out of the layout are deleted. */
+export interface LayoutEntry {
+  name: string;
+  from: LayoutSource;
+}
+
 export interface SaveProgress {
   id: number;
   done: number;
@@ -84,13 +93,14 @@ export async function runSave(
   dest: string | null,
   changes: Record<string, string>,
   onProgress: (progress: SaveProgress) => void,
+  layout: LayoutEntry[] | null = null,
 ): Promise<SaveFinished> {
   let resolveDone: (finished: SaveFinished) => void = () => {};
   const done = new Promise<SaveFinished>((resolve) => (resolveDone = resolve));
   const offProgress = await listen<SaveProgress>("save-progress", (e) => onProgress(e.payload));
   const offFinished = await listen<SaveFinished>("save-finished", (e) => resolveDone(e.payload));
   try {
-    await invoke<number>("start_save", { dest, changes });
+    await invoke<number>("start_save", { dest, changes, layout });
     return await done;
   } finally {
     offProgress();

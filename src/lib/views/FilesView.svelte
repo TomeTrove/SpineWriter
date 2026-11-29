@@ -26,14 +26,17 @@
         <div class="empty">Open an EPUB from the File menu to start editing.</div>
       {:else if store.activeEntry}
         {@const entry = store.activeEntry}
+        {@const saved = store.archiveName(entry.name)}
         {#if isEditable(entry.kind)}
           <Editor />
-        {:else if entry.kind === "image"}
-          <ImageView name={entry.name} />
-        {:else if entry.kind === "audio"}
-          <AudioView name={entry.name} size={entry.size} />
-        {:else if entry.kind === "video"}
-          <VideoView name={entry.name} size={entry.size} />
+        {:else if !saved && (entry.kind === "image" || entry.kind === "audio" || entry.kind === "video")}
+          <div class="empty">Save to preview this file.</div>
+        {:else if entry.kind === "image" && saved}
+          <ImageView name={saved} />
+        {:else if entry.kind === "audio" && saved}
+          <AudioView name={saved} size={entry.size} />
+        {:else if entry.kind === "video" && saved}
+          <VideoView name={saved} size={entry.size} />
         {:else}
           <div class="empty">Binary file · {entry.size.toLocaleString()} bytes · not editable</div>
         {/if}

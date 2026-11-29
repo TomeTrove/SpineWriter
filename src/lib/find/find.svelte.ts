@@ -107,7 +107,7 @@ class FindStore {
     const found: FileResult[] = [];
     let budget = MAX_MATCHES;
     try {
-      for (const entry of book.entries) {
+      for (const entry of store.entries) {
         if (token !== this.token) return;
         if (!isEditable(entry.kind) || isReadOnly(entry.name)) continue;
 

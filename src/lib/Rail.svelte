@@ -9,9 +9,9 @@
 
   // Simple outline icons (24x24 viewBox, stroke-based).
   const main: Item[] = [
-    { view: "files", label: "Files", icon: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
-    { view: "metadata", label: "Metadata", icon: "M4 6h16M4 12h16M4 18h10" },
     { view: "reader", label: "Reader", icon: "M4 5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2zM4 19a2 2 0 0 1 2-2h12" },
+    { view: "metadata", label: "Metadata", icon: "M4 6h16M4 12h16M4 18h10" },
+    { view: "files", label: "Files", icon: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
     { view: "find", label: "Find & Replace", icon: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4.2-4.2" },
     { view: "scripts", label: "Scripts", icon: "M8 6l-4 6 4 6M16 6l4 6-4 6M14 4l-4 16" },
     { view: "claude", label: "Claude", icon: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" },

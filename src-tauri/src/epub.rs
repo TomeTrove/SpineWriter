@@ -166,7 +166,7 @@ pub fn read_bytes(path: &Path, name: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 pub fn save(src: &Path, dest: &Path, changes: &HashMap<String, String>) -> Result<(), String> {
     let cancel = AtomicBool::new(false);
-    save_with_progress(src, dest, changes, &cancel, &mut |_, _| {}).map_err(|e| match e {
+    save_with_progress(src, dest, changes, None, &cancel, &mut |_, _| {}).map_err(|e| match e {
         SaveError::Cancelled => "Save cancelled".to_string(),
         SaveError::Failed(message) => message,
     })
@@ -220,7 +220,14 @@ impl Seek for Tracked<'_> {
 }
 
 /// Bytes the save will write: unchanged entries (compressed, as copied) plus new text.
-fn expected_total(src: &Path, changes: &HashMap<String, String>) -> Result<u64, String> {
+fn expected_total(
+    src: &Path,
+    changes: &HashMap<String, String>,
+    layout: Option<&[LayoutEntry]>,
+) -> Result<u64, String> {
+    if let Some(layout) = layout {
+        return layout_total(src, changes, layout);
+    }
     let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
     let mut total = 0u64;
     for i in 0..archive.len() {
@@ -232,6 +239,204 @@ fn expected_total(src: &Path, changes: &HashMap<String, String>) -> Result<u64, 
     }
     total += changes.values().map(|t| t.len() as u64).sum::<u64>();
     Ok(total)
+}
+
+/// Where an entry of the saved book gets its bytes from.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Source {
+    /// Copied from the open book, under the entry's (possibly new) name.
+    Archive { name: String },
+    /// Text from the save's `changes`, keyed by the entry's name.
+    Text,
+    /// A file on disk (for example an image the user added). Copied in on save.
+    Disk { path: String },
+}
+
+/// One entry of the saved book, in archive order. Entries that are not listed are removed.
+#[derive(Deserialize, Clone, Debug)]
+pub struct LayoutEntry {
+    pub name: String,
+    pub from: Source,
+}
+
+/// Formats that are already compressed: stored as they are, not deflated again.
+fn is_precompressed(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "woff" | "woff2" | "mp3" | "m4a" | "m4b" | "aac"
+            | "ogg" | "opus" | "flac" | "mp4" | "m4v" | "webm" | "mov" | "ogv"
+    )
+}
+
+/// A name is a plain archive path: relative, no empty, "." or ".." parts, no backslashes.
+fn check_entry_name(name: &str) -> Result<(), String> {
+    let bad = name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+        || name.split('/').any(|part| part.is_empty() || part == "." || part == "..");
+    if bad {
+        Err(format!("\"{name}\" is not a valid file name in the book."))
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks a layout before anything is written: names, sources, and that the book stays readable.
+fn validate_layout(
+    src: &Path,
+    changes: &HashMap<String, String>,
+    layout: &[LayoutEntry],
+) -> Result<(), String> {
+    let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
+    let container = utf8(
+        read_raw(&mut archive, "META-INF/container.xml")?,
+        "META-INF/container.xml",
+    )?;
+    let opf = find_opf_path(&container)?;
+
+    let mut names = HashSet::new();
+    for entry in layout {
+        if entry.name == "mimetype" {
+            continue;
+        }
+        check_entry_name(&entry.name)?;
+        if !names.insert(entry.name.as_str()) {
+            return Err(format!("Two files would be saved as \"{}\".", entry.name));
+        }
+        match &entry.from {
+            Source::Archive { name } => {
+                if archive.index_for_name(name).is_none() {
+                    return Err(format!("\"{name}\" is no longer in the book."));
+                }
+            }
+            Source::Text => {
+                if !changes.contains_key(&entry.name) {
+                    return Err(format!("No text was given for \"{}\".", entry.name));
+                }
+            }
+            Source::Disk { path } => {
+                if !Path::new(path).is_file() {
+                    return Err(format!("The file \"{path}\" could not be read."));
+                }
+            }
+        }
+    }
+
+    if let Some(clash) = names
+        .iter()
+        .find(|name| names.iter().any(|other| other.starts_with(&format!("{name}/"))))
+    {
+        return Err(format!("\"{clash}\" is both a file and a folder."));
+    }
+    if !names.contains(opf.as_str()) || !names.contains("META-INF/container.xml") {
+        return Err("The package file and META-INF/container.xml must stay in the book.".to_string());
+    }
+    Ok(())
+}
+
+/// Bytes the layout will write (compressed size for copied entries, the length of the rest).
+fn layout_total(
+    src: &Path,
+    changes: &HashMap<String, String>,
+    layout: &[LayoutEntry],
+) -> Result<u64, String> {
+    let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
+    let mut total = 0u64;
+    for entry in layout {
+        if entry.name == "mimetype" {
+            continue;
+        }
+        total += match &entry.from {
+            Source::Archive { name } => {
+                let index = archive
+                    .index_for_name(name)
+                    .ok_or_else(|| format!("\"{name}\" is no longer in the book."))?;
+                archive.by_index_raw(index).map_err(err)?.compressed_size()
+            }
+            Source::Text => changes.get(&entry.name).map_or(0, |t| t.len() as u64),
+            Source::Disk { path } => fs::metadata(path).map_err(err)?.len(),
+        };
+    }
+    Ok(total)
+}
+
+/// Writes the book described by `layout`: entries in that order, with `mimetype` first.
+fn write_layout<W: Write + Seek>(
+    src: &Path,
+    sink: W,
+    changes: &HashMap<String, String>,
+    layout: &[LayoutEntry],
+) -> Result<(), String> {
+    let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
+    let mut writer = ZipWriter::new(sink);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    writer.start_file("mimetype", stored).map_err(err)?;
+    writer.write_all(b"application/epub+zip").map_err(err)?;
+
+    for entry in layout {
+        if entry.name == "mimetype" {
+            continue;
+        }
+        match &entry.from {
+            Source::Archive { name } => {
+                // Copied as they are (no recompression), under the entry's new name.
+                let index = archive
+                    .index_for_name(name)
+                    .ok_or_else(|| format!("\"{name}\" is no longer in the book."))?;
+                let raw = archive.by_index_raw(index).map_err(err)?;
+                writer.raw_copy_file_rename(raw, entry.name.as_str()).map_err(err)?;
+            }
+            Source::Text => {
+                let text = changes
+                    .get(&entry.name)
+                    .ok_or_else(|| format!("No text was given for \"{}\".", entry.name))?;
+                writer.start_file(&entry.name, deflated).map_err(err)?;
+                writer.write_all(text.as_bytes()).map_err(err)?;
+            }
+            Source::Disk { path } => {
+                let method = if is_precompressed(&entry.name) { stored } else { deflated };
+                writer.start_file(&entry.name, method).map_err(err)?;
+                let mut file = File::open(path).map_err(err)?;
+                // Goes through the tracked sink, so progress and cancel apply to large files too.
+                std::io::copy(&mut file, &mut writer).map_err(err)?;
+            }
+        }
+    }
+
+    writer.finish().map_err(err)?;
+    Ok(())
+}
+
+/// Entry names that a save changes or removes: edited text, and archive entries that are removed
+/// or renamed away. `UnpackCache::rebind` uses this so unchanged media stays unpacked.
+pub fn changed_entries(
+    src: &Path,
+    changes: &HashMap<String, String>,
+    layout: Option<&[LayoutEntry]>,
+) -> Result<HashSet<String>, String> {
+    let mut changed: HashSet<String> = changes.keys().cloned().collect();
+    if let Some(layout) = layout {
+        let kept: HashSet<&str> = layout
+            .iter()
+            .filter_map(|e| match &e.from {
+                Source::Archive { name } if *name == e.name => Some(e.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
+        for i in 0..archive.len() {
+            let name = archive.by_index_raw(i).map_err(err)?.name().map_err(err)?.into_owned();
+            if !kept.contains(name.as_str()) {
+                changed.insert(name);
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn disk_message(e: &std::io::Error) -> String {
@@ -246,11 +451,16 @@ pub fn save_with_progress(
     src: &Path,
     dest: &Path,
     changes: &HashMap<String, String>,
+    layout: Option<&[LayoutEntry]>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), SaveError> {
+    if let Some(layout) = layout {
+        // Checked before anything is written, so a bad layout never touches the disk.
+        validate_layout(src, changes, layout).map_err(SaveError::Failed)?;
+    }
     let tmp = tmp_path(dest);
-    let total = expected_total(src, changes).map_err(SaveError::Failed)?;
+    let total = expected_total(src, changes, layout).map_err(SaveError::Failed)?;
     let file = File::create(&tmp).map_err(|e| SaveError::Failed(disk_message(&e)))?;
     let mut sink = Tracked {
         file,
@@ -261,7 +471,7 @@ pub fn save_with_progress(
         progress,
     };
 
-    let written = write_book(src, &mut sink, changes).and_then(|_| {
+    let written = write_book(src, &mut sink, changes, layout).and_then(|_| {
         sink.file.flush().map_err(|e| e.to_string())
     });
     if written.is_ok() {
@@ -289,7 +499,11 @@ fn write_book<W: Write + Seek>(
     src: &Path,
     sink: W,
     changes: &HashMap<String, String>,
+    layout: Option<&[LayoutEntry]>,
 ) -> Result<(), String> {
+    if let Some(layout) = layout {
+        return write_layout(src, sink, changes, layout);
+    }
     let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
     let mut writer = ZipWriter::new(sink);
 
@@ -1237,6 +1451,144 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn entry(name: &str, from: Source) -> LayoutEntry {
+        LayoutEntry {
+            name: name.to_string(),
+            from,
+        }
+    }
+
+    fn archive(name: &str) -> Source {
+        Source::Archive {
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn layout_renames_copy_bytes_unchanged_and_keep_mimetype_first() {
+        let dir = temp_dir("layout-rename");
+        let src = sample(&dir);
+        let dest = dir.join("out.epub");
+        let layout = vec![
+            entry("META-INF/container.xml", archive("META-INF/container.xml")),
+            entry("OEBPS/content.opf", archive("OEBPS/content.opf")),
+            entry("OEBPS/text/intro.xhtml", archive("OEBPS/text/ch1.xhtml")),
+            entry("OEBPS/style.css", archive("OEBPS/style.css")),
+            entry("OEBPS/art/cover.png", archive("OEBPS/images/cover art.png")),
+        ];
+        let cancel = AtomicBool::new(false);
+        save_with_progress(&src, &dest, &HashMap::new(), Some(&layout), &cancel, &mut |_, _| {}).unwrap();
+
+        assert_eq!(read_text(&dest, "OEBPS/text/intro.xhtml").unwrap(), CH1);
+        assert_eq!(read_bytes(&dest, "OEBPS/art/cover.png").unwrap(), PNG);
+        assert!(read_text(&dest, "OEBPS/text/ch1.xhtml").is_err());
+
+        let mut zip = ZipArchive::new(File::open(&dest).unwrap()).unwrap();
+        let first = zip.by_index(0).unwrap();
+        assert_eq!(first.name().unwrap(), "mimetype");
+        assert_eq!(first.compression(), CompressionMethod::Stored);
+
+        // Only the renamed and removed archive entries are reported as changed.
+        let changed = changed_entries(&src, &HashMap::new(), Some(&layout)).unwrap();
+        assert!(changed.contains("OEBPS/text/ch1.xhtml"));
+        assert!(changed.contains("OEBPS/images/cover art.png"));
+        assert!(!changed.contains("OEBPS/style.css"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn layout_delete_add_text_and_disk_file() {
+        let dir = temp_dir("layout-add");
+        let src = sample(&dir);
+        let dest = dir.join("out.epub");
+        let extra = dir.join("extra.bin");
+        fs::write(&extra, [1u8, 2, 3]).unwrap();
+        let layout = vec![
+            entry("META-INF/container.xml", archive("META-INF/container.xml")),
+            entry("OEBPS/content.opf", archive("OEBPS/content.opf")),
+            entry("OEBPS/text/ch1.xhtml", archive("OEBPS/text/ch1.xhtml")),
+            // OEBPS/style.css is left out, so it is deleted.
+            entry("OEBPS/notes.txt", Source::Text),
+            entry("OEBPS/extra.bin", Source::Disk { path: extra.to_string_lossy().into_owned() }),
+        ];
+        let changes = HashMap::from([("OEBPS/notes.txt".to_string(), "hello".to_string())]);
+        let cancel = AtomicBool::new(false);
+        save_with_progress(&src, &dest, &changes, Some(&layout), &cancel, &mut |_, _| {}).unwrap();
+
+        assert!(read_text(&dest, "OEBPS/style.css").is_err());
+        assert_eq!(read_text(&dest, "OEBPS/notes.txt").unwrap(), "hello");
+        assert_eq!(read_bytes(&dest, "OEBPS/extra.bin").unwrap(), vec![1, 2, 3]);
+        assert_eq!(read_text(&dest, "OEBPS/text/ch1.xhtml").unwrap(), CH1);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn layout_validation_refuses_bad_layouts_and_writes_nothing() {
+        let dir = temp_dir("layout-bad");
+        let src = sample(&dir);
+        let dest = dir.join("out.epub");
+        let core = |extra: Vec<LayoutEntry>| {
+            let mut l = vec![
+                entry("META-INF/container.xml", archive("META-INF/container.xml")),
+                entry("OEBPS/content.opf", archive("OEBPS/content.opf")),
+            ];
+            l.extend(extra);
+            l
+        };
+        let text = |n: &str| (n.to_string(), "x".to_string());
+        let cases: Vec<(Vec<LayoutEntry>, HashMap<String, String>, &str)> = vec![
+            (
+                core(vec![entry("A.xhtml", archive("OEBPS/text/ch1.xhtml")), entry("A.xhtml", archive("OEBPS/style.css"))]),
+                HashMap::new(),
+                "Two files",
+            ),
+            (vec![entry("OEBPS/content.opf", archive("OEBPS/content.opf"))], HashMap::new(), "must stay"),
+            (core(vec![entry("x.css", archive("gone.css"))]), HashMap::new(), "no longer in the book"),
+            (core(vec![entry("../evil.css", archive("OEBPS/style.css"))]), HashMap::new(), "not a valid"),
+            (
+                core(vec![entry("OEBPS/a", Source::Text), entry("OEBPS/a/b", Source::Text)]),
+                HashMap::from([text("OEBPS/a"), text("OEBPS/a/b")]),
+                "both a file and a folder",
+            ),
+        ];
+        let cancel = AtomicBool::new(false);
+        for (layout, changes, expected) in cases {
+            match save_with_progress(&src, &dest, &changes, Some(&layout), &cancel, &mut |_, _| {}) {
+                Err(SaveError::Failed(message)) => assert!(message.contains(expected), "{message} vs {expected}"),
+                other => panic!("expected a failure containing {expected:?}, got {other:?}"),
+            }
+            assert!(!dest.exists(), "a refused layout must not create the output");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_while_copying_a_disk_file_leaves_the_original_untouched() {
+        let dir = temp_dir("layout-cancel");
+        let src = sample(&dir);
+        let original = fs::read(&src).unwrap();
+        let dest = src.clone();
+        let big = dir.join("big.bin");
+        fs::write(&big, incompressible(3 * 1024 * 1024)).unwrap();
+        let layout = vec![
+            entry("META-INF/container.xml", archive("META-INF/container.xml")),
+            entry("OEBPS/content.opf", archive("OEBPS/content.opf")),
+            entry("OEBPS/text/ch1.xhtml", archive("OEBPS/text/ch1.xhtml")),
+            entry("OEBPS/style.css", archive("OEBPS/style.css")),
+            entry("OEBPS/big.bin", Source::Disk { path: big.to_string_lossy().into_owned() }),
+        ];
+        let cancel = AtomicBool::new(false);
+        let result = save_with_progress(&src, &dest, &HashMap::new(), Some(&layout), &cancel, &mut |_, _| {
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(result, Err(SaveError::Cancelled));
+        assert_eq!(fs::read(&src).unwrap(), original);
+        assert!(!tmp_path(&dest).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn civil_from_days_matches_known_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
@@ -1483,7 +1835,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let mut reports: Vec<(u64, u64)> = Vec::new();
-        save_with_progress(&src, &dest, &HashMap::new(), &cancel, &mut |done, total| {
+        save_with_progress(&src, &dest, &HashMap::new(), None, &cancel, &mut |done, total| {
             reports.push((done, total));
         })
         .unwrap();
@@ -1507,7 +1859,7 @@ mod tests {
         let dest = dir.join("out.epub");
 
         let cancel = AtomicBool::new(false);
-        let result = save_with_progress(&src, &dest, &HashMap::new(), &cancel, &mut |done, _| {
+        let result = save_with_progress(&src, &dest, &HashMap::new(), None, &cancel, &mut |done, _| {
             if done > 0 {
                 cancel.store(true, Ordering::Relaxed);
             }

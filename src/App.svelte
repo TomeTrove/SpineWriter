@@ -16,6 +16,7 @@
   import { media } from "./lib/media.svelte";
   import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
   import Toasts from "./lib/Toasts.svelte";
+  import Dialog from "./lib/Dialog.svelte";
 
   // Runs an action and shows any failure in the status bar instead of throwing.
   async function run(action: () => Promise<unknown>) {
@@ -141,6 +142,7 @@
 </div>
 
 <Toasts />
+<Dialog />
 
 <style>
   .app {

@@ -492,6 +492,7 @@ impl SaveJob {
 fn start_save(
     dest: Option<String>,
     changes: HashMap<String, String>,
+    layout: Option<Vec<epub::LayoutEntry>>,
     app: AppHandle,
     state: State<'_, BookState>,
     jobs: State<'_, SaveJob>,
@@ -510,7 +511,7 @@ fn start_save(
     let worker = app.clone();
     let spawned = std::thread::Builder::new()
         .name("save".into())
-        .spawn(move || run_save(worker, id, src, dest, changes, cancel));
+        .spawn(move || run_save(worker, id, src, dest, changes, layout, cancel));
     if let Err(e) = spawned {
         jobs.finish(id);
         return Err(e.to_string());
@@ -534,11 +535,15 @@ fn run_save(
     src: PathBuf,
     dest: PathBuf,
     changes: HashMap<String, String>,
+    layout: Option<Vec<epub::LayoutEntry>>,
     cancel: Arc<AtomicBool>,
 ) {
-    let changed: HashSet<String> = changes.keys().cloned().collect();
+    // Works out what changes before the save overwrites `src` (Save in place). If that fails,
+    // the save itself fails the same way below, so falling back to the text changes is enough.
+    let changed: HashSet<String> = epub::changed_entries(&src, &changes, layout.as_deref())
+        .unwrap_or_else(|_| changes.keys().cloned().collect());
     let progress_app = app.clone();
-    let result = epub::save_with_progress(&src, &dest, &changes, &cancel, &mut |done, total| {
+    let result = epub::save_with_progress(&src, &dest, &changes, layout.as_deref(), &cancel, &mut |done, total| {
         let _ = progress_app.emit(
             "save-progress",
             serde_json::json!({ "id": id, "done": done, "total": total }),

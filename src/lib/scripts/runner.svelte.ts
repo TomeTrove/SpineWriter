@@ -68,7 +68,7 @@ class Runner {
       fileName: name,
       inputPath: book.path,
       opfPath: book.opf_path,
-      entries: book.entries.map((entry) => entry.name),
+      entries: store.entries.map((entry) => entry.name),
       dryRun,
     };
     worker.postMessage(request);
@@ -128,7 +128,7 @@ class Runner {
         return text;
       }
       case "readBinary":
-        return api.readBytes(String(args[0]));
+        return store.readBytes(String(args[0]));
       case "exportFile":
         await this.exportFile(String(args[0]), String(args[1]));
         return undefined;
