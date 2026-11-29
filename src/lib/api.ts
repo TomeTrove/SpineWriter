@@ -46,6 +46,13 @@ export interface Par {
   end_ms: number;
 }
 
+/** A collection the book belongs to, other than its series. `kind` is "set" or "series" (or empty). */
+export interface Collection {
+  name: string;
+  kind: string;
+  position: string;
+}
+
 /** A person with a role: `role` is a MARC relator code such as "nrt". */
 export interface Contributor {
   name: string;
@@ -72,6 +79,8 @@ export interface Metadata {
   /** Series name and position (the book's collection). */
   series: string;
   series_index: string;
+  /** Collections the book belongs to, other than its series. */
+  collections: Collection[];
   /** People with a role other than author (narrator, translator, illustrator, editor, …). */
   contributors: Contributor[];
   /** Read-only: shown in the form but never written. */

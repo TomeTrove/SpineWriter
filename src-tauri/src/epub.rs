@@ -1012,6 +1012,8 @@ pub struct Metadata {
     /// Series name and position, kept in the package file by `people`.
     pub series: String,
     pub series_index: String,
+    /// Collections the book belongs to, other than its series (sets, for example).
+    pub collections: Vec<crate::people::Collection>,
     /// People with a role other than author: narrators, translators, illustrators, editors, ….
     pub contributors: Vec<crate::people::Contributor>,
     /// Read from the OPF, never written by `apply_metadata`.
@@ -1041,6 +1043,12 @@ impl Metadata {
             rights: clean(&self.rights),
             series: clean(&self.series),
             series_index: clean(&self.series_index),
+            collections: self
+                .collections
+                .iter()
+                .map(|c| crate::people::Collection { name: clean(&c.name), kind: clean(&c.kind), position: clean(&c.position) })
+                .filter(|c| !c.name.is_empty())
+                .collect(),
             contributors: self
                 .contributors
                 .iter()
@@ -1141,6 +1149,7 @@ pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
     m.series = people.series;
     m.series_index = people.series_index;
     m.contributors = people.contributors;
+    m.collections = people.collections;
     Ok(m)
 }
 
@@ -1310,6 +1319,7 @@ pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
         series: wanted.series.clone(),
         series_index: wanted.series_index.clone(),
         contributors: wanted.contributors.clone(),
+        collections: wanted.collections.clone(),
     };
     let text = crate::people::write(&text, &people)?;
     let text = crate::subjects::write(&text, &wanted.subjects)?;
@@ -1777,6 +1787,26 @@ mod tests {
         assert!(back.contributors.iter().any(|c| c.name == "New Narrator" && c.role == "nrt"));
         assert!(written.contains("Eve Editor"), "the editor credit is kept");
         assert!(!written.contains("Old Narrator"), "the replaced narrator is gone");
+    }
+
+    #[test]
+    fn collections_are_kept_apart_from_the_series() {
+        let mut m = Metadata::default();
+        m.title = "Book".into();
+        m.series = "The Lantern Saga".into();
+        m.series_index = "2".into();
+        m.collections = vec![
+            crate::people::Collection { name: "Dark Fantasy Set".into(), kind: "set".into(), position: String::new() },
+            crate::people::Collection { name: "Night Shelf".into(), kind: "series".into(), position: "1.5".into() },
+        ];
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title></metadata></package>";
+        let written = apply_metadata(opf, &m).unwrap();
+        let back = parse_metadata(&written).unwrap();
+        assert_eq!(back.series, "The Lantern Saga");
+        assert_eq!(back.series_index, "2");
+        assert_eq!(back.collections, m.collections);
+        assert!(written.contains(r#"property="collection-type">set</meta>"#));
+        assert_eq!(apply_metadata(&written, &m).unwrap(), written);
     }
 
     #[test]

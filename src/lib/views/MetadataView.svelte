@@ -145,6 +145,10 @@
     changePeople();
   }
 
+  function addCollection() {
+    meta!.collections.push({ name: "", kind: "set", position: "" });
+  }
+
   function addSubject() {
     meta!.subjects.push({ label: "", authority: "", term: "" });
   }
@@ -243,6 +247,37 @@
         <input type="text" bind:value={meta.series_index} onchange={commit} placeholder="e.g. 2" />
       </label>
     </div>
+
+    <fieldset>
+      <legend>Collections</legend>
+      {#each meta.collections as collection, i (i)}
+        <div class="row">
+          <input
+            type="text"
+            bind:value={collection.name}
+            onchange={commit}
+            placeholder="Collection name"
+            aria-label="Collection {i + 1}"
+          />
+          <select bind:value={collection.kind} onchange={commit} aria-label="Type for collection {i + 1}">
+            <option value="set">Set</option>
+            {#if collection.kind && collection.kind !== "set"}
+              <option value={collection.kind}>{collection.kind === "series" ? "Series" : collection.kind}</option>
+            {/if}
+          </select>
+          <input
+            type="text"
+            class="position"
+            bind:value={collection.position}
+            onchange={commit}
+            placeholder="No."
+            aria-label="Number in collection {i + 1}"
+          />
+          <button type="button" onclick={() => removeRow(meta!.collections, i)} aria-label="Remove collection">×</button>
+        </div>
+      {/each}
+      <button type="button" class="add" onclick={addCollection}>Add collection</button>
+    </fieldset>
 
 
     <label>

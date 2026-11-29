@@ -21,12 +21,32 @@ pub struct Contributor {
     pub role: String,
 }
 
+/// A collection the book belongs to, other than its series. `kind` is its `collection-type`
+/// (the spec's "set" or "series"; empty when not given) and `position` its place in it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Collection {
+    pub name: String,
+    pub kind: String,
+    pub position: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct People {
     pub series: String,
     /// The position in the series, as text (for example "2" or "1.5").
     pub series_index: String,
     pub contributors: Vec<Contributor>,
+    pub collections: Vec<Collection>,
+}
+
+/// The text of the refinement `property` of the element with this id, or empty when there is none.
+fn refinement_text(items: &[Item], id: &str, property: &str) -> String {
+    let target = format!("#{id}");
+    items
+        .iter()
+        .find(|i| i.is_meta(property) && i.get("refines") == Some(target.as_str()))
+        .map(|i| i.text.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// One direct child of `<metadata>`: its local name, attributes, and text. The text is not
@@ -144,18 +164,24 @@ pub fn read(opf: &str) -> Result<People, String> {
         }
     }
 
-    if let Some(collection) = items.iter().find(|i| i.is_meta("belongs-to-collection")) {
-        people.series = collection.text.trim().to_string();
-        if let Some(id) = collection.get("id") {
-            let target = format!("#{id}");
-            if let Some(position) = items
-                .iter()
-                .find(|i| i.is_meta("group-position") && i.get("refines") == Some(target.as_str()))
-            {
-                people.series_index = position.text.trim().to_string();
-            }
+    // The first collection of kind series (or with no kind) is the book's series. Every other
+    // collection is listed as a collection.
+    let found: Vec<&Item> = items.iter().filter(|i| i.is_meta("belongs-to-collection")).collect();
+    let mut series_found = false;
+    for item in &found {
+        let name = item.text.trim().to_string();
+        let id = item.get("id").unwrap_or("");
+        let kind = refinement_text(&items, id, "collection-type");
+        let position = refinement_text(&items, id, "group-position");
+        if !series_found && (kind.is_empty() || kind == "series") {
+            series_found = true;
+            people.series = name;
+            people.series_index = position;
+        } else {
+            people.collections.push(Collection { name, kind, position });
         }
-    } else {
+    }
+    if found.is_empty() {
         // Calibre's convention, for books that only have that.
         let calibre = |name: &str| {
             items
@@ -297,6 +323,31 @@ fn snippet(people: &People, prefix: &str) -> String {
             ));
         }
         xml.push_str(&format!("\n    <meta name=\"calibre:series\" content=\"{}\"/>", xml_escape(series)));
+    }
+    for (n, c) in people.collections.iter().enumerate() {
+        let name = c.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let id = format!("sw-collection-{}", n + 1);
+        xml.push_str(&format!(
+            "\n    <meta property=\"belongs-to-collection\" id=\"{id}\">{}</meta>",
+            xml_escape(name)
+        ));
+        let kind = c.kind.trim();
+        if !kind.is_empty() {
+            xml.push_str(&format!(
+                "\n    <meta refines=\"#{id}\" property=\"collection-type\">{}</meta>",
+                xml_escape(kind)
+            ));
+        }
+        let position = c.position.trim();
+        if !position.is_empty() {
+            xml.push_str(&format!(
+                "\n    <meta refines=\"#{id}\" property=\"group-position\">{}</meta>",
+                xml_escape(position)
+            ));
+        }
     }
     xml
 }
