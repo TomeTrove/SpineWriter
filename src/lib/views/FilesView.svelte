@@ -7,6 +7,7 @@
   import ImageView from "../ImageView.svelte";
   import AudioView from "./AudioView.svelte";
   import VideoView from "./VideoView.svelte";
+  import { isExternalName } from "../files/external";
 </script>
 
 <div class="files">
@@ -22,7 +23,9 @@
     <Tabs />
 
     <div class="content">
-      {#if !store.book}
+      {#if store.active !== null && isExternalName(store.active)}
+        <Editor />
+      {:else if !store.book}
         <div class="empty">Open an EPUB from the File menu to start editing.</div>
       {:else if store.activeEntry}
         {@const entry = store.activeEntry}

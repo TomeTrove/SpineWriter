@@ -12,6 +12,7 @@ import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
 import {
   dirOf,
   folderMoves,
+  isChapterPath,
   isInside,
   joinPath,
   kindFor,
@@ -20,6 +21,8 @@ import {
   relativeHref,
   validatePath,
 } from "./files/paths";
+import { externalName, externalPath, folderChoices, folderOptions, isExternalName } from "./files/external";
+import { dialogs } from "./dialogs.svelte";
 import { chapterTemplate } from "./files/templates";
 
 const DIALOG_TITLE = "SpineWriter";
@@ -49,6 +52,25 @@ class Store {
   externalVersion = $state(0);
 
   readonly dirty = new SvelteSet<string>();
+
+  /**
+   * Text files outside the book opened as tabs (named by `externalName`). Kept apart from the
+   * book: they are never part of its layout, save or overlay, and they do not bump `revision`.
+   */
+  private extStates = new Map<string, EditorState>();
+  /** Each external file's line endings and byte order mark, restored when it is saved. */
+  private extInfo = new Map<string, { crlf: boolean; bom: boolean }>();
+  readonly externalDirty = new SvelteSet<string>();
+
+  /** Whether a tab has unsaved edits, in the book or outside it. */
+  isDirty(name: string): boolean {
+    return this.dirty.has(name) || this.externalDirty.has(name);
+  }
+
+  /** Whether anything at all is unsaved: the book, or an external file. Used for the window and quit. */
+  get anyDirty(): boolean {
+    return this.hasDirty || this.externalDirty.size > 0;
+  }
 
   /**
    * Editor states for dirty files only. Clean files are not kept in memory:
@@ -160,10 +182,103 @@ class Store {
       return;
     }
     if (!isEpubPath(path)) {
-      throw new Error(`Unsupported file type: ${baseName(path)}`);
+      // Any other file is opened as a text tab; it does not touch the open book.
+      await this.openExternal(path);
+      return;
     }
     if (!(await this.confirmDiscard())) return;
     await this.open(path);
+  }
+
+  /**
+   * Opens a text file from outside the book as a tab in the Files editor. A clean tab for the same
+   * file is re-read from disk; a tab with unsaved edits is just shown.
+   */
+  async openExternal(path: string): Promise<void> {
+    const name = externalName(path);
+    if (this.externalDirty.has(name) && this.extStates.has(name)) {
+      this.openFile(name);
+      ui.setView("files");
+      return;
+    }
+    const opened = await api.openExternal(path);
+    const cm = await import("./cm");
+    const state = await cm.makeState(kindFor(path), opened.text, (s) => this.externalEdited(name, s), false);
+    this.extStates.set(name, state);
+    this.extInfo.set(name, { crlf: opened.crlf, bom: opened.bom });
+    this.externalDirty.delete(name);
+    this.openFile(name);
+    ui.setView("files");
+  }
+
+  /** An edit to an external file: it becomes unsaved. The book is not affected. */
+  private externalEdited(name: string, state: EditorState): void {
+    this.extStates.set(name, state);
+    this.externalDirty.add(name);
+  }
+
+  /** Saves an external file back to its place on disk. */
+  private async saveExternal(name: string): Promise<void> {
+    const state = this.extStates.get(name);
+    const info = this.extInfo.get(name);
+    if (!state || !info) return;
+    const path = externalPath(name);
+    const text = state.doc.toString();
+    // The settings file must stay valid JSON, or the app would keep the last good settings.
+    if (path === settings.path) {
+      try {
+        JSON.parse(text);
+      } catch (e) {
+        notify.warning(`Not saved: settings.json is not valid JSON (${(e as Error).message}).`);
+        return;
+      }
+    }
+    try {
+      await api.writeExternal(path, text, info.crlf, info.bom);
+    } catch (e) {
+      notify.error(`Could not save ${baseName(path)}: ${e}`);
+      return;
+    }
+    this.externalDirty.delete(name);
+    if (path === settings.path) await settings.reload();
+    notify.success(`Saved ${baseName(path)}`);
+  }
+
+  /** Removes an external tab and its state, without asking. */
+  private dropExternal(name: string): void {
+    this.extStates.delete(name);
+    this.extInfo.delete(name);
+    this.externalDirty.delete(name);
+    this.closeTabs(new Set([name]));
+  }
+
+  /** Asks which folder of the book to put an external file in (from the folders that exist), then adds it. */
+  async addExternalWithPrompt(name: string): Promise<boolean> {
+    if (!this.book || !this.extStates.has(name)) return false;
+    const folders = folderChoices(this.entries.map((e) => e.name), this.emptyFolders);
+    const folder = await dialogs.choose(
+      "Add to book",
+      `Choose the folder in the book for "${baseName(externalPath(name))}".`,
+      folderOptions(folders),
+      "",
+      "Add",
+    );
+    if (folder === null) return false;
+    return this.addExternalToBook(name, folder);
+  }
+
+  /**
+   * Adds an external file to the book in `folder` and converts its tab to the book's file: the
+   * current text goes into the book, and the disk file is left as it is.
+   */
+  async addExternalToBook(name: string, folder: string): Promise<boolean> {
+    const state = this.extStates.get(name);
+    if (!state || !this.book) return false;
+    const path = joinPath(folder, baseName(externalPath(name)));
+    const added = await this.createText(path, state.doc.toString(), isChapterPath(path));
+    if (!added) return false;
+    this.dropExternal(name);
+    return true;
   }
 
   /** Refuses to replace the open book while a save runs. Shows a warning when it does. */
@@ -190,7 +305,8 @@ class Store {
     media.unloadFromBook();
     reader.resetSelection();
     this.book = book;
-    this.tabs = [];
+    // External tabs are not part of the book, so they stay open across books.
+    this.tabs = this.tabs.filter(isExternalName);
     this.active = null;
     this.dirty.clear();
     this.states.clear();
@@ -229,6 +345,18 @@ class Store {
   }
 
   async closeTab(name: string): Promise<void> {
+    if (isExternalName(name)) {
+      if (this.externalDirty.has(name)) {
+        const { ask } = await import("@tauri-apps/plugin-dialog");
+        const discard = await ask(`"${baseName(externalPath(name))}" has unsaved changes. Close and discard them?`, {
+          title: DIALOG_TITLE,
+          kind: "warning",
+        });
+        if (!discard) return;
+      }
+      this.dropExternal(name);
+      return;
+    }
     if (this.dirty.has(name)) {
       // A new file has nothing on disk to go back to, so discarding its tab deletes it.
       if (this.files?.[name]?.kind === "text") {
@@ -269,6 +397,11 @@ class Store {
    * otherwise a fresh one built from the archive.
    */
   async loadState(name: string): Promise<EditorState> {
+    if (isExternalName(name)) {
+      const open = this.extStates.get(name);
+      if (!open) throw new Error(`"${baseName(externalPath(name))}" is not open.`);
+      return open;
+    }
     const kept = this.states.get(name);
     if (kept) return kept;
     const [cm, text] = await Promise.all([import("./cm"), this.readArchive(name)]);
@@ -336,6 +469,7 @@ class Store {
 
   /** Current text of a file: unsaved text if it is dirty, otherwise what is on disk. */
   async currentText(name: string): Promise<string> {
+    if (isExternalName(name)) return this.extStates.get(name)?.doc.toString() ?? "";
     const state = this.states.get(name);
     return state ? state.doc.toString() : this.readArchive(name);
   }
@@ -681,6 +815,11 @@ class Store {
   // ----------------------------------------------------------------- saving
 
   async save(): Promise<void> {
+    // An external file in the active tab is saved to its own place on disk, with or without a book.
+    if (this.active !== null && isExternalName(this.active)) {
+      await this.saveExternal(this.active);
+      return;
+    }
     if (!this.book) return;
     await this.commit(null);
   }

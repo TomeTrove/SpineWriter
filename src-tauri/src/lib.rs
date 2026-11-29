@@ -1,4 +1,5 @@
 mod epub;
+mod external;
 mod identifiers;
 mod people;
 mod media;
@@ -416,8 +417,6 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
 
     let sep_open = PredefinedMenuItem::separator(app)?;
     let sep_save = PredefinedMenuItem::separator(app)?;
-    let find = MenuItem::with_id(app, "find", "Find in Book…", true, None::<&str>)?;
-    let run_script = MenuItem::with_id(app, "run_script", "Run Script…", true, None::<&str>)?;
     let format_current = MenuItem::with_id(app, "format", "Format Current", true, None::<&str>)?;
     let format_all = MenuItem::with_id(app, "format_all", "Format All", true, None::<&str>)?;
     let format_menu = Submenu::with_items(app, "Format", true, &[&format_current, &format_all])?;
@@ -437,8 +436,6 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
             &save,
             &save_as,
             &sep_save,
-            &find,
-            &run_script,
             &sep_quit,
             &quit,
         ],
@@ -677,6 +674,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(BookState::default())
         .manage(Overlay::default())
+        .manage(external::ExternalFiles::default())
         .manage(EntryCache::default())
         .manage(MediaState::default())
         .manage(SaveJob::default())
@@ -776,7 +774,8 @@ pub fn run() {
             settings::read_settings,
             settings::write_settings,
             settings::settings_path,
-            settings::reveal_settings
+            external::open_external,
+            external::write_external
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

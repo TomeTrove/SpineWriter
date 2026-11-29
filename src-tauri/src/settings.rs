@@ -52,39 +52,6 @@ pub fn settings_path(file: State<SettingsFile>) -> String {
     file.0.display().to_string()
 }
 
-/// Shows settings.json in the system file manager. The file is selected when it exists (Windows
-/// and macOS); otherwise, and on Linux, its folder opens.
-#[tauri::command]
-pub fn reveal_settings(file: State<SettingsFile>) -> Result<(), String> {
-    reveal(&file.0)
-}
-
-fn reveal(path: &Path) -> Result<(), String> {
-    let folder = path.parent().ok_or("settings.json has no folder")?;
-    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let exists = path.exists();
-    let spawned = if cfg!(target_os = "windows") {
-        let mut cmd = std::process::Command::new("explorer");
-        if exists {
-            cmd.arg(format!("/select,{}", path.display()));
-        } else {
-            cmd.arg(folder);
-        }
-        cmd.spawn()
-    } else if cfg!(target_os = "macos") {
-        let mut cmd = std::process::Command::new("open");
-        if exists {
-            cmd.arg("-R").arg(path);
-        } else {
-            cmd.arg(folder);
-        }
-        cmd.spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(folder).spawn()
-    };
-    spawned.map(|_| ()).map_err(|e| format!("Could not open the file manager: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

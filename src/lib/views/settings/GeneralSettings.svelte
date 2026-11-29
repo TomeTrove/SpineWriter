@@ -3,15 +3,16 @@
   import { api } from "../../api";
   import { notify } from "../../notify.svelte";
   import { settings } from "../../settings.svelte";
+  import { store } from "../../state.svelte";
 
   let folder = $state("");
   let error = $state<string | null>(null);
   let settingsError = $state<string | null>(null);
 
-  /** Opens settings.json's folder in the file manager with the file selected. */
-  async function revealSettings(): Promise<void> {
+  /** Opens settings.json as a tab in the Files editor. */
+  async function openSettings(): Promise<void> {
     try {
-      await api.revealSettings();
+      await store.openExternal(settings.path);
       settingsError = null;
     } catch (e) {
       settingsError = String(e);
@@ -73,7 +74,7 @@
       <code title={settings.path}>{settings.path || "…"}</code>
     </div>
     <div class="actions">
-      <button type="button" onclick={revealSettings} disabled={!settings.path}>Show in file explorer</button>
+      <button type="button" onclick={openSettings} disabled={!settings.path}>Edit settings.json</button>
     </div>
     {#if settingsError}
       <p class="error" role="alert">{settingsError}</p>

@@ -34,3 +34,15 @@ Press **Del**, or choose **Delete** from the menu. Before anything is deleted, S
 File changes are written when you save. Until then, new files are marked with **+**, and moved or renamed files show **→**, with the old name on hover. A banner above the tree says changes are waiting, with a **Discard** button that reopens the book as it is on disk.
 
 SpineWriter can't undo individual file operations. **Discard** is the way back to the saved book.
+
+## Text files outside the book
+
+You can edit text files that are not in the book, such as your settings file or a stylesheet on disk.
+
+- **File > Open** (or Ctrl+O) accepts text files as well as books. Pick **All files** to open anything else in the dialog.
+- The **Open files** list above the book's files holds them, with **Open file…** to add another. The Settings page's **Edit settings.json** button opens the settings file here too.
+- Save (Ctrl+S) writes a text file back to its own place on disk. Its line endings and byte order mark are kept. A settings file must stay valid JSON, or the save is refused.
+- **Add to book** copies the file's current text into the book, in the folder you choose. Its tab then becomes the book's file, and the file on disk is left as it was.
+- Files outside the book stay open when you open a different book. Closing one with unsaved edits asks first.
+
+Files outside the book are not searched by Find, not formatted by **Format all**, and not visible to scripts. Files larger than 8 MB, and files that are not UTF-8 text, cannot be opened.

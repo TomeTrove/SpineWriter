@@ -210,6 +210,17 @@ export const api = {
 
   settingsPath: () => invoke<string>("settings_path"),
 
-  /** Opens settings.json's folder in the file manager, with the file selected. */
-  revealSettings: () => invoke<void>("reveal_settings"),
+  /** Reads a text file the user chose, outside the book. Line endings and a BOM are reported. */
+  openExternal: (path: string) => invoke<ExternalText>("open_external", { path }),
+
+  /** Writes an opened external file back. Only paths opened this session are accepted. */
+  writeExternal: (path: string, text: string, crlf: boolean, bom: boolean) =>
+    invoke<void>("write_external", { path, text, crlf, bom }),
 };
+
+/** A text file outside the book as read: its text (LF endings) and what to restore on save. */
+export interface ExternalText {
+  text: string;
+  crlf: boolean;
+  bom: boolean;
+}

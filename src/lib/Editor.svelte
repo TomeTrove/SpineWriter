@@ -5,6 +5,7 @@
   import { settings } from "./settings.svelte";
   import { notify } from "./notify.svelte";
   import { baseName, isReadOnly } from "./util";
+  import { isExternalName } from "./files/external";
   import { languageForPath } from "./format/languages.ts";
   import { formatText } from "./format/format.ts";
 
@@ -108,6 +109,13 @@
     void action();
   }
 
+  /** Adds the open external file to the book, in a folder the user names. */
+  async function addActiveToBook(): Promise<void> {
+    const name = store.active;
+    if (name === null || !isExternalName(name)) return;
+    await store.addExternalWithPrompt(name);
+  }
+
   $effect(() => {
     const name = store.active;
     if (!name || !host) return;
@@ -169,6 +177,15 @@
     <button type="button" role="menuitem" onclick={() => runFromMenu(formatNow)}>
       Format Document <kbd>Shift+Alt+F</kbd>
     </button>
+    {#if store.active !== null && isExternalName(store.active)}
+      <button
+        type="button"
+        role="menuitem"
+        disabled={!store.book}
+        title={store.book ? "Copy this file into the book; its tab becomes the book's file" : "Open a book first"}
+        onclick={() => runFromMenu(addActiveToBook)}>Add to book…</button
+      >
+    {/if}
     <hr />
     <button type="button" role="menuitem" onclick={() => runFromMenu(() => copySelection(true))}>Cut</button>
     <button type="button" role="menuitem" onclick={() => runFromMenu(() => copySelection(false))}>Copy</button>

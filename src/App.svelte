@@ -40,6 +40,8 @@
         { name: "EPUB", extensions: ["epub"] },
         { name: "Audio", extensions: AUDIO_EXTENSION_LIST },
         { name: "Video", extensions: VIDEO_EXTENSION_LIST },
+        { name: "Text files", extensions: ["txt", "json", "md", "css", "xml", "opf", "ncx", "xhtml", "html", "js", "ts", "yaml", "yml", "svg"] },
+        { name: "All files", extensions: ["*"] },
       ],
     });
     if (typeof path === "string") await store.openAny(path);
@@ -111,7 +113,7 @@
         await api.cancelSave();
         await store.idle();
       }
-      if (!store.hasDirty) return;
+      if (!store.anyDirty) return;
       const { ask } = await import("@tauri-apps/plugin-dialog");
       const discard = await ask("You have unsaved changes. Quit and discard them?", {
         title: "SpineWriter",
@@ -137,7 +139,7 @@
   $effect(() => {
     // Book name (with a dot for unsaved edits), else the audio title, else the app name.
     const title = store.book
-      ? `${store.hasDirty ? "• " : ""}${store.title} — SpineWriter`
+      ? `${store.anyDirty ? "• " : ""}${store.title} — SpineWriter`
       : media.info
         ? `${media.info.title} — SpineWriter`
         : "SpineWriter";

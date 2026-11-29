@@ -4,28 +4,30 @@
   let input = $state("");
   let field: HTMLInputElement | undefined = $state();
 
-  // Reset the text each time a new prompt opens.
+  // Reset the text (or the choice) each time a new prompt opens.
   $effect(() => {
     const request = dialogs.request;
-    if (request?.kind === "prompt") {
+    if (request?.kind === "prompt" || request?.kind === "choose") {
       input = request.value;
-      queueMicrotask(() => {
-        field?.focus();
-        field?.select();
-      });
+      if (request.kind === "prompt") {
+        queueMicrotask(() => {
+          field?.focus();
+          field?.select();
+        });
+      }
     }
   });
 
   function accept(): void {
     const request = dialogs.request;
     if (!request) return;
-    dialogs.close(request.kind === "prompt" ? input : true);
+    dialogs.close(request.kind === "confirm" ? true : input);
   }
 
   function cancel(): void {
     const request = dialogs.request;
     if (!request) return;
-    dialogs.close(request.kind === "prompt" ? null : false);
+    dialogs.close(request.kind === "confirm" ? false : null);
   }
 
   function onKey(event: KeyboardEvent): void {
@@ -73,6 +75,12 @@
         >
           <input bind:this={field} bind:value={input} aria-label={request.title} />
         </form>
+      {:else if request.kind === "choose"}
+        <select bind:value={input} aria-label={request.title}>
+          {#each request.options as option (option.value)}
+            <option value={option.value}>{option.label}</option>
+          {/each}
+        </select>
       {/if}
 
       <div class="buttons">
@@ -132,7 +140,8 @@
     margin: 0 0 12px;
   }
 
-  input {
+  input,
+  select {
     width: 100%;
     box-sizing: border-box;
   }
