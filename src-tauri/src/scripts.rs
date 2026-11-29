@@ -14,6 +14,7 @@ use crate::{blocking, current_path, BookState};
 /// Seeded on first use. Existing files are never overwritten, so edits survive.
 const SEEDS: &[(&str, &str)] = &[
     ("spinewriter.d.ts", include_str!("../scripts-seed/spinewriter.d.ts")),
+    ("example-chapter-headings.ts", include_str!("../scripts-seed/example-chapter-headings.ts")),
     ("example-cleanup.ts", include_str!("../scripts-seed/example-cleanup.ts")),
     ("example-metadata.ts", include_str!("../scripts-seed/example-metadata.ts")),
 ];
@@ -256,7 +257,10 @@ mod tests {
         fs::write(dir.join("example-cleanup.ts"), "mine").unwrap();
         seed(&dir).unwrap();
         assert_eq!(fs::read_to_string(dir.join("example-cleanup.ts")).unwrap(), "mine");
-        assert_eq!(list(&dir).unwrap(), vec!["example-cleanup.ts", "example-metadata.ts"]);
+        assert_eq!(
+            list(&dir).unwrap(),
+            vec!["example-chapter-headings.ts", "example-cleanup.ts", "example-metadata.ts"]
+        );
     }
 
     #[test]

@@ -95,6 +95,17 @@ Scripts run in a separate worker inside the app, which keeps them from harming t
 
 A script that uses `node:fs` to write a file needs one change: replace the write with `ctx.exportFile(name, text)`.
 
+## Example: standardise chapter headings
+
+The `example-chapter-headings.ts` script gives every chapter the same opening headings:
+
+```html
+<h1>Chapter 5</h1>
+<h2>A Grand Adventure</h2>
+```
+
+It finds the number and title wherever the book puts them: in one heading or two, in either order, as digits, number words (`Five`) or roman numerals (`V`). Chapters that already match are left alone. Chapters without a number are numbered in reading order. A chapter without a title gets only the `<h1>`. Cover, contents and copyright pages are skipped. Run it with **Dry run** first to see each chapter's result in the log.
+
 ## Example: strip a suffix from the title
 
 ```ts
