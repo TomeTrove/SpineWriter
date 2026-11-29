@@ -12,8 +12,9 @@ The Files tab shows every file in the book, grouped by folder. A dot marks each 
 
 ## Move and rename
 
-- Press **F2**, or choose **Rename or move** from the right-click menu, to type a new path. With several files selected, you choose a destination folder.
-- Drag files onto a folder in the tree.
+- Press **F2**, or choose **Rename** from the right-click menu, to rename the selected file or folder in place. Press Enter to finish or Esc to cancel.
+- Choose **Move to…** to put one or several items in another folder, or drag them onto a folder in the tree.
+- Folders can be selected, renamed, moved and deleted the same way: everything inside moves with them.
 
 Links are updated to match. Chapter links, images, the stylesheet links in XHTML, and `url()` references in CSS are rewritten, and so are the package file's manifest and spine, so the book keeps working.
 

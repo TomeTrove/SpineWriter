@@ -8,7 +8,17 @@ import { ui } from "./ui.svelte";
 import { reader } from "./reader.svelte";
 import { addItem, manifestIds, removeItem, setCover } from "./files/opf";
 import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
-import { dirOf, joinPath, kindFor, manifestId, mediaTypeFor, relativeHref, validatePath } from "./files/paths";
+import {
+  dirOf,
+  folderMoves,
+  isInside,
+  joinPath,
+  kindFor,
+  manifestId,
+  mediaTypeFor,
+  relativeHref,
+  validatePath,
+} from "./files/paths";
 import { chapterTemplate } from "./files/templates";
 
 const DIALOG_TITLE = "SpineWriter";
@@ -395,6 +405,43 @@ class Store {
     for (const update of updates) await this.setText(update.name, update.text);
     this.revision++;
     return true;
+  }
+
+  /**
+   * Renames or moves whole folders (`from` folder -> `to` folder). Every file inside moves with
+   * its folder, through moveFiles, so links and the package file follow. Folders with no files
+   * yet are renamed in the list of empty folders.
+   */
+  async moveFolders(moves: Map<string, string>): Promise<boolean> {
+    if (!this.canChange() || moves.size === 0) return false;
+    const listing = this.listing();
+    const names = Object.keys(listing);
+
+    const fileMoves = new Map<string, string>();
+    const emptyNext: string[] = this.emptyFolders.slice();
+    for (const [from, rawTo] of moves) {
+      if (from === "") return this.fail("The top level cannot be moved.");
+      const checked = validatePath(rawTo);
+      if (!checked.ok) return this.fail(checked.error);
+      const to = checked.path;
+      if (to === from) continue;
+      if (isInside(to, from)) return this.fail("A folder cannot be moved into itself.");
+      for (const [name, target] of folderMoves(names, from, to)) fileMoves.set(name, target);
+      const i = emptyNext.indexOf(from);
+      if (i >= 0) emptyNext[i] = to;
+    }
+
+    if (fileMoves.size > 0) {
+      // Files of a moved folder are renamed in one operation, so links are rewritten once.
+      if (!(await this.moveFiles(fileMoves))) return false;
+    }
+    this.emptyFolders = emptyNext;
+    return true;
+  }
+
+  /** Forgets empty folders that are one of `folders` or inside one (used when they are deleted). */
+  forgetFolders(folders: string[]): void {
+    this.emptyFolders = this.emptyFolders.filter((f) => !folders.some((folder) => isInside(f, folder)));
   }
 
   /** Other files that link to any of `names`: where each link is and how it is written. */

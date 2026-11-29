@@ -6,62 +6,104 @@
   import { runner } from "./scripts/runner.svelte";
   import { notify } from "./notify.svelte";
   import { baseName } from "./util";
-  import { dirOf, isChapterPath, joinPath, validatePath } from "./files/paths";
+  import { dirOf, isChapterPath, isInside, joinPath, validatePath } from "./files/paths";
 
-  interface Folder {
-    dir: string;
+  /** A folder in the nested tree: its path, its subfolders, and the files directly inside it. */
+  interface TreeNode {
+    path: string;
+    children: Map<string, TreeNode>;
     files: string[];
   }
 
-  type Row = { kind: "folder"; dir: string } | { kind: "file"; name: string };
+  /** One line of the tree as shown: a folder or a file, indented by its depth. */
+  type VisibleRow =
+    | { kind: "folder"; path: string; name: string; depth: number }
+    | { kind: "file"; name: string; depth: number };
 
-  // Folders with their files in reading order (spine first, then by name).
-  function groupByFolder(entries: EntryInfo[], spine: string[], emptyFolders: string[]): Folder[] {
-    const order = new Map(spine.map((name, i) => [name, i]));
-    const folders = new Map<string, string[]>();
-    for (const entry of entries) {
-      const dir = dirOf(entry.name);
-      folders.set(dir, [...(folders.get(dir) ?? []), entry.name]);
-    }
-    for (const dir of emptyFolders) if (!folders.has(dir)) folders.set(dir, []);
-    return [...folders]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([dir, files]) => ({
-        dir,
-        files: files.sort((a, b) => {
-          const oa = order.get(a) ?? Infinity;
-          const ob = order.get(b) ?? Infinity;
-          return oa - ob || a.localeCompare(b);
-        }),
-      }));
+  /** One selected thing: a file, or a folder (its path prefix). */
+  type Item = { kind: "file" | "folder"; path: string };
+
+  /** Builds the nested folder tree from the book's files and the empty folders. */
+  function buildTree(entries: EntryInfo[], emptyFolders: string[]): TreeNode {
+    const root: TreeNode = { path: "", children: new Map(), files: [] };
+    const folderNode = (dir: string): TreeNode => {
+      let node = root;
+      let path = "";
+      for (const segment of dir === "" ? [] : dir.split("/")) {
+        path = path ? `${path}/${segment}` : segment;
+        let child = node.children.get(segment);
+        if (!child) {
+          child = { path, children: new Map(), files: [] };
+          node.children.set(segment, child);
+        }
+        node = child;
+      }
+      return node;
+    };
+    for (const entry of entries) folderNode(dirOf(entry.name)).files.push(entry.name);
+    for (const dir of emptyFolders) folderNode(dir);
+    return root;
   }
 
-  const folders = $derived(groupByFolder(store.entries, store.spineNow, store.emptyFolders));
+  /**
+   * The rows to show, top to bottom: each folder, then its subfolders and files (files in
+   * reading order, spine first). Collapsed folders hide what is inside them.
+   */
+  function visibleRows(root: TreeNode, spineOrder: Map<string, number>, closed: Record<string, boolean>): VisibleRow[] {
+    const out: VisibleRow[] = [];
+    const walk = (node: TreeNode, depth: number) => {
+      out.push({ kind: "folder", path: node.path, name: node.path === "" ? "/" : baseName(node.path), depth });
+      if (closed[node.path]) return;
+      const subfolders = [...node.children.values()].sort((a, b) => baseName(a.path).localeCompare(baseName(b.path)));
+      for (const child of subfolders) walk(child, depth + 1);
+      const files = [...node.files].sort((a, b) => {
+        const oa = spineOrder.get(a) ?? Infinity;
+        const ob = spineOrder.get(b) ?? Infinity;
+        return oa - ob || a.localeCompare(b);
+      });
+      for (const name of files) out.push({ kind: "file", name, depth: depth + 1 });
+    };
+    walk(root, 0);
+    return out;
+  }
+
+  let collapsed = $state<Record<string, boolean>>({});
+  const spineOrder = $derived(new Map(store.spineNow.map((name, i) => [name, i])));
+  const tree = $derived(buildTree(store.entries, store.emptyFolders));
   const spine = $derived(new Set(store.spineNow));
-  const rows = $derived(
-    folders.flatMap((folder): Row[] => {
-      const out: Row[] = [{ kind: "folder", dir: folder.dir }];
-      if (!collapsed[folder.dir]) for (const name of folder.files) out.push({ kind: "file", name });
-      return out;
-    }),
-  );
-  const fileNames = $derived(rows.flatMap((row) => (row.kind === "file" ? [row.name] : [])));
+  const visible = $derived(visibleRows(tree, spineOrder, collapsed));
+  const fileNames = $derived(visible.flatMap((row) => (row.kind === "file" ? [row.name] : [])));
   const hasBook = $derived(store.book !== null);
   const structural = $derived(store.files !== null || store.emptyFolders.length > 0);
 
-  let collapsed = $state<Record<string, boolean>>({});
   const selected = new SvelteSet<string>();
+  const selectedFolders = new SvelteSet<string>();
   let anchor: string | null = null;
-  let dragging: string[] = [];
+  let dragging: Item[] = [];
   let dropTarget = $state<string | null>(null);
   let menu = $state<{ x: number; y: number } | null>(null);
+  /** The row being renamed in place, or null. */
+  let renaming = $state<Item | null>(null);
+  let renameValue = $state("");
+  /** The tree element; keyboard shortcuts only work while it has focus. */
+  let treeEl = $state<HTMLElement | undefined>();
 
   // ---------------------------------------------------------------- selection
 
-  function selectOnly(name: string): void {
+  function clearSelection(): void {
     selected.clear();
+    selectedFolders.clear();
+  }
+
+  function selectOnly(name: string): void {
+    clearSelection();
     selected.add(name);
     anchor = name;
+  }
+
+  function selectFolderOnly(dir: string): void {
+    clearSelection();
+    selectedFolders.add(dir);
   }
 
   function toggle(name: string): void {
@@ -75,28 +117,34 @@
     const a = fileNames.indexOf(from);
     const b = fileNames.indexOf(to);
     if (a < 0 || b < 0) return selectOnly(to);
-    selected.clear();
+    clearSelection();
     for (const name of fileNames.slice(Math.min(a, b), Math.max(a, b) + 1)) selected.add(name);
   }
 
   function onFileClick(event: MouseEvent, name: string): void {
     if (event.shiftKey) selectRange(name);
-    else if (event.ctrlKey || event.metaKey) toggle(name);
-    else {
+    else if (event.ctrlKey || event.metaKey) {
+      selectedFolders.clear();
+      toggle(name);
+    } else {
       selectOnly(name);
       store.openFile(name);
     }
   }
 
-  /** Ctrl+click on a folder selects every file in it. A plain click opens or closes it. */
-  function onFolderClick(event: MouseEvent, folder: Folder): void {
+  /** Clicking a folder's name selects it (Ctrl+click adds it to the selection). The chevron opens and closes it. */
+  function onFolderNameClick(event: MouseEvent, dir: string): void {
+    if (dir === "") return;
     if (event.ctrlKey || event.metaKey) {
-      selected.clear();
-      for (const name of folder.files) selected.add(name);
-      anchor = folder.files[0] ?? null;
+      if (selectedFolders.has(dir)) selectedFolders.delete(dir);
+      else selectedFolders.add(dir);
     } else {
-      collapsed[folder.dir] = !collapsed[folder.dir];
+      selectFolderOnly(dir);
     }
+  }
+
+  function toggleFolder(dir: string): void {
+    collapsed[dir] = !collapsed[dir];
   }
 
   function onFileContext(event: MouseEvent, name: string): void {
@@ -105,16 +153,39 @@
     menu = { x: event.clientX, y: event.clientY };
   }
 
-  /** Right-click anywhere in the tree (folders and empty space too) opens the menu. */
+  function onFolderContext(event: MouseEvent, dir: string): void {
+    event.preventDefault();
+    if (dir !== "" && !selectedFolders.has(dir)) selectFolderOnly(dir);
+    menu = { x: event.clientX, y: event.clientY };
+  }
+
+  /** Right-click anywhere in the tree (empty space too) opens the menu. */
   function onTreeContext(event: MouseEvent): void {
     event.preventDefault();
     menu = { x: event.clientX, y: event.clientY };
   }
 
-  /** Folder that new files go into: the selected file's folder, else the package folder. */
+  /** The selection as items: selected files, and selected folders. */
+  function selectedItems(): Item[] {
+    return [
+      ...[...selected].map((path): Item => ({ kind: "file", path })),
+      ...[...selectedFolders].map((path): Item => ({ kind: "folder", path })),
+    ];
+  }
+
+  /** Every file the selection covers: the selected files plus all files inside selected folders. */
+  function selectedFiles(): string[] {
+    const names = new Set<string>(selected);
+    for (const dir of selectedFolders) {
+      for (const name of store.entries.map((e) => e.name)) if (isInside(name, dir)) names.add(name);
+    }
+    return [...names];
+  }
+
+  /** Folder that new files go into: the selected file's or folder's, else the package folder. */
   function currentDir(): string {
-    const first = [...selected][0];
-    if (first) return dirOf(first);
+    const first = selectedItems()[0];
+    if (first) return first.kind === "folder" ? first.path : dirOf(first.path);
     return dirOf(store.book?.opf_path ?? "");
   }
 
@@ -128,24 +199,100 @@
 
   // ---------------------------------------------------------------- actions
 
-  async function moveSelected(): Promise<void> {
-    if (busy() || selected.size === 0) return;
-    const names = [...selected];
-    if (names.length === 1) {
-      const to = await dialogs.prompt(
-        "Rename or move",
-        "New path in the book. Folders that do not exist yet are created.",
-        names[0],
-        "Move",
-      );
-      if (to === null || to === names[0]) return;
-      await store.moveFiles(new Map([[names[0], to]]));
+  /** Renames the one selected item in place: its row becomes a text box. */
+  function startRename(): void {
+    if (busy()) return;
+    const items = selectedItems();
+    if (items.length !== 1) {
+      notify.info("Select one item to rename, or use Move to….");
       return;
     }
+    renaming = items[0];
+    renameValue = baseName(items[0].path);
+  }
+
+  function cancelRename(): void {
+    renaming = null;
+    renameValue = "";
+    keepFocus();
+  }
+
+  /** Puts keyboard focus back on the tree, e.g. after a rename box or a dialog has closed. */
+  function keepFocus(): void {
+    queueMicrotask(() => treeEl?.focus());
+  }
+
+  /** Commits the in-place rename. A refused name keeps the text box open so it can be fixed. */
+  async function commitRename(): Promise<void> {
+    if (!renaming) return;
+    const item = renaming;
+    const name = renameValue.trim();
+    if (name === "" || name === baseName(item.path)) {
+      cancelRename();
+      return;
+    }
+    if (/[\\/]/.test(name)) {
+      notify.warning("A name cannot contain / or \\. Use Move to… to put it in another folder.");
+      return;
+    }
+    const to = joinPath(dirOf(item.path), name);
+    const ok =
+      item.kind === "file"
+        ? await store.moveFiles(new Map([[item.path, to]]))
+        : await store.moveFolders(new Map([[item.path, to]]));
+    if (!ok) return;
+    cancelRename();
+    if (item.kind === "file") selectOnly(to);
+    else selectFolderOnly(to);
+  }
+
+  /** Focuses the rename box and selects the file name without its extension. */
+  function focusStem(node: HTMLInputElement, stem: number) {
+    node.focus();
+    node.setSelectionRange(0, stem);
+  }
+
+  function stemLength(name: string): number {
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? dot : name.length;
+  }
+
+  /** Moves the given items into `dir`, keeping each one's last name. */
+  async function moveItems(items: Item[], dir: string): Promise<void> {
+    const folderItems = items.filter((i) => i.kind === "folder");
+    const fileItems = items.filter((i) => i.kind === "file");
+    for (const folder of folderItems) {
+      if (isInside(dir, folder.path)) {
+        notify.warning(`"${baseName(folder.path)}" cannot be moved into itself.`);
+        return;
+      }
+    }
+    // Files inside a moved folder move with it, so they are left out of the file moves.
+    const looseFiles = fileItems.filter((f) => !folderItems.some((d) => isInside(f.path, d.path)));
+    const fileMoves = new Map(
+      looseFiles
+        .filter((f) => dirOf(f.path) !== dir)
+        .map((f): [string, string] => [f.path, joinPath(dir, baseName(f.path))]),
+    );
+    const folderMovesMap = new Map(
+      folderItems
+        .filter((d) => dirOf(d.path) !== dir)
+        .map((d): [string, string] => [d.path, joinPath(dir, baseName(d.path))]),
+    );
+    if (folderMovesMap.size > 0) await store.moveFolders(folderMovesMap);
+    if (fileMoves.size > 0) await store.moveFiles(fileMoves);
+    clearSelection();
+  }
+
+  /** Moves the selection to a folder the user types (blank = top level). */
+  async function moveSelected(): Promise<void> {
+    if (busy()) return;
+    const items = selectedItems();
+    if (items.length === 0) return;
     const folder = await dialogs.prompt(
-      `Move ${names.length} files`,
+      items.length === 1 ? `Move ${baseName(items[0].path)}` : `Move ${items.length} items`,
       "Destination folder in the book (blank for the top level).",
-      dirOf(names[0]),
+      dirOf(items[0].path),
       "Move",
     );
     if (folder === null) return;
@@ -158,25 +305,41 @@
       }
       dir = checked.path;
     }
-    await store.moveFiles(new Map(names.map((name) => [name, joinPath(dir, baseName(name))])));
+    await moveItems(items, dir);
+    keepFocus();
   }
 
   async function deleteSelected(): Promise<void> {
-    if (busy() || selected.size === 0) return;
-    const names = [...selected];
-    const links = await store.linksTo(names);
+    if (busy()) return;
+    const items = selectedItems();
+    if (items.length === 0) return;
+    const names = selectedFiles();
+    const folderPaths = [...selectedFolders];
+    if (folderPaths.includes("")) {
+      notify.warning("The top level cannot be deleted.");
+      return;
+    }
+    const links = names.length > 0 ? await store.linksTo(names) : [];
     const detail = [
       ...names.filter((n) => store.dirty.has(n)).map((n) => `Unsaved edits to ${baseName(n)} are lost.`),
       ...links.map((link) => `${link.file} links to "${link.href}"`),
     ];
-    const title = names.length === 1 ? `Delete ${baseName(names[0])}?` : `Delete ${names.length} files?`;
+    const title =
+      items.length === 1
+        ? `Delete ${baseName(items[0].path)}?`
+        : `Delete ${items.length} items?`;
     const message =
       links.length > 0
         ? `${links.length} link(s) in other files will be left broken:`
-        : "The files are removed when you save.";
+        : names.length > 0
+          ? `${names.length} file(s) are removed when you save.`
+          : "The empty folders are removed.";
     const ok = await dialogs.confirm(title, message, detail, "Delete", true);
     if (!ok) return;
-    if (await store.deleteFiles(names, { confirmed: true })) selected.clear();
+    if (names.length > 0) await store.deleteFiles(names, { confirmed: true });
+    store.forgetFolders(folderPaths);
+    clearSelection();
+    keepFocus();
   }
 
   async function newChapter(): Promise<void> {
@@ -228,13 +391,6 @@
     await store.addFromDisk(paths, folder);
   }
 
-  async function moveInto(names: string[], dir: string): Promise<void> {
-    const moves = new Map(
-      names.filter((n) => dirOf(n) !== dir).map((n) => [n, joinPath(dir, baseName(n))] as [string, string]),
-    );
-    if (moves.size > 0) await store.moveFiles(moves);
-  }
-
   async function discardAll(): Promise<void> {
     const ok = await dialogs.confirm(
       "Discard all unsaved changes?",
@@ -248,14 +404,18 @@
 
   // ------------------------------------------------------------ drag and drop
 
-  function onDragStart(event: DragEvent, name: string): void {
-    if (!selected.has(name)) selectOnly(name);
-    dragging = [...selected];
-    event.dataTransfer?.setData("text/plain", dragging.join("\n"));
+  function startDrag(event: DragEvent, item: Item): void {
+    const isSelected = item.kind === "file" ? selected.has(item.path) : selectedFolders.has(item.path);
+    if (!isSelected) {
+      if (item.kind === "file") selectOnly(item.path);
+      else selectFolderOnly(item.path);
+    }
+    dragging = selectedItems();
+    event.dataTransfer?.setData("text/plain", dragging.map((i) => i.path).join("\n"));
     if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
   }
 
-  function onDragEnd(): void {
+  function endDrag(): void {
     dragging = [];
     dropTarget = null;
   }
@@ -269,27 +429,39 @@
 
   function onFolderDrop(event: DragEvent, dir: string): void {
     event.preventDefault();
-    const names = dragging;
-    onDragEnd();
+    const items = dragging;
+    endDrag();
     if (busy()) return;
-    void moveInto(names, dir);
+    void moveItems(items, dir);
   }
 
   // ---------------------------------------------------------------- keys and menus
 
   function onKeydown(event: KeyboardEvent): void {
+    // While a row is being renamed, its text box handles the keys.
+    if (renaming) return;
     if (event.key === "Delete") {
       event.preventDefault();
       void deleteSelected();
     } else if (event.key === "F2") {
       event.preventDefault();
-      void moveSelected();
+      startRename();
     } else if (event.key === "Escape") {
       menu = null;
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
       event.preventDefault();
-      selected.clear();
+      clearSelection();
       for (const name of fileNames) selected.add(name);
+    }
+  }
+
+  function onRenameKeydown(event: KeyboardEvent): void {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void commitRename();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      cancelRename();
     }
   }
 
@@ -307,6 +479,17 @@
     if (origin.name !== name) return { mark: "→", title: `Moved from ${origin.name}` };
     return null;
   }
+
+  const selectionCount = $derived(selected.size + selectedFolders.size);
+  const canRename = $derived(selectionCount === 1);
+  const canChangeSelection = $derived(selectionCount > 0 && !selectedFolders.has(""));
+  /** Whether a folder row is the one being renamed. */
+  function isRenamingFolder(dir: string): boolean {
+    return renaming?.kind === "folder" && renaming.path === dir;
+  }
+  function isRenamingFile(name: string): boolean {
+    return renaming?.kind === "file" && renaming.path === name;
+  }
 </script>
 
 <svelte:window onclick={() => (menu = null)} />
@@ -320,29 +503,74 @@
 
 <div
   role="tree"
+  bind:this={treeEl}
   class="tree"
   aria-label="Files in EPUB"
   tabindex="0"
   onkeydown={onKeydown}
   oncontextmenu={onTreeContext}
 >
-  {#each folders as folder (folder.dir)}
-    <button
-      class="folder"
-      class:drop={dropTarget === folder.dir}
-      onclick={(e) => onFolderClick(e, folder)}
-      ondragover={(e) => onFolderDragOver(e, folder.dir)}
-      ondragleave={() => (dropTarget = null)}
-      ondrop={(e) => onFolderDrop(e, folder.dir)}
-    >
-      <span class="chevron">{collapsed[folder.dir] ? "▸" : "▾"}</span>
-      {folder.dir || "/"}
-    </button>
-    {#if !collapsed[folder.dir]}
-      {#each folder.files as name (name)}
-        {@const pending = pendingMark(name)}
+  {#each visible as row (row.kind + ":" + (row.kind === "folder" ? row.path : row.name))}
+    {#if row.kind === "folder"}
+      {#if isRenamingFolder(row.path)}
+        <div class="row editing folder" style="--depth: {row.depth}">
+          <span class="chevron">{collapsed[row.path] ? "▸" : "▾"}</span>
+          <input
+            class="rename"
+            aria-label="New folder name"
+            bind:value={renameValue}
+            onkeydown={onRenameKeydown}
+            onblur={() => void commitRename()}
+            use:focusStem={baseName(row.path).length}
+          />
+        </div>
+      {:else}
+        <button
+          class="folder"
+          style="--depth: {row.depth}"
+          class:selected={selectedFolders.has(row.path)}
+          class:drop={dropTarget === row.path}
+          draggable={row.path !== "" ? "true" : "false"}
+          title={row.path || "/"}
+          onclick={(e) => onFolderNameClick(e, row.path)}
+          ondblclick={() => toggleFolder(row.path)}
+          oncontextmenu={(e) => onFolderContext(e, row.path)}
+          ondragstart={(e) => startDrag(e, { kind: "folder", path: row.path })}
+          ondragend={endDrag}
+          ondragover={(e) => onFolderDragOver(e, row.path)}
+          ondragleave={() => (dropTarget = null)}
+          ondrop={(e) => onFolderDrop(e, row.path)}
+        >
+          <span
+            class="chevron"
+            role="presentation"
+            onclick={(e) => {
+              e.stopPropagation();
+              toggleFolder(row.path);
+            }}>{collapsed[row.path] ? "▸" : "▾"}</span
+          >
+          {row.name}
+        </button>
+      {/if}
+    {:else}
+      {@const name = row.name}
+      {@const pending = pendingMark(name)}
+      {#if isRenamingFile(name)}
+        <div class="row editing file" style="--depth: {row.depth}">
+          <span class="spine-mark">{spine.has(name) ? "•" : ""}</span>
+          <input
+            class="rename"
+            aria-label="New file name"
+            bind:value={renameValue}
+            onkeydown={onRenameKeydown}
+            onblur={() => void commitRename()}
+            use:focusStem={stemLength(baseName(name))}
+          />
+        </div>
+      {:else}
         <button
           class="file"
+          style="--depth: {row.depth}"
           class:active={store.active === name}
           class:selected={selected.has(name)}
           class:dirty={store.dirty.has(name)}
@@ -350,8 +578,8 @@
           draggable="true"
           onclick={(e) => onFileClick(e, name)}
           oncontextmenu={(e) => onFileContext(e, name)}
-          ondragstart={(e) => onDragStart(e, name)}
-          ondragend={onDragEnd}
+          ondragstart={(e) => startDrag(e, { kind: "file", path: name })}
+          ondragend={endDrag}
         >
           <span class="spine-mark">{spine.has(name) ? "•" : ""}</span>
           <span class="name">{baseName(name)}</span>
@@ -359,17 +587,26 @@
             <span class="pending-mark" title={pending.title}>{pending.mark}</span>
           {/if}
         </button>
-      {/each}
+      {/if}
     {/if}
   {/each}
 </div>
 
 {#if menu}
   <div class="menu" style="left: {menu.x}px; top: {menu.y}px" role="menu">
-    <button type="button" role="menuitem" disabled={selected.size === 0} onclick={() => runFromMenu(moveSelected)}>
-      Rename or move <kbd>F2</kbd>
+    <button type="button" role="menuitem" disabled={!canRename} onclick={() => runFromMenu(startRename)}>
+      Rename <kbd>F2</kbd>
     </button>
-    <button type="button" role="menuitem" class="danger" disabled={selected.size === 0} onclick={() => runFromMenu(deleteSelected)}>
+    <button type="button" role="menuitem" disabled={!canChangeSelection} onclick={() => runFromMenu(moveSelected)}>
+      Move to…
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="danger"
+      disabled={!canChangeSelection}
+      onclick={() => runFromMenu(deleteSelected)}
+    >
       Delete <kbd>Del</kbd>
     </button>
     <hr />
@@ -415,9 +652,42 @@
     background: #2a2d2e;
   }
 
+  .row.editing {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+  }
+
+  /* Indentation follows the folder depth; the rules are scoped so they beat .tree button. */
+  .tree .folder {
+    padding-left: calc(8px + var(--depth, 0) * 14px);
+  }
+
+  .tree .file,
+  .tree .row.editing {
+    padding-left: calc(8px + var(--depth, 0) * 14px);
+  }
+
+  .rename {
+    flex: 1;
+    min-width: 0;
+    font: inherit;
+    font-size: 13px;
+    padding: 1px 4px;
+    color: #ffffff;
+    background: #3c3c3c;
+    border: 1px solid #007acc;
+    border-radius: 2px;
+  }
+
   .folder {
     font-weight: 600;
     color: #cccccc;
+  }
+
+  .folder.selected {
+    background: #04395e;
   }
 
   .folder.drop {
@@ -431,7 +701,6 @@
   }
 
   .file {
-    padding-left: 22px;
     color: #d4d4d4;
     user-select: none;
   }

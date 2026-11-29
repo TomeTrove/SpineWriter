@@ -58,8 +58,30 @@
     else if (id.startsWith(RECENT_PREFIX)) run(() => store.openAny(id.slice(RECENT_PREFIX.length)));
   }
 
+  // Keyboard shortcuts run here, in the page, with the same actions as the menu. The native menu
+  // accelerators are not used: WebView2 handles Ctrl+S itself, so they did not fire reliably.
+  function handleShortcut(event: KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    const key = event.key.toLowerCase();
+    if (key === "s") {
+      event.preventDefault();
+      run(() => (event.shiftKey ? store.saveAs() : store.save()));
+    } else if (key === "o" && !event.shiftKey) {
+      event.preventDefault();
+      run(openWithDialog);
+    } else if (key === "n" && !event.shiftKey) {
+      event.preventDefault();
+      run(() => store.createNew());
+    } else if (key === "f" && event.shiftKey) {
+      event.preventDefault();
+      ui.setView("find");
+      find.requestFocus();
+    }
+  }
+
   onMount(() => {
     const unlisten = listen<string>("menu", (event) => handleMenu(event.payload));
+    window.addEventListener("keydown", handleShortcut);
 
     // Tauri prevents the close by default for async handlers; only allow it when safe.
     const unlistenClose = getCurrentWindow().onCloseRequested(async (event) => {
@@ -93,6 +115,7 @@
     });
 
     return () => {
+      window.removeEventListener("keydown", handleShortcut);
       unlisten.then((fn) => fn());
       unlistenClose.then((fn) => fn());
     };

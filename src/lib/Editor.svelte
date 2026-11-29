@@ -37,8 +37,11 @@
       view ??= cm.createView(container);
       view.setState(state);
       shown = name;
+      // Only a jump to a match (from Find) moves keyboard focus into the editor. Opening a file
+      // from the tree leaves focus where it is, so the tree's shortcuts keep working.
+      const jumping = store.reveal?.name === name;
       applyReveal();
-      view.focus();
+      if (jumping) view.focus();
     })().catch((e) => (store.error = String(e)));
   });
 

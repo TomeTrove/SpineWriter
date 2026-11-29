@@ -303,10 +303,10 @@ fn recent_label(path: &Path) -> String {
 }
 
 fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
-    let new = MenuItem::with_id(app, "new", "New EPUB…", true, Some("CmdOrCtrl+N"))?;
-    let open = MenuItem::with_id(app, "open", "Open…", true, Some("CmdOrCtrl+O"))?;
-    let save = MenuItem::with_id(app, "save", "Save", true, Some("CmdOrCtrl+S"))?;
-    let save_as = MenuItem::with_id(app, "save_as", "Save As…", true, Some("CmdOrCtrl+Shift+S"))?;
+    let new = MenuItem::with_id(app, "new", "New EPUB…", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open…", true, None::<&str>)?;
+    let save = MenuItem::with_id(app, "save", "Save", true, None::<&str>)?;
+    let save_as = MenuItem::with_id(app, "save_as", "Save As…", true, None::<&str>)?;
 
     // Recent items are ids of the form "recent:<path>"; see the menu event handler below.
     let recent_items: Vec<MenuItem<Wry>> = if recent.is_empty() {
@@ -344,7 +344,7 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
 
     let sep_open = PredefinedMenuItem::separator(app)?;
     let sep_save = PredefinedMenuItem::separator(app)?;
-    let find = MenuItem::with_id(app, "find", "Find in Book…", true, Some("CmdOrCtrl+Shift+F"))?;
+    let find = MenuItem::with_id(app, "find", "Find in Book…", true, None::<&str>)?;
     let run_script = MenuItem::with_id(app, "run_script", "Run Script…", true, None::<&str>)?;
     let sep_quit = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;

@@ -182,3 +182,21 @@ export function kindFor(name: string): Kind {
       return "other";
   }
 }
+
+/** True when `path` is `folder` itself or lies under it. The folder "" is the whole book. */
+export function isInside(path: string, folder: string): boolean {
+  if (folder === "") return true;
+  return path === folder || path.startsWith(`${folder}/`);
+}
+
+/**
+ * New paths for every name inside `from` once that folder becomes `to`. Files keep their
+ * place in the folder tree, so subfolders move with their parent.
+ */
+export function folderMoves(names: string[], from: string, to: string): Map<string, string> {
+  const moves = new Map<string, string>();
+  for (const name of names) {
+    if (isInside(name, from)) moves.set(name, joinPath(to, name.slice(from.length).replace(/^\//, "")));
+  }
+  return moves;
+}

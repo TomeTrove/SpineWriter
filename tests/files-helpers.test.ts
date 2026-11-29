@@ -1,7 +1,7 @@
 // Run with: node --test tests/files-helpers.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mediaTypeFor, manifestId, relativeHref, resolveHref, validatePath } from "../src/lib/files/paths.ts";
+import { folderMoves, isInside, mediaTypeFor, manifestId, relativeHref, resolveHref, validatePath } from "../src/lib/files/paths.ts";
 import { referencesTo, rewriteRefs } from "../src/lib/files/refs.ts";
 import { addItem, coverPath, manifestIdFor, manifestPaths, removeItem, setCover } from "../src/lib/files/opf.ts";
 
@@ -172,4 +172,25 @@ test("setCover with null removes the cover and leaves the rest of the file alone
   const removed = setCover(coverOpf, OPF, null);
   assert.equal(coverPath(removed, OPF), undefined);
   assert.equal(removed, coverOpf.replace(' properties="cover-image"', ""));
+});
+
+test("isInside respects folder boundaries", () => {
+  assert.equal(isInside("OEBPS/text/ch1.xhtml", "OEBPS/text"), true);
+  assert.equal(isInside("OEBPS/text", "OEBPS/text"), true);
+  assert.equal(isInside("OEBPS/text2/ch1.xhtml", "OEBPS/text"), false);
+  assert.equal(isInside("OEBPS/a.css", ""), true);
+});
+
+test("folderMoves renames a folder and keeps nested subfolders", () => {
+  const names = ["OEBPS/text/ch1.xhtml", "OEBPS/text/img/a.png", "OEBPS/text2/x.xhtml", "OEBPS/style.css"];
+  const moves = folderMoves(names, "OEBPS/text", "OEBPS/chapters");
+  assert.deepEqual([...moves], [
+    ["OEBPS/text/ch1.xhtml", "OEBPS/chapters/ch1.xhtml"],
+    ["OEBPS/text/img/a.png", "OEBPS/chapters/img/a.png"],
+  ]);
+});
+
+test("folderMoves moves a folder into another folder", () => {
+  const moves = folderMoves(["OEBPS/css/style.css"], "OEBPS/css", "OEBPS/archive/css");
+  assert.deepEqual([...moves], [["OEBPS/css/style.css", "OEBPS/archive/css/style.css"]]);
 });
