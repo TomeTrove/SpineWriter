@@ -1,9 +1,37 @@
 <script lang="ts">
   import { store } from "../state.svelte";
   import { api, type Metadata } from "../api";
+  import { coverPath } from "../files/opf";
+  import { mimeFor } from "../util";
 
   let meta = $state<Metadata | null>(null);
   let error = $state<string | null>(null);
+  /** The book's cover: its path, and the saved file to preview (null until saved). */
+  let cover = $state<{ path: string; archive: string | null } | null>(null);
+  /** Object URL of the saved cover image (the window's CSP only allows blob: images). */
+  let coverUrl = $state<string | null>(null);
+
+  $effect(() => {
+    const archive = cover?.archive ?? null;
+    if (!archive) {
+      coverUrl = null;
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    store
+      .readBytes(archive)
+      .then((bytes) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeFor(archive) }));
+        coverUrl = objectUrl;
+      })
+      .catch(() => (coverUrl = null));
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  });
   // True while this view writes the OPF, so the form isn't reloaded over the user's input.
   let writing = false;
 
@@ -20,11 +48,27 @@
 
   async function load(opfPath: string) {
     try {
-      meta = await api.parseMetadata(await store.currentText(opfPath));
+      const opf = await store.currentText(opfPath);
+      meta = await api.parseMetadata(opf);
+      const path = coverPath(opf, opfPath);
+      cover = path === undefined ? null : { path, archive: store.archiveName(path) };
       error = null;
     } catch (e) {
       error = String(e);
     }
+  }
+
+  async function chooseCover() {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp", "svg"] }],
+    });
+    if (typeof picked === "string") await store.setCover(picked);
+  }
+
+  async function removeCover() {
+    await store.clearCover();
   }
 
   /** Writes the form back into the OPF as an ordinary edit. Called when a field is committed. */
@@ -63,6 +107,24 @@
 {:else if meta}
   <form class="form" onsubmit={(e) => e.preventDefault()}>
     <h2>Metadata</h2>
+
+    <section class="cover">
+      <div class="frame">
+        {#if coverUrl}
+          <img src={coverUrl} alt="Cover" />
+        {:else if cover}
+          <span>New cover. It appears here after you save.</span>
+        {:else}
+          <span>No cover</span>
+        {/if}
+      </div>
+      <div class="cover-actions">
+        <button type="button" onclick={chooseCover}>{cover ? "Change cover…" : "Add cover…"}</button>
+        {#if cover}
+          <button type="button" onclick={removeCover}>Remove cover</button>
+        {/if}
+      </div>
+    </section>
 
     <label>
       <span>Title</span>
@@ -214,6 +276,43 @@
 
   .add {
     align-self: flex-start;
+  }
+
+  .cover {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+
+  .frame {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 150px;
+    height: 220px;
+    flex-shrink: 0;
+    background: #252526;
+    border: 1px dashed #3c3c3c;
+    border-radius: 3px;
+    color: #858585;
+    font-size: 12px;
+    text-align: center;
+    padding: 8px;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .frame img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+
+  .cover-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: flex-start;
   }
 
   .two-up {

@@ -66,3 +66,61 @@ export function manifestIds(opf: string): Set<string> {
   }
   return ids;
 }
+
+/** Archive path of the book's cover image, from `cover-image` (EPUB 3) or `<meta name="cover">` (EPUB 2). */
+export function coverPath(opf: string, opfPath: string): string | undefined {
+  const items = opf.match(ITEM) ?? [];
+  const flagged = items.find((tag) => (attr(tag, "properties") ?? "").split(/\s+/).includes("cover-image"));
+  const id = flagged
+    ? attr(flagged, "id")
+    : attr(/<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*\/?>/.exec(opf)?.[0] ?? "", "content");
+  const item = flagged ?? items.find((tag) => attr(tag, "id") === id);
+  const href = item ? attr(item, "href") : undefined;
+  return href === undefined ? undefined : resolveHref(dirOf(opfPath), href);
+}
+
+/** Adds `token` to a space-separated attribute of a tag (creating the attribute if needed). */
+function addToken(tag: string, name: string, token: string): string {
+  const existing = attr(tag, name);
+  if (existing !== undefined) {
+    const tokens = new Set(existing.split(/\s+/).filter(Boolean));
+    tokens.add(token);
+    return replaceAttr(tag, name, [...tokens].join(" "));
+  }
+  return tag.replace(/(\s*\/?>)$/, ` ${name}="${token}"$1`);
+}
+
+/** Removes `token` from a space-separated attribute, dropping the attribute when it becomes empty. */
+function removeToken(tag: string, name: string, token: string): string {
+  const existing = attr(tag, name);
+  if (existing === undefined || !existing.split(/\s+/).includes(token)) return tag;
+  const rest = existing.split(/\s+/).filter((t) => t && t !== token);
+  if (rest.length === 0) return tag.replace(new RegExp("\\s" + name + "\\s*=\\s*([\"'])[^\"']*\\1"), "");
+  return replaceAttr(tag, name, rest.join(" "));
+}
+
+/** Sets the value of an existing attribute on a tag, keeping its quote style. */
+function replaceAttr(tag: string, name: string, value: string): string {
+  return tag.replace(new RegExp("(\\s" + name + "\\s*=\\s*)([\"'])(.*?)\\2"), (_m, pre: string, q: string) => pre + q + value + q);
+}
+
+/**
+ * Makes `path` the book's cover (or removes the cover when `path` is null): the `cover-image`
+ * property moves to that manifest item, and the EPUB 2 `<meta name="cover">` follows it.
+ */
+export function setCover(opf: string, opfPath: string, path: string | null): string {
+  let out = opf.replace(ITEM, (tag) => removeToken(tag, "properties", "cover-image"));
+  out = out.replace(/\n?[ \t]*<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*\/?>/g, "");
+  if (path === null) return out;
+
+  let id: string | undefined;
+  out = out.replace(ITEM, (tag) => {
+    const href = attr(tag, "href");
+    if (href === undefined || resolveHref(dirOf(opfPath), href) !== path) return tag;
+    id = attr(tag, "id");
+    return addToken(tag, "properties", "cover-image");
+  });
+  if (id === undefined) return opf;
+  const meta = `\n${/\n([ \t]*)<\/metadata>/.exec(out)?.[1] ?? "  "}<meta name="cover" content="${id}"/>`;
+  return out.replace(/\n([ \t]*)<\/metadata>/, (_m, close: string) => `${meta}\n${close}</metadata>`);
+}

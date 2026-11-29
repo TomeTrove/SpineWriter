@@ -6,7 +6,7 @@ import { baseName, isEditable, isEpubPath, isMediaPath, isReadOnly } from "./uti
 import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
 import { reader } from "./reader.svelte";
-import { addItem, manifestIds, removeItem } from "./files/opf";
+import { addItem, manifestIds, removeItem, setCover } from "./files/opf";
 import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
 import { dirOf, joinPath, kindFor, manifestId, mediaTypeFor, relativeHref, validatePath } from "./files/paths";
 import { chapterTemplate } from "./files/templates";
@@ -527,6 +527,35 @@ class Store {
     if (exists) return this.fail(`"${folder}" already exists.`);
     this.emptyFolders = [...this.emptyFolders, folder];
     return true;
+  }
+
+  /**
+   * Makes an image from disk the book's cover. The image is added under images/ (unless the
+   * book already has that file), and the package file marks it as the cover.
+   */
+  async setCover(diskPath: string): Promise<boolean> {
+    if (!this.canChange() || !this.book) return false;
+    const opf = this.book.opf_path;
+    const folder = joinPath(dirOf(opf), "images");
+    const fileName = diskPath.split(/[\\/]/).pop() ?? "cover";
+    const path = joinPath(folder, fileName);
+    if (!(path in this.listing())) {
+      if (!(await this.addFromDisk([diskPath], folder))) return false;
+    }
+    await this.setCoverPath(path);
+    return true;
+  }
+
+  /** Removes the cover flag. The image stays in the book as an ordinary file. */
+  async clearCover(): Promise<void> {
+    if (!this.canChange() || !this.book) return;
+    await this.setCoverPath(null);
+  }
+
+  private async setCoverPath(path: string | null): Promise<void> {
+    const opf = this.book!.opf_path;
+    const text = await this.currentText(opf);
+    await this.setText(opf, setCover(text, opf, path));
   }
 
   /** Adds a new file's manifest item (and spine entry for a chapter) to the package file. */

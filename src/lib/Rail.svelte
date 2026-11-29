@@ -39,6 +39,7 @@
 {/snippet}
 
 <nav class="rail" aria-label="Views">
+  <img class="brand" src="/favicon.svg" alt="SpineWriter" width="30" height="30" />
   {#each main as item (item.view)}
     {@render button(item)}
   {/each}
@@ -57,6 +58,12 @@
     padding: 6px 0;
     background: #181818;
     border-right: 1px solid #3c3c3c;
+  }
+
+  .brand {
+    width: 30px;
+    height: 30px;
+    margin: 2px 0 6px;
   }
 
   .spacer {

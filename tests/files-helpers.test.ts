@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mediaTypeFor, manifestId, relativeHref, resolveHref, validatePath } from "../src/lib/files/paths.ts";
 import { referencesTo, rewriteRefs } from "../src/lib/files/refs.ts";
-import { addItem, manifestIdFor, manifestPaths, removeItem } from "../src/lib/files/opf.ts";
+import { addItem, coverPath, manifestIdFor, manifestPaths, removeItem, setCover } from "../src/lib/files/opf.ts";
 
 const OPF = "OEBPS/content.opf";
 
@@ -140,4 +140,36 @@ test("removeItem drops the manifest item and its spine reference only", () => {
 
 test("removeItem reports when the file is not in the manifest", () => {
   assert.equal(removeItem(sampleOpf, OPF, "OEBPS/missing.xhtml").removed, false);
+});
+
+const coverOpf = `<package>
+  <metadata>
+    <dc:title>T</dc:title>
+  </metadata>
+  <manifest>
+    <item id="img1" href="images/a.png" media-type="image/png"/>
+    <item id="img2" href="images/b.png" media-type="image/png" properties="cover-image"/>
+  </manifest>
+</package>
+`;
+
+test("coverPath reads EPUB 3 cover-image, and falls back to EPUB 2 meta", () => {
+  assert.equal(coverPath(coverOpf, OPF), "OEBPS/images/b.png");
+  const epub2 = `<package><metadata><meta name="cover" content="img1"/></metadata><manifest><item id="img1" href="images/a.png"/></manifest></package>`;
+  assert.equal(coverPath(epub2, OPF), "OEBPS/images/a.png");
+  assert.equal(coverPath(sampleOpf, OPF), undefined);
+});
+
+test("setCover moves the cover flag and keeps the EPUB 2 meta in step", () => {
+  const moved = setCover(coverOpf, OPF, "OEBPS/images/a.png");
+  assert.match(moved, /<item id="img1" href="images\/a\.png" media-type="image\/png" properties="cover-image"\/>/);
+  assert.match(moved, /<item id="img2" href="images\/b\.png" media-type="image\/png"\/>/);
+  assert.match(moved, /<meta name="cover" content="img1"\/>/);
+  assert.equal(coverPath(moved, OPF), "OEBPS/images/a.png");
+});
+
+test("setCover with null removes the cover and leaves the rest of the file alone", () => {
+  const removed = setCover(coverOpf, OPF, null);
+  assert.equal(coverPath(removed, OPF), undefined);
+  assert.equal(removed, coverOpf.replace(' properties="cover-image"', ""));
 });
