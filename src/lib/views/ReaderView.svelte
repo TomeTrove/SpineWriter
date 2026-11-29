@@ -1,42 +1,52 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { store } from "../state.svelte";
   import { api } from "../api";
   import { baseName, epubUrl } from "../util";
 
   let index = $state(0);
-  // Bumped after unsaved text is pushed to Rust; the iframe reloads when it changes.
-  let version = $state(0);
-  let ready = $state(false);
+  // The iframe's address. Only set when the reader loads a page itself (overlay push,
+  // Previous/Next, spine click). Link clicks inside the book change the highlight only.
+  let src = $state<string | null>(null);
+  // Makes every explicit load a new URL, so the iframe reloads even for the same chapter.
+  let loadId = 0;
   let error = $state<string | null>(null);
   let lastBookPath: string | null = null;
+  let spineList: HTMLElement | undefined = $state();
+  // The chapter list on the right can be collapsed to give the page more room.
+  let spineOpen = $state(true);
 
   const spine = $derived(store.book?.spine ?? []);
   const count = $derived(spine.length);
   const current = $derived(Math.min(index, Math.max(count - 1, 0)));
-  const src = $derived(
-    ready && count > 0 ? `${epubUrl(spine[current])}?v=${version}` : null,
-  );
+
+  function load(i: number) {
+    loadId++;
+    src = `${epubUrl(spine[i])}?n=${loadId}`;
+  }
 
   // Before showing the book, send its unsaved text to Rust so the reader matches the editor.
   $effect(() => {
     const book = store.book;
     void store.revision;
     if (!book) {
-      ready = false;
+      src = null;
       return;
     }
     if (book.path !== lastBookPath) {
       lastBookPath = book.path;
       index = 0;
+      src = null;
     }
     let cancelled = false;
     api
       .setOverlay(store.pendingChanges())
       .then(() => {
         if (cancelled) return;
-        ready = true;
-        version++;
         error = null;
+        const length = store.book?.spine.length ?? 0;
+        if (length > 0) load(Math.min(index, length - 1));
       })
       .catch((e) => {
         if (!cancelled) error = String(e);
@@ -46,8 +56,30 @@
     };
   });
 
+  // Rust reports each chapter it serves, including ones reached by clicking a link.
+  // Follow it in the highlight without reloading the frame.
+  onMount(() => {
+    const unlisten = listen<string>("reader-page", (event) => {
+      const pos = store.book?.spine.indexOf(event.payload) ?? -1;
+      if (pos >= 0) index = pos;
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  });
+
+  // Keep the highlighted chapter visible in the spine list.
+  $effect(() => {
+    void current;
+    void spineOpen;
+    spineList?.querySelector<HTMLElement>("button.active")?.scrollIntoView({ block: "nearest" });
+  });
+
   function go(i: number) {
-    if (i >= 0 && i < count) index = i;
+    if (i >= 0 && i < count) {
+      index = i;
+      load(i);
+    }
   }
 </script>
 
@@ -59,9 +91,25 @@
   <div class="reader">
     <section class="stage">
       <div class="toolbar">
-        <button type="button" onclick={() => go(current - 1)} disabled={current === 0}>Previous</button>
-        <span class="position">{current + 1} of {count}</span>
-        <button type="button" onclick={() => go(current + 1)} disabled={current >= count - 1}>Next</button>
+        <div class="nav">
+          <button type="button" onclick={() => go(current - 1)} disabled={current === 0}>Previous</button>
+          <span class="position">{current + 1} of {count}</span>
+          <button type="button" onclick={() => go(current + 1)} disabled={current >= count - 1}>Next</button>
+        </div>
+        <button
+          type="button"
+          class="toggle"
+          class:on={spineOpen}
+          aria-label={spineOpen ? "Hide chapter list" : "Show chapter list"}
+          aria-expanded={spineOpen}
+          title={spineOpen ? "Hide chapter list" : "Show chapter list"}
+          onclick={() => (spineOpen = !spineOpen)}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M15 4v16" />
+          </svg>
+        </button>
       </div>
 
       {#if error}
@@ -71,25 +119,27 @@
       {/if}
     </section>
 
-    <aside class="spine" aria-label="Reading order">
-      <div class="spine-head">Spine</div>
-      <ol>
-        {#each spine as name, i (name)}
-          <li>
-            <button
-              type="button"
-              class:active={i === current}
-              aria-current={i === current ? "true" : undefined}
-              title={name}
-              onclick={() => go(i)}
-            >
-              <span class="num">{i + 1}</span>
-              <span class="label">{baseName(name)}</span>
-            </button>
-          </li>
-        {/each}
-      </ol>
-    </aside>
+    {#if spineOpen}
+      <aside class="spine" aria-label="Reading order">
+        <div class="spine-head">Spine</div>
+        <ol bind:this={spineList}>
+          {#each spine as name, i (name)}
+            <li>
+              <button
+                type="button"
+                class:active={i === current}
+                aria-current={i === current ? "true" : undefined}
+                title={name}
+                onclick={() => go(i)}
+              >
+                <span class="num">{i + 1}</span>
+                <span class="label">{baseName(name)}</span>
+              </button>
+            </li>
+          {/each}
+        </ol>
+      </aside>
+    {/if}
   </div>
 {/if}
 
@@ -121,15 +171,55 @@
   .toolbar {
     display: flex;
     align-items: center;
-    justify-content: center;
     gap: 12px;
     padding: 6px 8px;
     background: #252526;
     border-bottom: 1px solid #3c3c3c;
   }
 
+  /* Navigation stays centred; the chapter-list toggle sits at the top right. */
+  .nav {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+  }
+
   .toolbar button {
     padding: 3px 10px;
+  }
+
+  .toggle {
+    width: 30px;
+    height: 26px;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #9d9d9d;
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .toggle.on {
+    color: #ffffff;
+    border-color: #007acc;
+    background: #2d2d30;
+  }
+
+  .toggle svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linejoin: round;
+  }
+
+  .toggle:focus-visible {
+    outline: 2px solid #007acc;
+    outline-offset: 1px;
   }
 
   .position {

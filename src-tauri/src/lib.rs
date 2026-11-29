@@ -94,6 +94,11 @@ fn serve_epub(app: &AppHandle, uri_path: &str) -> tauri::http::Response<Vec<u8>>
     };
 
     let mime = epub::mime_for(&name);
+    if mime == "application/xhtml+xml" {
+        // Tell the reader which chapter is now showing, so the spine highlight follows
+        // link clicks. Only chapters emit; styles, images and fonts do not.
+        let _ = app.emit("reader-page", name.clone());
+    }
     let mut builder = tauri::http::Response::builder()
         .status(200)
         .header("Content-Type", mime)
