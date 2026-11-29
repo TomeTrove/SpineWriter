@@ -19,7 +19,7 @@ The rail on the left switches between the tabs:
 
 | Tab | What it is for |
 | --- | --- |
-| Reader | Read the book, with the spine on the right. Plays audio and video. |
+| Reader | Read the book, with its contents (or reading order) on the right. Plays audio and video. |
 | Metadata | Title, authors, publisher and other fields, plus the cover. |
 | Files | The file tree and the code editor for XHTML, CSS and the package file. |
 | Find & Replace | Search every text file and replace text. |

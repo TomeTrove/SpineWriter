@@ -3,6 +3,7 @@
   import { api } from "../api";
   import { store } from "../state.svelte";
   import { runner } from "../scripts/runner.svelte";
+  import { ui } from "../ui.svelte";
 
   let folder = $state("");
   let names = $state<string[]>([]);
@@ -48,17 +49,10 @@
     }
   }
 
-  async function chooseFolder(): Promise<void> {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const path = await open({ directory: true, multiple: false });
-    if (typeof path !== "string") return;
-    try {
-      folder = await api.setScriptsDir(path);
-      selected = null;
-      await refresh();
-    } catch (e) {
-      error = String(e);
-    }
+  /** The folder is chosen in Settings > General. */
+  function openSettings(): void {
+    ui.settingsPage = "general";
+    ui.setView("settings");
   }
 
   /** Reads the script again so the run uses what is on disk now. */
@@ -100,7 +94,7 @@
     <div class="folder">
       <span class="label">Folder</span>
       <code title={folder}>{folder}</code>
-      <button onclick={chooseFolder}>Choose folder…</button>
+      <button type="button" class="link" onclick={openSettings}>Change in Settings</button>
     </div>
   </aside>
 

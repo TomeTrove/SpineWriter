@@ -67,6 +67,24 @@ export function manifestIds(opf: string): Set<string> {
   return ids;
 }
 
+/**
+ * Where the book's table of contents is: the EPUB 3 nav document (the manifest item with the
+ * `nav` property), or else the EPUB 2 NCX file named by `<spine toc="...">`. Undefined when neither.
+ */
+export function tocSource(opf: string, opfPath: string): { kind: "nav" | "ncx"; path: string } | undefined {
+  const items = opf.match(ITEM) ?? [];
+  const nav = items.find((tag) => (attr(tag, "properties") ?? "").split(/\s+/).includes("nav"));
+  if (nav) {
+    const href = attr(nav, "href");
+    return href === undefined ? undefined : { kind: "nav", path: resolveHref(dirOf(opfPath), href) };
+  }
+  const spine = /<spine\b[^>]*>/.exec(opf)?.[0] ?? "";
+  const ncxId = attr(spine, "toc");
+  const ncx = ncxId === undefined ? undefined : items.find((tag) => attr(tag, "id") === ncxId);
+  const href = ncx ? attr(ncx, "href") : undefined;
+  return href === undefined ? undefined : { kind: "ncx", path: resolveHref(dirOf(opfPath), href) };
+}
+
 /** Archive path of the book's cover image, from `cover-image` (EPUB 3) or `<meta name="cover">` (EPUB 2). */
 export function coverPath(opf: string, opfPath: string): string | undefined {
   const items = opf.match(ITEM) ?? [];

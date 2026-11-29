@@ -22,7 +22,7 @@ Audio playback relies on the system web view.
 
 ## Scripts
 
-Scripts are TypeScript files in a scripts folder (default: the app data folder's `scripts` folder; change it with **Choose folder…** in the Scripts tab). They use the same API as the epub-scripter CLI, so most existing scripts run unchanged:
+Scripts are TypeScript files in a scripts folder (default: the app data folder's `scripts` folder; change it in **Settings > General**). They use the same API as the epub-scripter CLI, so most existing scripts run unchanged:
 
 ```ts
 import { defineScript } from "spinewriter"; // "epub-scripter" works too

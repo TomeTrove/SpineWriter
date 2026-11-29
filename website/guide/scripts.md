@@ -6,7 +6,7 @@ Scripts are small TypeScript programs that work on the open book: change metadat
 
 ## Your scripts folder
 
-Scripts live in one folder. By default it is the `scripts` folder in the app's data directory, and it is created the first time you open the Scripts tab, with two examples and a type file. Use **Choose folder…** to point the tab at another folder.
+Scripts live in one folder. By default it is the `scripts` folder in the app's data directory, and it is created the first time you open the Scripts tab, with two examples and a type file. To use another folder, open **Settings > General** and choose it there.
 
 Edit scripts in any editor, then press **Run**. SpineWriter reads the file again each time, so the saved version is what runs. The `spinewriter.d.ts` file in the folder gives your editor autocompletion and checking.
 

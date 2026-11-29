@@ -2,10 +2,22 @@
   import { store } from "../state.svelte";
   import { api, type Metadata } from "../api";
   import { coverPath } from "../files/opf";
+  import { formatText } from "../format/format.ts";
+  import { settings } from "../settings.svelte";
   import { mimeFor } from "../util";
   import SubjectInput from "../metadata/SubjectInput.svelte";
 
   let meta = $state<Metadata | null>(null);
+  /** Authors and contributors as one list, each with a role. Split back into the fields on save. */
+  type Role = "aut" | "nrt" | "trl" | "ill";
+  type Person = { name: string; role: Role };
+  const ROLES: { code: Role; label: string }[] = [
+    { code: "aut", label: "Author" },
+    { code: "nrt", label: "Narrator" },
+    { code: "trl", label: "Translator" },
+    { code: "ill", label: "Illustrator" },
+  ];
+  let people = $state<Person[]>([]);
   let error = $state<string | null>(null);
   /** The book's cover: its path, and the saved file to preview (null until saved). */
   let cover = $state<{ path: string; archive: string | null } | null>(null);
@@ -50,7 +62,9 @@
   async function load(opfPath: string) {
     try {
       const opf = await store.currentText(opfPath);
-      meta = await api.parseMetadata(opf);
+      const parsed = await api.parseMetadata(opf);
+      meta = parsed;
+      people = peopleFrom(parsed);
       const path = coverPath(opf, opfPath);
       cover = path === undefined ? null : { path, archive: store.archiveName(path) };
       error = null;
@@ -73,16 +87,24 @@
   }
 
   /** Writes the form back into the OPF as an ordinary edit. Called when a field is committed. */
+  /** The OPF text formatted with the XML settings. If the formatter cannot run, the text is kept as it is. */
+  async function formatOpf(text: string, path: string): Promise<string> {
+    const result = await formatText(text, path, "xml", settings.formatFor("xml"));
+    return "text" in result ? result.text : text;
+  }
+
   async function commit() {
     if (!meta || !store.book) return;
     const path = store.book.opf_path;
     try {
       const opf = await store.currentText(path);
       const updated = await api.applyMetadata(opf, $state.snapshot(meta) as Metadata);
-      if (updated !== opf) {
+      // The package file is formatted as XML after every metadata edit, using the XML settings.
+      const formatted = await formatOpf(updated, path);
+      if (formatted !== opf) {
         writing = true;
         try {
-          await store.setText(path, updated);
+          await store.setText(path, formatted);
         } finally {
           writing = false;
         }
@@ -91,6 +113,35 @@
     } catch (e) {
       error = String(e);
     }
+  }
+
+  /** The authors and contributors of a book as one list: authors first, then the other roles. */
+  function peopleFrom(m: Metadata): Person[] {
+    return [
+      ...m.creators.map((name): Person => ({ name, role: "aut" })),
+      ...m.narrators.map((name): Person => ({ name, role: "nrt" })),
+      ...m.translators.map((name): Person => ({ name, role: "trl" })),
+      ...m.artists.map((name): Person => ({ name, role: "ill" })),
+    ];
+  }
+
+  /** Writes the people list back into the four metadata fields, then saves. */
+  function changePeople() {
+    if (!meta) return;
+    meta.creators = people.filter((p) => p.role === "aut").map((p) => p.name);
+    meta.narrators = people.filter((p) => p.role === "nrt").map((p) => p.name);
+    meta.translators = people.filter((p) => p.role === "trl").map((p) => p.name);
+    meta.artists = people.filter((p) => p.role === "ill").map((p) => p.name);
+    commit();
+  }
+
+  function addPerson() {
+    people.push({ name: "", role: "aut" });
+  }
+
+  function removePerson(index: number) {
+    people.splice(index, 1);
+    changePeople();
   }
 
   function addRow(list: string[]) {
@@ -134,14 +185,19 @@
     </label>
 
     <fieldset>
-      <legend>Authors</legend>
-      {#each meta.creators as _creator, i (i)}
+      <legend>Authors and contributors</legend>
+      {#each people as person, i (i)}
         <div class="row">
-          <input type="text" bind:value={meta.creators[i]} onchange={commit} aria-label="Author {i + 1}" />
-          <button type="button" onclick={() => removeRow(meta!.creators, i)} aria-label="Remove author">×</button>
+          <input type="text" bind:value={person.name} onchange={changePeople} aria-label="Person {i + 1}" />
+          <select bind:value={person.role} onchange={changePeople} aria-label="Role for person {i + 1}">
+            {#each ROLES as role (role.code)}
+              <option value={role.code}>{role.label}</option>
+            {/each}
+          </select>
+          <button type="button" onclick={() => removePerson(i)} aria-label="Remove person">×</button>
         </div>
       {/each}
-      <button type="button" class="add" onclick={() => addRow(meta!.creators)}>Add author</button>
+      <button type="button" class="add" onclick={addPerson}>Add person</button>
     </fieldset>
 
     <div class="two-up">
@@ -175,6 +231,18 @@
       {/each}
       <button type="button" class="add" onclick={() => addRow(meta!.subjects)}>Add subject</button>
     </fieldset>
+
+    <div class="two-up">
+      <label>
+        <span>Series</span>
+        <input type="text" bind:value={meta.series} onchange={commit} placeholder="e.g. The Lantern Saga" />
+      </label>
+      <label>
+        <span>Number in series</span>
+        <input type="text" bind:value={meta.series_index} onchange={commit} placeholder="e.g. 2" />
+      </label>
+    </div>
+
 
     <label>
       <span>Description</span>
@@ -254,6 +322,7 @@
   }
 
   input,
+  select,
   textarea {
     font: inherit;
     color: #d4d4d4;
@@ -284,6 +353,11 @@
     display: flex;
     gap: 6px;
     margin-bottom: 6px;
+  }
+
+  .row select {
+    width: 130px;
+    flex-shrink: 0;
   }
 
   .row button {

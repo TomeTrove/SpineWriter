@@ -15,8 +15,12 @@ function loadView(): View {
   return "files";
 }
 
+/** The pages of the Settings tab. The page shown is kept while the app runs. */
+export type SettingsPage = "general" | "formatting";
+
 class Ui {
   view = $state<View>(loadView());
+  settingsPage = $state<SettingsPage>("general");
 
   setView(view: View): void {
     this.view = view;

@@ -1,4 +1,5 @@
 mod epub;
+mod people;
 mod media;
 mod range;
 mod reader_script;

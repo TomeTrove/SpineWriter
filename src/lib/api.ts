@@ -56,6 +56,13 @@ export interface Metadata {
   date: string;
   subjects: string[];
   rights: string;
+  /** Series name and position (the book's collection). */
+  series: string;
+  series_index: string;
+  narrators: string[];
+  translators: string[];
+  /** Illustrators. */
+  artists: string[];
   /** Read-only: shown in the form but never written. */
   identifier: string;
 }

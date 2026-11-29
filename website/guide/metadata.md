@@ -6,8 +6,10 @@ The Metadata tab edits the book's Dublin Core fields. Each change is written int
 
 ## Fields
 
-- **Title**, **Authors** (add or remove as many as you need), **Language** and **Publication date**
+- **Title**, **Language** and **Publication date**
+- **Authors and contributors** is one list. Each row has a name and a role: Author, Narrator (audiobook reader), Translator or Illustrator. Add or remove rows as you need. Authors are listed first in the book.
 - **Publisher**, **Subjects**, **Description** and **Rights**
+- **Series** and **Number in series** (for example 2 or 1.5) record the book's place in a series.
 - **Identifier** is shown for reference and cannot be changed here.
 
 ## Cover

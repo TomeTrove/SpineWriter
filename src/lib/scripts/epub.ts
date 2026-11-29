@@ -2,6 +2,8 @@
 // and writes are collected here until the script finishes. Nothing touches the disk.
 import * as cheerio from "cheerio/slim";
 import type { CheerioAPI } from "cheerio/slim";
+import { parseNavDocument, parseNcx, type TocEntry } from "../reader/toc.ts";
+export type { TocEntry } from "../reader/toc.ts";
 
 // Chapters are written back with explicit closing tags (<h2></h2>, not <h2/>).
 const CHAPTER_LOAD_OPTIONS = { xml: { selfClosingTags: false } };
@@ -27,13 +29,6 @@ export interface ManifestItem {
   path: string;
   mediaType: string;
   properties: string[];
-}
-
-export interface TocEntry {
-  title: string;
-  href: string;
-  path: string;
-  children: TocEntry[];
 }
 
 export interface NameRule {
@@ -484,61 +479,6 @@ export class Epub {
     }
     return chapter;
   }
-}
-
-function parseNavDocument(xhtml: string, navPath: string): TocEntry[] {
-  const $ = cheerio.load(xhtml, { xml: true });
-  const navs = $("nav").toArray();
-  const toc = navs.find((el) => $(el).attr("epub:type") === "toc") ?? navs[0];
-  if (!toc) return [];
-
-  const readList = (ol: ReturnType<CheerioAPI>): TocEntry[] =>
-    ol
-      .children("li")
-      .toArray()
-      .map((li) => {
-        const $li = $(li);
-        const label = $li.children("a, span").first();
-        const href = label.attr("href") ?? "";
-        return {
-          title: cleanTitle(label.text()),
-          href,
-          path: resolveHref(navPath, href),
-          children: readList($li.children("ol").first()),
-        };
-      });
-
-  return readList($(toc).children("ol").first());
-}
-
-function parseNcx(xml: string, ncxPath: string): TocEntry[] {
-  const $ = cheerio.load(xml, { xml: true });
-
-  const readPoints = (parent: ReturnType<CheerioAPI>): TocEntry[] =>
-    parent
-      .children("navPoint")
-      .toArray()
-      .map((point) => {
-        const $point = $(point);
-        const href = $point.children("content").first().attr("src") ?? "";
-        return {
-          title: cleanTitle($point.children("navLabel").first().text()),
-          href,
-          path: resolveHref(ncxPath, href),
-          children: readPoints($point),
-        };
-      });
-
-  return readPoints($("navMap").first());
-}
-
-function resolveHref(basePath: string, href: string): string {
-  const file = href.split("#")[0];
-  return joinPath(dirOf(basePath), safeDecode(file));
-}
-
-function cleanTitle(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
 }
 
 function walkTextWithHeadings(

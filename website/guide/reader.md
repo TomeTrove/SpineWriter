@@ -1,14 +1,23 @@
 # Reader and audio
 
-The Reader shows the book as it reads: one spine item at a time, with the spine list on the right.
+The Reader shows the book as it reads: one page at a time, with a list on the right.
 
 ![The Reader](/screenshots/reader.png)
 
+## The list on the right
+
+The list has two views, picked with the buttons at its top:
+
+- **Contents** (the default) shows the book's table of contents, with chapter titles and sub-sections indented. Click an entry to open it. An entry that points into the middle of a page opens at that spot. Standalone audio files opened with **File > Open** are listed under Files.
+- **Reading order** lists every page in the order the book reads them, by file name. Use it to reach pages that are not in the contents, such as a cover or a copyright page.
+
+If the book has no table of contents, the Contents view says so and shows the reading order instead. The view you choose is kept while the app is open.
+
 ## Moving through the book
 
-- **Previous** and **Next** move between spine items. The page count shows where you are.
-- Click a link inside a page and the spine highlight and page number follow it.
-- Use the icon at the top right to hide or show the spine list.
+- **Previous** and **Next** move between pages. The page count shows where you are.
+- Click a link inside a page and the list highlight and page number follow it.
+- Use the icon at the top right to hide or show the list.
 
 ## Audio and video
 

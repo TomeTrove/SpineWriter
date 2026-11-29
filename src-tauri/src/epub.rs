@@ -644,7 +644,7 @@ fn write_new(path: &Path, entries: &[(&str, String)]) -> Result<(), String> {
     Ok(())
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -802,7 +802,7 @@ fn parse_opf(xml: &str) -> Result<Opf, String> {
     })
 }
 
-fn attr(e: &BytesStart, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn attr(e: &BytesStart, key: &str) -> Result<Option<String>, String> {
     for a in e.attributes() {
         let a = a.map_err(err)?;
         if a.key.local_name().as_ref() == key {
@@ -999,6 +999,13 @@ pub struct Metadata {
     pub date: String,
     pub subjects: Vec<String>,
     pub rights: String,
+    /// Series name and position, kept in the package file by `people`.
+    pub series: String,
+    pub series_index: String,
+    pub narrators: Vec<String>,
+    pub translators: Vec<String>,
+    /// Illustrators (MARC role "ill").
+    pub artists: Vec<String>,
     /// Read from the OPF, never written by `apply_metadata`.
     pub identifier: String,
 }
@@ -1022,6 +1029,11 @@ impl Metadata {
             date: clean(&self.date),
             subjects: clean_list(&self.subjects),
             rights: clean(&self.rights),
+            series: clean(&self.series),
+            series_index: clean(&self.series_index),
+            narrators: clean_list(&self.narrators),
+            translators: clean_list(&self.translators),
+            artists: clean_list(&self.artists),
             identifier: String::new(),
         }
     }
@@ -1045,7 +1057,32 @@ fn field_key(local: &str) -> Option<&'static str> {
 
 fn read_value(reader: &mut Reader<&[u8]>, e: &BytesStart) -> Result<String, String> {
     let raw = reader.read_text(e.name()).map_err(err)?.into_inner();
-    Ok(quick_xml::escape::unescape(&raw).map_err(err)?.into_owned())
+    let text = quick_xml::escape::unescape(&raw).map_err(err)?;
+    Ok(tidy(&text))
+}
+
+/// Tidies a metadata value that a formatter has wrapped or indented in the OPF: each line is
+/// trimmed, the lines of a paragraph are joined with spaces, and paragraphs (separated by blank
+/// lines) are kept apart with one blank line between them.
+fn tidy(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current.join(" "));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current.join(" "));
+    }
+    paragraphs.join("\n\n")
 }
 
 pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
@@ -1090,6 +1127,12 @@ pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
         }
     }
 
+    let people = crate::people::read(opf)?;
+    m.series = people.series;
+    m.series_index = people.series_index;
+    m.narrators = people.narrators;
+    m.translators = people.translators;
+    m.artists = people.artists;
     Ok(m)
 }
 
@@ -1105,7 +1148,7 @@ fn push_fresh(out: &mut Vec<Event<'static>>, prefix: &str, local: &str, value: &
 }
 
 /// The prefix the OPF already uses for Dublin Core elements (usually "dc").
-fn dc_prefix(events: &[Event<'static>]) -> String {
+pub(crate) fn dc_prefix(events: &[Event<'static>]) -> String {
     for ev in events {
         if let Event::Start(e) | Event::Empty(e) = ev {
             if FIELD_ORDER.contains(&e.local_name().as_ref()) {
@@ -1252,7 +1295,15 @@ pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
     for ev in out {
         writer.write_event(ev).map_err(err)?;
     }
-    String::from_utf8(writer.into_inner()).map_err(err)
+    let text = String::from_utf8(writer.into_inner()).map_err(err)?;
+    let people = crate::people::People {
+        series: wanted.series.clone(),
+        series_index: wanted.series_index.clone(),
+        narrators: wanted.narrators.clone(),
+        translators: wanted.translators.clone(),
+        artists: wanted.artists.clone(),
+    };
+    crate::people::write(&text, &people)
 }
 
 #[cfg(test)]
@@ -1650,6 +1701,59 @@ mod tests {
         assert!(out.contains(r#"opf:role="aut""#));
         assert!(out.contains("belongs-to-collection"));
         assert!(!out.contains("2020-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn parse_metadata_tidies_wrapped_and_indented_values() {
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
+            <dc:title>\n      The Title\n    </dc:title>\n\
+            <dc:description>\n      A keeper tends a lamp that\n      no ship needs.\n\n      Second paragraph.\n    </dc:description>\n\
+            </metadata></package>";
+        let m = parse_metadata(opf).unwrap();
+        assert_eq!(m.title, "The Title");
+        assert_eq!(m.description, "A keeper tends a lamp that no ship needs.\n\nSecond paragraph.");
+    }
+
+    #[test]
+    fn people_and_series_round_trip() {
+        let mut m = Metadata::default();
+        m.title = "Book".into();
+        m.series = "The Lantern Saga".into();
+        m.series_index = "2".into();
+        m.narrators = vec!["Nora Voice".into()];
+        m.translators = vec!["Tom Words".into()];
+        m.artists = vec!["Ida Ink".into()];
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title></metadata></package>";
+        let written = apply_metadata(opf, &m).unwrap();
+        let back = parse_metadata(&written).unwrap();
+        assert_eq!(back.series, "The Lantern Saga");
+        assert_eq!(back.series_index, "2");
+        assert_eq!(back.narrators, vec!["Nora Voice"]);
+        assert_eq!(back.translators, vec!["Tom Words"]);
+        assert_eq!(back.artists, vec!["Ida Ink"]);
+        // A second write with the same values changes nothing.
+        assert_eq!(apply_metadata(&written, &m).unwrap(), written);
+    }
+
+    #[test]
+    fn other_contributors_are_kept_when_people_are_rewritten() {
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">            <dc:title>Book</dc:title>            <dc:contributor id=\"ed\">Eve Editor</dc:contributor>            <meta refines=\"#ed\" property=\"role\" scheme=\"marc:relators\">edt</meta>            <dc:contributor id=\"old\">Old Narrator</dc:contributor>            <meta refines=\"#old\" property=\"role\" scheme=\"marc:relators\">nrt</meta>            </metadata></package>";
+        let mut m = parse_metadata(opf).unwrap();
+        assert_eq!(m.narrators, vec!["Old Narrator"]);
+        m.narrators = vec!["New Narrator".into()];
+        let written = apply_metadata(opf, &m).unwrap();
+        let back = parse_metadata(&written).unwrap();
+        assert_eq!(back.narrators, vec!["New Narrator"]);
+        assert!(written.contains("Eve Editor"), "the editor credit is kept");
+        assert!(!written.contains("Old Narrator"), "the replaced narrator is gone");
+    }
+
+    #[test]
+    fn calibre_series_is_read_for_epub2_books() {
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">            <dc:title>Book</dc:title>            <meta name=\"calibre:series\" content=\"Old Saga\"/>            <meta name=\"calibre:series_index\" content=\"3\"/>            </metadata></package>";
+        let m = parse_metadata(opf).unwrap();
+        assert_eq!(m.series, "Old Saga");
+        assert_eq!(m.series_index, "3");
     }
 
     #[test]

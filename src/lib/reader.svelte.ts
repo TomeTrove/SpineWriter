@@ -14,6 +14,8 @@ class ReaderState {
   selected = $state(0);
   /** Title read from an audio item's tags, by item id. */
   titles = $state<Record<string, string>>({});
+  /** What the sidebar lists: the book's contents, or its reading order (spine). */
+  sidebar = $state<"toc" | "spine">("toc");
 
   /**
    * Adds a standalone file as an item after the spine (or selects it if already listed).

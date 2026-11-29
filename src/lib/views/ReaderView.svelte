@@ -5,6 +5,7 @@
   import { reader, type Extra } from "../reader.svelte";
   import { media } from "../media.svelte";
   import { api, type BookInfo, type Par } from "../api";
+  import type { TocEntry } from "../reader/toc.ts";
   import { baseName, epubUrl, isVideoPath } from "../util";
   import AudioStage from "./AudioStage.svelte";
   import AudioSheet from "./AudioSheet.svelte";
@@ -58,6 +59,13 @@
 
   let spineOpen = $state(true);
   let spineList: HTMLElement | undefined = $state();
+  // The book's table of contents (empty when it has none, or it could not be read).
+  let toc = $state<TocEntry[]>([]);
+  // A fragment to open the next page at, from a Contents entry such as "ch1.xhtml#s2".
+  let anchor = $state<string | null>(null);
+  // The href of the Contents entry that was clicked, so the right one is highlighted when
+  // several entries point at the same file.
+  let clicked = $state<string | null>(null);
   // The iframe's address. Only set when the reader loads a page itself.
   let src = $state<string | null>(null);
   let loadId = 0;
@@ -82,7 +90,8 @@
 
   function pageUrl(item: Item): string {
     const overlay = item.overlay ? "&overlay=1" : "";
-    return `${epubUrl(item.entry ?? "")}?n=${++loadId}${overlay}`;
+    const hash = anchor ? `#${anchor}` : "";
+    return `${epubUrl(item.entry ?? "")}?n=${++loadId}${overlay}${hash}`;
   }
 
   /** Sends a message to the read-aloud script in the page frame. */
@@ -148,12 +157,45 @@
     }
   }
 
-  /** Previous / Next / spine click. Audio keeps playing across text chapters. */
-  function go(i: number): void {
+  /** Previous / Next / list click. Audio keeps playing across text chapters. */
+  function go(i: number, fragment: string | null = null): void {
     const item = items[i];
     if (!item) return;
+    anchor = fragment;
     void select(i, { play: media.playing && (item.kind === "audio" || item.overlay) });
   }
+
+  /** A Contents entry: opens its file at the entry's fragment, if it has one. */
+  function openEntry(entry: TocEntry, at: number): void {
+    const hash = entry.href.indexOf("#");
+    clicked = entry.href;
+    go(at, hash >= 0 ? entry.href.slice(hash + 1) : null);
+  }
+
+  /** Every Contents entry in order, with its depth and its index in the item list (-1 if absent). */
+  const tocRows = $derived.by(() => {
+    const rows: { entry: TocEntry; depth: number; at: number }[] = [];
+    const walk = (list: TocEntry[], depth: number) => {
+      for (const entry of list) {
+        const at = items.findIndex((i) => i.kind === "text" && i.entry === entry.path);
+        rows.push({ entry, depth, at });
+        walk(entry.children, depth + 1);
+      }
+    };
+    walk(toc, 0);
+    return rows;
+  });
+
+  /** The Contents row to highlight: the clicked one if it fits this file, else the first for it. */
+  const activeRow = $derived.by(() => {
+    const path = current?.kind === "text" ? current.entry : undefined;
+    if (!path) return -1;
+    const exact = tocRows.findIndex((r) => r.entry.href === clicked && r.entry.path === path);
+    return exact >= 0 ? exact : tocRows.findIndex((r) => r.entry.path === path);
+  });
+
+  /** Standalone audio files, listed under Contents so they stay reachable. */
+  const fileRows = $derived(items.map((item, at) => ({ item, at })).filter((r) => r.item.path !== undefined));
 
   /** After audio or read-aloud ends, continue into the next audio or read-aloud item only. */
   function advance(): void {
@@ -209,11 +251,41 @@
     };
   });
 
+  // The table of contents, read from the book's current text (so edits to the nav show up).
+  $effect(() => {
+    const book = store.book;
+    void store.revision;
+    if (!book) {
+      toc = [];
+      return;
+    }
+    let cancelled = false;
+    const opfPath = book.opf_path;
+    void (async () => {
+      try {
+        const { readToc } = await import("../reader/toc.ts");
+        const opf = await store.currentText(opfPath);
+        const list = await readToc(opf, opfPath, (path) => store.currentText(path));
+        if (!cancelled) toc = list;
+      } catch {
+        if (!cancelled) toc = [];
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  });
+
   onMount(() => {
     const unlistenPage = listen<string>("reader-page", (event) => {
       // Link clicks inside the book: follow them in the highlight, without reloading.
       const at = items.findIndex((i) => i.kind === "text" && i.entry === event.payload);
-      if (at >= 0) reader.select(at);
+      if (at >= 0 && at !== index) {
+        // A different file than the one showing: any fragment or clicked entry no longer applies.
+        anchor = null;
+        clicked = null;
+        reader.select(at);
+      }
     });
 
     const onMessage = (event: MessageEvent) => {
@@ -249,7 +321,9 @@
   // Keep the selected item visible in the list.
   $effect(() => {
     void index;
+    void activeRow;
     void spineOpen;
+    void reader.sidebar;
     spineList?.querySelector<HTMLElement>("button.active")?.scrollIntoView({ block: "nearest" });
   });
 </script>
@@ -312,29 +386,86 @@
     </section>
 
     {#if spineOpen}
-      <aside class="spine" aria-label="Reading order">
-        <div class="spine-head">Spine</div>
-        <ol bind:this={spineList}>
-          {#each items as item, i (item.id)}
-            <li>
-              <button
-                type="button"
-                class:active={i === index}
-                aria-current={i === index ? "true" : undefined}
-                title={item.id}
-                onclick={() => go(i)}
-              >
-                <span class="num">{i + 1}</span>
-                <span class="label">{item.label}</span>
-                {#if item.video}
-                  <span class="note" aria-label="Video">▶</span>
-                {:else if item.kind === "audio" || item.overlay}
-                  <span class="note" aria-label="Audio">♪</span>
-                {/if}
-              </button>
-            </li>
-          {/each}
-        </ol>
+      <aside class="spine" aria-label={reader.sidebar === "toc" ? "Contents" : "Reading order"}>
+        <div class="spine-head">
+          <div class="segments" role="group" aria-label="Sidebar view">
+            <button
+              type="button"
+              class:on={reader.sidebar === "toc"}
+              aria-pressed={reader.sidebar === "toc"}
+              onclick={() => (reader.sidebar = "toc")}>Contents</button
+            >
+            <button
+              type="button"
+              class:on={reader.sidebar === "spine"}
+              aria-pressed={reader.sidebar === "spine"}
+              onclick={() => (reader.sidebar = "spine")}>Reading order</button
+            >
+          </div>
+        </div>
+
+        {#if reader.sidebar === "toc" && toc.length > 0}
+          <ol bind:this={spineList}>
+            {#each tocRows as row, n (n)}
+              <li>
+                <button
+                  type="button"
+                  class="toc-row"
+                  class:active={n === activeRow}
+                  aria-current={n === activeRow ? "true" : undefined}
+                  disabled={row.at < 0}
+                  style:padding-left="{10 + row.depth * 14}px"
+                  title={row.at < 0 ? `${row.entry.path} is not in the reading order` : row.entry.href}
+                  onclick={() => row.at >= 0 && openEntry(row.entry, row.at)}
+                >
+                  <span class="label">{row.entry.title || baseName(row.entry.path)}</span>
+                </button>
+              </li>
+            {/each}
+            {#if fileRows.length > 0}
+              <li class="group">Files</li>
+              {#each fileRows as row (row.item.id)}
+                <li>
+                  <button
+                    type="button"
+                    class:active={row.at === index}
+                    aria-current={row.at === index ? "true" : undefined}
+                    title={row.item.id}
+                    onclick={() => go(row.at)}
+                  >
+                    <span class="label">{row.item.label}</span>
+                    <span class="note" aria-label="Audio">♪</span>
+                  </button>
+                </li>
+              {/each}
+            {/if}
+          </ol>
+        {:else}
+          {#if reader.sidebar === "toc"}
+            <p class="note-text">This book has no table of contents. Showing the reading order.</p>
+          {/if}
+          <ol bind:this={spineList}>
+            {#each items as item, i (item.id)}
+              <li>
+                <button
+                  type="button"
+                  class:active={i === index}
+                  aria-current={i === index ? "true" : undefined}
+                  title={item.id}
+                  onclick={() => go(i)}
+                >
+                  <span class="num">{i + 1}</span>
+                  <span class="label">{item.label}</span>
+                  {#if item.video}
+                    <span class="note" aria-label="Video">▶</span>
+                  {:else if item.kind === "audio" || item.overlay}
+                    <span class="note" aria-label="Audio">♪</span>
+                  {/if}
+                </button>
+              </li>
+            {/each}
+          </ol>
+        {/if}
       </aside>
     {/if}
   </div>
@@ -447,10 +578,50 @@
 
   .spine-head {
     padding: 8px 10px;
-    text-transform: uppercase;
+  }
+
+  .segments {
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    background: #1e1e1e;
+    border-radius: 4px;
+  }
+
+  .segments button {
+    flex: 1;
+    padding: 3px 6px;
+    font-size: 12px;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+    color: #9d9d9d;
+  }
+
+  .segments button.on {
+    background: #37373d;
+    color: #ffffff;
+  }
+
+  .note-text {
+    margin: 0;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: #9d9d9d;
+  }
+
+  .group {
+    padding: 8px 10px 2px;
     font-size: 11px;
+    text-transform: uppercase;
     letter-spacing: 0.05em;
     color: #9d9d9d;
+  }
+
+  .spine button:disabled {
+    color: #6e6e6e;
+    cursor: default;
+    background: transparent;
   }
 
   ol {
