@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" width="600" height="900">
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="34%" r="45%">
+      <stop offset="0" stop-color="#ffd27a" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#ffd27a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14213d"/>
+      <stop offset="1" stop-color="#0b1220"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#sky)"/>
+  <circle cx="300" cy="300" r="260" fill="url(#glow)"/>
+  <!-- tower -->
+  <path d="M250 520 L268 300 L332 300 L350 520 Z" fill="#1d2b44"/>
+  <rect x="262" y="250" width="76" height="56" fill="#ffd27a"/>
+  <path d="M250 250 L300 200 L350 250 Z" fill="#8a2f2f"/>
+  <rect x="236" y="516" width="128" height="18" fill="#1d2b44"/>
+  <!-- beam -->
+  <path d="M300 278 L60 170 L60 380 Z" fill="#ffd27a" opacity="0.18"/>
+  <path d="M300 278 L540 170 L540 380 Z" fill="#ffd27a" opacity="0.18"/>
+  <!-- sea -->
+  <rect x="0" y="534" width="600" height="366" fill="#0d1a2e"/>
+  <path d="M0 600 Q75 585 150 600 T300 600 T450 600 T600 600 V620 H0 Z" fill="#1d3557" opacity="0.8"/>
+  <!-- title -->
+  <text x="300" y="700" text-anchor="middle" font-family="Georgia, serif" font-size="66" fill="#f4efe4">The Lantern</text>
+  <text x="300" y="776" text-anchor="middle" font-family="Georgia, serif" font-size="66" fill="#f4efe4">Keeper</text>
+  <text x="300" y="836" text-anchor="middle" font-family="Georgia, serif" font-size="26" letter-spacing="4" fill="#ffd27a">ADA EXAMPLE</text>
+</svg>

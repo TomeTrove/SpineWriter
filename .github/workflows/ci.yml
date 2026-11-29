@@ -4,7 +4,16 @@ on:
   push:
     branches:
       - main
+    # Website and design-only changes do not touch the app, so skip the Rust build for them.
+    paths-ignore:
+      - "website/**"
+      - "design/**"
+      - ".github/workflows/pages.yml"
   pull_request:
+    paths-ignore:
+      - "website/**"
+      - "design/**"
+      - ".github/workflows/pages.yml"
 
 permissions:
   contents: read

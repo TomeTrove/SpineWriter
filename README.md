@@ -2,6 +2,10 @@
 
 A fast, code-level EPUB editor (XHTML, CSS, OPF) built with Tauri 2, Svelte 5 and Vite.
 
+Website, downloads and user guide: https://keeganbruer.github.io/SpineWriter/
+
+The site's source is in `website/` (VitePress). Build it with `npm ci && npm run build` in that folder.
+
 ## Supported formats
 
 - **EPUB:** open, browse, edit (XHTML, CSS, OPF, text), edit metadata, read in the Reader tab, and save or save as.

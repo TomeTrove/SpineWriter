@@ -7,3 +7,7 @@ node_modules
 .env.*
 !.env.example
 *.timestamp-*
+
+# Website build output
+website/.vitepress/dist
+website/.vitepress/cache

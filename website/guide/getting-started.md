@@ -1,0 +1,42 @@
+# Getting started
+
+SpineWriter is a desktop app for reading, editing and scripting EPUB books. It is built with Tauri, so it starts quickly and uses little memory.
+
+## Install
+
+Download the installer for your system from the [Download](/download) page. Windows, macOS (Apple silicon and Intel) and Linux are supported.
+
+## Open or create a book
+
+- **File > Open…** (Ctrl+O) opens an EPUB. Audio and video files open in the Reader and leave the book as it is.
+- **File > Open Recent** lists the books you used most recently.
+- **File > New EPUB…** (Ctrl+N) creates an empty book at a location you choose.
+- You can also pass a book on the command line, which is how file association works.
+
+## The main window
+
+The rail on the left switches between the tabs:
+
+| Tab | What it is for |
+| --- | --- |
+| Reader | Read the book, with the spine on the right. Plays audio and video. |
+| Metadata | Title, authors, publisher and other fields, plus the cover. |
+| Files | The file tree and the code editor for XHTML, CSS and the package file. |
+| Find & Replace | Search every text file and replace text. |
+| Scripts | Run TypeScript scripts over the book. |
+
+![The Reader tab with a chapter open](/screenshots/reader.png)
+
+## Saving
+
+**File > Save** (Ctrl+S) writes the book. Saving runs in the background: a progress notice shows how far it has got, and you can keep working or press **Cancel**. A cancelled save leaves the file unchanged.
+
+Edits are kept until you save. If you try to close the app, or open another book, with unsaved changes, SpineWriter asks first.
+
+## Formats
+
+- **EPUB**: open, browse, edit, read and save.
+- **Audio**: mp3, wav, m4a and m4b. aac, ogg, opus and flac also play where the system supports them.
+- **Video**: mp4, m4v, webm, ogv and mov, as the system plays them.
+
+Audio playback uses the system web view. On Windows, mp3, wav and AAC (m4a and m4b) work out of the box. On macOS and Linux, AAC depends on the system's codecs.
