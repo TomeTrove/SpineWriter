@@ -1,14 +1,14 @@
 //! EPUB reading and writing, independent of Tauri so it can be unit tested.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
-use serde::Serialize;
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
+use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -18,6 +18,7 @@ pub enum Kind {
     Html,
     Css,
     Xml,
+    Text,
     Image,
     Font,
     Other,
@@ -25,11 +26,17 @@ pub enum Kind {
 
 impl Kind {
     pub fn from_name(name: &str) -> Kind {
+        // `mimetype` has no extension but is plain ASCII text.
+        let base = name.rsplit('/').next().unwrap_or(name);
+        if base == "mimetype" {
+            return Kind::Text;
+        }
         let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "xhtml" | "html" | "htm" => Kind::Html,
             "css" => Kind::Css,
             "xml" | "opf" | "ncx" => Kind::Xml,
+            "txt" | "md" | "json" | "smil" | "js" => Kind::Text,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Kind::Image,
             "ttf" | "otf" | "woff" | "woff2" => Kind::Font,
             _ => Kind::Other,
@@ -426,7 +433,7 @@ fn resolve(base_dir: &str, href: &str) -> String {
     parts.join("/")
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -443,6 +450,294 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Content type for an entry served to the reader.
+pub fn mime_for(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "xhtml" | "html" | "htm" => "application/xhtml+xml",
+        "css" => "text/css",
+        "xml" | "opf" | "ncx" => "application/xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Dublin Core fields shown in the metadata form. Identifier is read-only.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Metadata {
+    pub title: String,
+    pub creators: Vec<String>,
+    pub language: String,
+    pub publisher: String,
+    pub description: String,
+    pub date: String,
+    pub subjects: Vec<String>,
+    pub rights: String,
+    /// Read from the OPF, never written by `apply_metadata`.
+    pub identifier: String,
+}
+
+impl Metadata {
+    /// Trimmed values, with empty list entries removed. This is what gets written.
+    fn writable(&self) -> Metadata {
+        let clean = |v: &str| v.trim().to_string();
+        let clean_list = |v: &[String]| {
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        };
+        Metadata {
+            title: clean(&self.title),
+            creators: clean_list(&self.creators),
+            language: clean(&self.language),
+            publisher: clean(&self.publisher),
+            description: clean(&self.description),
+            date: clean(&self.date),
+            subjects: clean_list(&self.subjects),
+            rights: clean(&self.rights),
+            identifier: String::new(),
+        }
+    }
+}
+
+/// Dublin Core element local names that `apply_metadata` writes, in output order.
+const FIELD_ORDER: [&str; 8] = [
+    "title",
+    "creator",
+    "language",
+    "publisher",
+    "description",
+    "date",
+    "subject",
+    "rights",
+];
+
+fn field_key(local: &str) -> Option<&'static str> {
+    FIELD_ORDER.iter().copied().find(|f| *f == local)
+}
+
+fn read_value(reader: &mut Reader<&[u8]>, e: &BytesStart) -> Result<String, String> {
+    let raw = reader.read_text(e.name()).map_err(err)?.into_inner();
+    Ok(quick_xml::escape::unescape(&raw).map_err(err)?.into_owned())
+}
+
+pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
+    let mut reader = Reader::from_str(opf);
+    reader.config_mut().trim_text(true);
+
+    let mut m = Metadata::default();
+    let mut in_meta = false;
+    let mut depth = 0usize;
+
+    loop {
+        match reader.read_event().map_err(err)? {
+            Event::Eof => break,
+            Event::Start(e) if !in_meta => {
+                if e.local_name().as_ref() == "metadata" {
+                    in_meta = true;
+                }
+            }
+            Event::End(e) if in_meta && depth == 0 && e.local_name().as_ref() == "metadata" => {
+                break;
+            }
+            Event::Start(e) if in_meta && depth == 0 => match e.local_name().as_ref() {
+                "title" => m.title = read_value(&mut reader, &e)?,
+                "creator" => m.creators.push(read_value(&mut reader, &e)?),
+                "language" => m.language = read_value(&mut reader, &e)?,
+                "publisher" => m.publisher = read_value(&mut reader, &e)?,
+                "description" => m.description = read_value(&mut reader, &e)?,
+                "date" => m.date = read_value(&mut reader, &e)?,
+                "subject" => m.subjects.push(read_value(&mut reader, &e)?),
+                "rights" => m.rights = read_value(&mut reader, &e)?,
+                "identifier" => {
+                    let v = read_value(&mut reader, &e)?;
+                    if m.identifier.is_empty() {
+                        m.identifier = v;
+                    }
+                }
+                _ => depth += 1,
+            },
+            Event::Start(_) if in_meta => depth += 1,
+            Event::End(_) if in_meta => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    Ok(m)
+}
+
+fn text_event(value: &str) -> Event<'static> {
+    Event::Text(BytesText::from_escaped(quick_xml::escape::escape(value).into_owned()))
+}
+
+fn push_fresh(out: &mut Vec<Event<'static>>, prefix: &str, local: &str, value: &str) {
+    let qname = format!("{prefix}:{local}");
+    out.push(Event::Start(BytesStart::new(qname.clone())));
+    out.push(text_event(value));
+    out.push(Event::End(BytesEnd::new(qname)));
+}
+
+/// The prefix the OPF already uses for Dublin Core elements (usually "dc").
+fn dc_prefix(events: &[Event<'static>]) -> String {
+    for ev in events {
+        if let Event::Start(e) | Event::Empty(e) = ev {
+            if FIELD_ORDER.contains(&e.local_name().as_ref()) {
+                let qname = e.name().as_ref().to_string();
+                if let Some((prefix, _)) = qname.split_once(':') {
+                    return prefix.to_string();
+                }
+            }
+        }
+    }
+    "dc".to_string()
+}
+
+fn single(value: &str) -> VecDeque<String> {
+    if value.is_empty() {
+        VecDeque::new()
+    } else {
+        VecDeque::from([value.to_string()])
+    }
+}
+
+/// Returns the OPF with its `<metadata>` block updated to match `m`.
+///
+/// Existing elements are updated in place, so their attributes (ids, `opf:role`, …)
+/// and any unrelated `<meta>` elements are kept. Extra elements are removed and
+/// missing ones are appended. `dcterms:modified` is set to now. If nothing
+/// changed, the input is returned as-is.
+pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
+    let wanted = m.writable();
+    if parse_metadata(opf)?.writable() == wanted {
+        return Ok(opf.to_string());
+    }
+
+    let mut reader = Reader::from_str(opf);
+    let mut events: Vec<Event<'static>> = Vec::new();
+    loop {
+        match reader.read_event().map_err(err)? {
+            Event::Eof => break,
+            ev => events.push(ev.into_owned()),
+        }
+    }
+
+    let prefix = dc_prefix(&events);
+    let now = iso_utc_now();
+
+    // Values still waiting to be written, per element name. Each existing element
+    // takes the next value; leftovers are appended before </metadata>.
+    let mut queues: HashMap<&'static str, VecDeque<String>> = HashMap::new();
+    queues.insert("title", single(&wanted.title));
+    queues.insert("creator", wanted.creators.iter().cloned().collect());
+    queues.insert("language", single(&wanted.language));
+    queues.insert("publisher", single(&wanted.publisher));
+    queues.insert("description", single(&wanted.description));
+    queues.insert("date", single(&wanted.date));
+    queues.insert("subject", wanted.subjects.iter().cloned().collect());
+    queues.insert("rights", single(&wanted.rights));
+
+    let mut out: Vec<Event<'static>> = Vec::with_capacity(events.len());
+    let mut in_meta = false;
+    let mut depth = 0usize;
+    // While > 0, events belong to an element being replaced or removed.
+    let mut skip = 0usize;
+    let mut modified_done = false;
+
+    for ev in events {
+        if skip > 0 {
+            match ev {
+                Event::Start(_) => skip += 1,
+                Event::End(_) => skip -= 1,
+                _ => {}
+            }
+            continue;
+        }
+
+        if !in_meta {
+            if let Event::Start(e) = &ev {
+                if e.local_name().as_ref() == "metadata" {
+                    in_meta = true;
+                }
+            }
+            out.push(ev);
+            continue;
+        }
+
+        if depth == 0 {
+            match &ev {
+                Event::End(e) if e.local_name().as_ref() == "metadata" => {
+                    for field in FIELD_ORDER {
+                        if let Some(queue) = queues.get_mut(field) {
+                            while let Some(value) = queue.pop_front() {
+                                push_fresh(&mut out, &prefix, field, &value);
+                            }
+                        }
+                    }
+                    in_meta = false;
+                    out.push(ev);
+                    continue;
+                }
+                Event::Start(e) | Event::Empty(e) => {
+                    let is_start = matches!(ev, Event::Start(_));
+                    let local = e.local_name().as_ref().to_string();
+                    let start = e.clone().into_owned();
+
+                    if let Some(field) = field_key(&local) {
+                        if let Some(value) = queues.get_mut(field).and_then(|q| q.pop_front()) {
+                            out.push(Event::Start(start.clone()));
+                            out.push(text_event(&value));
+                            out.push(Event::End(start.to_end().into_owned()));
+                        }
+                        if is_start {
+                            skip = 1;
+                        }
+                        continue;
+                    }
+
+                    let is_modified = local == "meta"
+                        && !modified_done
+                        && attr(e, "property").ok().flatten().as_deref()
+                            == Some("dcterms:modified");
+                    if is_modified {
+                        modified_done = true;
+                        out.push(Event::Start(start.clone()));
+                        out.push(text_event(&now));
+                        out.push(Event::End(start.to_end().into_owned()));
+                        if is_start {
+                            skip = 1;
+                        }
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match &ev {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        out.push(ev);
+    }
+
+    let mut writer = Writer::new(Vec::new());
+    for ev in out {
+        writer.write_event(ev).map_err(err)?;
+    }
+    String::from_utf8(writer.into_inner()).map_err(err)
 }
 
 #[cfg(test)]
@@ -531,7 +826,7 @@ mod tests {
         assert_eq!(kind_of("OEBPS/text/ch1.xhtml"), Some(Kind::Html));
         assert_eq!(kind_of("OEBPS/style.css"), Some(Kind::Css));
         assert_eq!(kind_of("OEBPS/images/cover art.png"), Some(Kind::Image));
-        assert_eq!(kind_of("mimetype"), Some(Kind::Other));
+        assert_eq!(kind_of("mimetype"), Some(Kind::Text));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -646,6 +941,87 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    }
+
+    const OPF_META: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier id="book-id">urn:uuid:1234</dc:identifier>
+    <dc:title>Old Title</dc:title>
+    <dc:creator id="c1" opf:role="aut">Ann Author</dc:creator>
+    <dc:creator id="c2" opf:role="aut">Bob Writer</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:subject>Fiction</dc:subject>
+    <dc:description>Old description.</dc:description>
+    <dc:rights>All rights reserved</dc:rights>
+    <meta property="dcterms:modified">2020-01-01T00:00:00Z</meta>
+    <meta property="belongs-to-collection" id="col">Series</meta>
+  </metadata>
+  <manifest></manifest>
+  <spine></spine>
+</package>"#;
+
+    #[test]
+    fn parse_metadata_reads_all_fields() {
+        let m = parse_metadata(OPF_META).unwrap();
+        assert_eq!(m.title, "Old Title");
+        assert_eq!(m.creators, vec!["Ann Author", "Bob Writer"]);
+        assert_eq!(m.language, "en");
+        assert_eq!(m.subjects, vec!["Fiction"]);
+        assert_eq!(m.description, "Old description.");
+        assert_eq!(m.rights, "All rights reserved");
+        assert_eq!(m.identifier, "urn:uuid:1234");
+        assert_eq!(m.publisher, "");
+        assert_eq!(m.date, "");
+    }
+
+    #[test]
+    fn apply_metadata_updates_fields_and_keeps_attributes_and_other_meta() {
+        let mut m = parse_metadata(OPF_META).unwrap();
+        m.title = "New Title".to_string();
+        m.creators = vec!["Ann Author".to_string(), "Cy Third".to_string()];
+        m.publisher = "Acme Press".to_string();
+        m.description = String::new();
+
+        let out = apply_metadata(OPF_META, &m).unwrap();
+        let back = parse_metadata(&out).unwrap();
+
+        assert_eq!(back.title, "New Title");
+        assert_eq!(back.creators, vec!["Ann Author", "Cy Third"]);
+        assert_eq!(back.publisher, "Acme Press");
+        assert_eq!(back.description, "");
+        assert_eq!(back.subjects, vec!["Fiction"]);
+        assert_eq!(back.identifier, "urn:uuid:1234");
+
+        assert!(out.contains(r#"id="c1""#));
+        assert!(out.contains(r#"opf:role="aut""#));
+        assert!(out.contains("belongs-to-collection"));
+        assert!(!out.contains("2020-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn apply_metadata_returns_input_unchanged_when_nothing_differs() {
+        let m = parse_metadata(OPF_META).unwrap();
+        assert_eq!(apply_metadata(OPF_META, &m).unwrap(), OPF_META);
+    }
+
+    #[test]
+    fn apply_metadata_escapes_values() {
+        let mut m = parse_metadata(OPF_META).unwrap();
+        m.title = "Tom & Jerry <Vol. 2>".to_string();
+
+        let out = apply_metadata(OPF_META, &m).unwrap();
+        assert!(out.contains("Tom &amp; Jerry &lt;Vol. 2&gt;"));
+        assert_eq!(parse_metadata(&out).unwrap().title, "Tom & Jerry <Vol. 2>");
+    }
+
+    #[test]
+    fn mime_for_common_types() {
+        assert_eq!(mime_for("OEBPS/ch1.xhtml"), "application/xhtml+xml");
+        assert_eq!(mime_for("style.CSS"), "text/css");
+        assert_eq!(mime_for("img/cover.png"), "image/png");
+        assert_eq!(mime_for("fonts/a.woff2"), "font/woff2");
+        assert_eq!(mime_for("blob.bin"), "application/octet-stream");
     }
 
     #[test]

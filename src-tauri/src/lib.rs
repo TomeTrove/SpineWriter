@@ -13,6 +13,15 @@ use tauri::{AppHandle, Emitter, Manager, State, Wry};
 #[derive(Default)]
 pub struct BookState(Mutex<Option<PathBuf>>);
 
+/// Unsaved text the reader should show instead of the archive's version.
+/// Set by the frontend before the reader is shown, cleared when a book is opened or saved.
+#[derive(Default)]
+pub struct Overlay(Mutex<HashMap<String, String>>);
+
+/// Content-Security-Policy for chapters shown in the reader iframe: no scripts,
+/// and resources may only come from the book itself.
+const READER_CSP: &str = "script-src 'none'; object-src 'none'; default-src epub: http://epub.localhost data:; style-src epub: http://epub.localhost 'unsafe-inline'";
+
 fn set_path(state: &BookState, path: PathBuf) -> Result<(), String> {
     *state.0.lock().map_err(|e| e.to_string())? = Some(path);
     Ok(())
@@ -39,9 +48,61 @@ where
 }
 
 /// Records a book as recently used and rebuilds the menu so the list stays current.
+/// Also clears the reader overlay, since the book on disk is now the source of truth.
 fn remember(app: &AppHandle, path: &Path) -> Result<(), String> {
     app.state::<RecentStore>().add(path);
+    app.state::<Overlay>()
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clear();
     refresh_menu(app)
+}
+
+fn error_response() -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain")
+        .body(b"not found".to_vec())
+        .expect("static response is valid")
+}
+
+/// Serves one resource of the open book to the reader: unsaved overlay text first,
+/// then the archive.
+fn serve_epub(app: &AppHandle, uri_path: &str) -> tauri::http::Response<Vec<u8>> {
+    let name = epub::percent_decode(uri_path)
+        .trim_start_matches('/')
+        .to_string();
+
+    let overlay = app
+        .state::<Overlay>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&name).cloned());
+
+    let bytes = match overlay {
+        Some(text) => Ok(text.into_bytes()),
+        None => match current_path(&app.state::<BookState>()) {
+            Ok(book) => epub::read_bytes(&book, &name),
+            Err(e) => Err(e),
+        },
+    };
+
+    let Ok(bytes) = bytes else {
+        return error_response();
+    };
+
+    let mime = epub::mime_for(&name);
+    let mut builder = tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", mime)
+        .header("Cache-Control", "no-store")
+        .header("Access-Control-Allow-Origin", "*");
+    if mime == "application/xhtml+xml" {
+        builder = builder.header("Content-Security-Policy", READER_CSP);
+    }
+    builder.body(bytes).unwrap_or_else(|_| error_response())
 }
 
 fn recent_label(path: &Path) -> String {
@@ -215,11 +276,44 @@ async fn save_epub(
     Ok(info)
 }
 
+/// Sets the unsaved text the reader should show, keyed by entry name.
+#[tauri::command]
+fn set_overlay(
+    changes: HashMap<String, String>,
+    overlay: State<'_, Overlay>,
+) -> Result<(), String> {
+    *overlay.0.lock().map_err(|e| e.to_string())? = changes;
+    Ok(())
+}
+
+/// Parses the Dublin Core metadata from OPF text.
+#[tauri::command]
+fn parse_metadata(opf: String) -> Result<epub::Metadata, String> {
+    epub::parse_metadata(&opf)
+}
+
+/// Returns the OPF text with the metadata replaced by `metadata`.
+#[tauri::command]
+fn apply_metadata(opf: String, metadata: epub::Metadata) -> Result<String, String> {
+    epub::apply_metadata(&opf, &metadata)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(BookState::default())
+        .manage(Overlay::default())
         .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("epub", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
+            tauri::async_runtime::spawn(async move {
+                let response = tauri::async_runtime::spawn_blocking(move || serve_epub(&app, &path))
+                    .await
+                    .unwrap_or_else(|_| error_response());
+                responder.respond(response);
+            });
+        })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(RecentStore::load(data_dir.join("recent.json")));
@@ -247,7 +341,10 @@ pub fn run() {
             create_epub,
             read_text,
             read_bytes,
-            save_epub
+            save_epub,
+            set_overlay,
+            parse_metadata,
+            apply_metadata
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

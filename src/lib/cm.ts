@@ -23,7 +23,12 @@ async function languageFor(kind: Kind): Promise<Extension[]> {
 }
 
 /** Builds an editor state for one file. `onEdit` runs on every document change. */
-export async function makeState(kind: Kind, doc: string, onEdit: OnEdit): Promise<EditorState> {
+export async function makeState(
+  kind: Kind,
+  doc: string,
+  onEdit: OnEdit,
+  readOnly = false,
+): Promise<EditorState> {
   const language = await languageFor(kind);
   return EditorState.create({
     doc,
@@ -34,6 +39,7 @@ export async function makeState(kind: Kind, doc: string, onEdit: OnEdit): Promis
       keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
       oneDark,
       EditorView.lineWrapping,
+      EditorState.readOnly.of(readOnly),
       ...language,
       EditorView.updateListener.of((update) => {
         if (update.docChanged) onEdit(update.state);

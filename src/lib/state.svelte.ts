@@ -1,7 +1,7 @@
 import { SvelteSet } from "svelte/reactivity";
 import type { EditorState } from "@codemirror/state";
 import { api, type BookInfo, type EntryInfo, type Kind } from "./api";
-import { baseName } from "./util";
+import { baseName, isReadOnly } from "./util";
 
 const DIALOG_TITLE = "SpineWriter";
 const EPUB_FILTER = { name: "EPUB", extensions: ["epub"] };
@@ -13,6 +13,10 @@ class Store {
   active = $state<string | null>(null);
   /** Last error to show in the status bar; null when there is none. */
   error = $state<string | null>(null);
+  /** Bumps on any text or book change; views use it to refresh derived data. */
+  revision = $state(0);
+  /** Bumps only when text is changed from outside the editor (e.g. the Metadata tab). */
+  externalVersion = $state(0);
 
   readonly dirty = new SvelteSet<string>();
 
@@ -70,6 +74,7 @@ class Store {
     this.active = null;
     this.dirty.clear();
     this.states.clear();
+    this.revision++;
     const first = book.spine[0];
     if (first) this.openFile(first);
   }
@@ -109,12 +114,46 @@ class Store {
     const kept = this.states.get(name);
     if (kept) return kept;
     const [cm, text] = await Promise.all([import("./cm"), api.readText(name)]);
-    return cm.makeState(this.kindOf(name), text, (state) => this.edited(name, state));
+    return cm.makeState(this.kindOf(name), text, (state) => this.edited(name, state), isReadOnly(name));
   }
 
   private edited(name: string, state: EditorState): void {
     this.states.set(name, state);
     this.dirty.add(name);
+    this.revision++;
+  }
+
+  /** Unsaved text of every dirty file, keyed by entry name. */
+  pendingChanges(): Record<string, string> {
+    return Store.toChanges(this.states);
+  }
+
+  /** Current text of a file: unsaved text if it is dirty, otherwise what is on disk. */
+  async currentText(name: string): Promise<string> {
+    const state = this.states.get(name);
+    return state ? state.doc.toString() : api.readText(name);
+  }
+
+  /**
+   * Replaces a file's whole text as an ordinary edit: it becomes dirty, and an
+   * open editor for it shows the new text.
+   */
+  async setText(name: string, text: string): Promise<void> {
+    const base = this.states.get(name) ?? (await this.loadState(name));
+    if (base.doc.toString() === text) return;
+    const next = base.update({
+      changes: { from: 0, to: base.doc.length, insert: text },
+    }).state;
+    this.edited(name, next);
+    this.externalVersion++;
+  }
+
+  private static toChanges(states: Map<string, EditorState>): Record<string, string> {
+    const changes: Record<string, string> = {};
+    for (const [name, state] of states) {
+      changes[name] = state.doc.toString();
+    }
+    return changes;
   }
 
   async save(): Promise<void> {
@@ -133,10 +172,7 @@ class Store {
   private async commit(dest: string | null): Promise<void> {
     // Snapshot the states being saved so edits made during the save are not lost.
     const snapshot = new Map(this.states);
-    const changes: Record<string, string> = {};
-    for (const [name, state] of snapshot) {
-      changes[name] = state.doc.toString();
-    }
+    const changes = Store.toChanges(snapshot);
 
     this.book = await api.saveEpub(dest, changes);
 
@@ -146,6 +182,7 @@ class Store {
         this.states.delete(name);
       }
     }
+    this.revision++;
   }
 }
 

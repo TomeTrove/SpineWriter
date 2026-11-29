@@ -27,6 +27,23 @@
     })().catch((e) => (store.error = String(e)));
   });
 
+  // Text changed from outside the editor (e.g. the Metadata tab): show the new text.
+  let seenExternal = store.externalVersion;
+  $effect(() => {
+    const version = store.externalVersion;
+    const name = store.active;
+    if (version === seenExternal) return;
+    seenExternal = version;
+    if (!name || !view) return;
+    const target = view;
+    store
+      .loadState(name)
+      .then((state) => {
+        if (alive && view === target && store.active === name) target.setState(state);
+      })
+      .catch((e) => (store.error = String(e)));
+  });
+
   onDestroy(() => {
     alive = false;
     view?.destroy();

@@ -4,11 +4,12 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { store } from "./lib/state.svelte";
   import { api } from "./lib/api";
-  import { isEditable } from "./lib/util";
-  import Tree from "./lib/Tree.svelte";
-  import Tabs from "./lib/Tabs.svelte";
-  import Editor from "./lib/Editor.svelte";
-  import ImageView from "./lib/ImageView.svelte";
+  import { ui } from "./lib/ui.svelte";
+  import Rail from "./lib/Rail.svelte";
+  import FilesView from "./lib/views/FilesView.svelte";
+  import MetadataView from "./lib/views/MetadataView.svelte";
+  import ReaderView from "./lib/views/ReaderView.svelte";
+  import PlaceholderView from "./lib/views/PlaceholderView.svelte";
 
   // Runs an action and shows any failure in the status bar instead of throwing.
   async function run(action: () => Promise<unknown>) {
@@ -74,90 +75,50 @@
 </script>
 
 <div class="app">
-  <div class="body">
-    <aside class="sidebar">
-      {#if store.book}
-        <Tree />
+  <Rail />
+
+  <div class="workspace">
+    <div class="view">
+      {#if ui.view === "files"}
+        <FilesView />
+      {:else if ui.view === "metadata"}
+        <MetadataView />
+      {:else if ui.view === "reader"}
+        <ReaderView />
+      {:else if ui.view === "claude"}
+        <PlaceholderView title="Claude" text="Ask Claude about this book. Coming soon." />
       {:else}
-        <div class="pane-label">Files</div>
+        <PlaceholderView title="Settings" text="Settings will appear here. Coming soon." />
       {/if}
-    </aside>
+    </div>
 
-    <section class="main">
-      <Tabs />
-
-      <div class="content">
-        {#if !store.book}
-          <div class="empty">Open an EPUB from the File menu to start editing.</div>
-        {:else if store.activeEntry}
-          {@const entry = store.activeEntry}
-          {#if isEditable(entry.kind)}
-            <Editor />
-          {:else if entry.kind === "image"}
-            <ImageView name={entry.name} />
-          {:else}
-            <div class="empty">Binary file · {entry.size.toLocaleString()} bytes · not editable</div>
-          {/if}
-        {:else}
-          <div class="empty">Select a file in the sidebar.</div>
-        {/if}
+    {#if store.error}
+      <div class="status-error" role="alert">
+        {store.error}
+        <button class="dismiss" onclick={() => (store.error = null)}>Dismiss</button>
       </div>
-
-      {#if store.error}
-        <div class="status-error" role="alert">
-          {store.error}
-          <button class="dismiss" onclick={() => (store.error = null)}>Dismiss</button>
-        </div>
-      {/if}
-    </section>
+    {/if}
   </div>
 </div>
 
 <style>
   .app {
     display: flex;
-    flex-direction: column;
     height: 100vh;
   }
 
-  .body {
-    display: flex;
-    flex: 1;
-    min-height: 0;
-  }
-
-  .sidebar {
-    width: 240px;
-    flex-shrink: 0;
-    background: #252526;
-    border-right: 1px solid #3c3c3c;
-    overflow: auto;
-  }
-
-  .pane-label {
-    padding: 8px 10px;
-    text-transform: uppercase;
-    font-size: 11px;
-    letter-spacing: 0.05em;
-    color: #9d9d9d;
-  }
-
-  .main {
+  .workspace {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
   }
 
-  .content {
+  .view {
     flex: 1;
     min-height: 0;
     display: flex;
-  }
-
-  .empty {
-    margin: auto;
-    color: #6e6e6e;
+    min-width: 0;
   }
 
   .status-error {
