@@ -12,6 +12,7 @@
   import PlaceholderView from "./lib/views/PlaceholderView.svelte";
   import { media } from "./lib/media.svelte";
   import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
+  import Toasts from "./lib/Toasts.svelte";
 
   // Runs an action and shows any failure in the status bar instead of throwing.
   async function run(action: () => Promise<unknown>) {
@@ -53,6 +54,20 @@
 
     // Tauri prevents the close by default for async handlers; only allow it when safe.
     const unlistenClose = getCurrentWindow().onCloseRequested(async (event) => {
+      if (store.saving) {
+        // Closing now would stop the save partway. Cancel it and wait, so the file is left intact.
+        const { ask } = await import("@tauri-apps/plugin-dialog");
+        const quit = await ask("A save is in progress. Cancel it and quit?", {
+          title: "SpineWriter",
+          kind: "warning",
+        });
+        if (!quit) {
+          event.preventDefault();
+          return;
+        }
+        await api.cancelSave();
+        await store.idle();
+      }
       if (!store.hasDirty) return;
       const { ask } = await import("@tauri-apps/plugin-dialog");
       const discard = await ask("You have unsaved changes. Quit and discard them?", {
@@ -112,6 +127,8 @@
     {/if}
   </div>
 </div>
+
+<Toasts />
 
 <style>
   .app {

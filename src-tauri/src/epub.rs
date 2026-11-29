@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -162,18 +163,135 @@ pub fn read_bytes(path: &Path, name: &str) -> Result<Vec<u8>, String> {
 /// failure never leaves a half-written book. `mimetype` is always first and
 /// stored uncompressed. Unchanged entries are copied without recompressing.
 /// `src` may equal `dest` (Save in place).
+#[cfg(test)]
 pub fn save(src: &Path, dest: &Path, changes: &HashMap<String, String>) -> Result<(), String> {
-    let tmp = tmp_path(dest);
-    let result = write_book(src, &tmp, changes).and_then(|_| fs::rename(&tmp, dest).map_err(err));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    let cancel = AtomicBool::new(false);
+    save_with_progress(src, dest, changes, &cancel, &mut |_, _| {}).map_err(|e| match e {
+        SaveError::Cancelled => "Save cancelled".to_string(),
+        SaveError::Failed(message) => message,
+    })
 }
 
-fn write_book(src: &Path, tmp: &Path, changes: &HashMap<String, String>) -> Result<(), String> {
+/// Why a save did not finish. In both cases the original file is untouched.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Reports progress roughly once per megabyte written.
+const PROGRESS_STEP: u64 = 1024 * 1024;
+
+/// The temporary file. It counts bytes for progress and refuses to write once cancelled,
+/// so a cancel takes effect within one write, even inside a large entry.
+struct Tracked<'a> {
+    file: File,
+    done: u64,
+    reported: u64,
+    total: u64,
+    cancel: &'a AtomicBool,
+    progress: &'a mut dyn FnMut(u64, u64),
+}
+
+impl Write for Tracked<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            // Not `Interrupted`: `write_all` retries that kind forever, which would hang the save.
+            return Err(std::io::Error::other("save cancelled"));
+        }
+        let n = self.file.write(buf)?;
+        self.done += n as u64;
+        if self.done - self.reported >= PROGRESS_STEP {
+            self.reported = self.done;
+            (self.progress)(self.done.min(self.total), self.total);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Tracked<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+/// Bytes the save will write: unchanged entries (compressed, as copied) plus new text.
+fn expected_total(src: &Path, changes: &HashMap<String, String>) -> Result<u64, String> {
     let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
-    let mut writer = ZipWriter::new(File::create(tmp).map_err(err)?);
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive.by_index_raw(i).map_err(err)?;
+        let name = entry.name().map_err(err)?.into_owned();
+        if name != "mimetype" && !changes.contains_key(&name) {
+            total += entry.compressed_size();
+        }
+    }
+    total += changes.values().map(|t| t.len() as u64).sum::<u64>();
+    Ok(total)
+}
+
+fn disk_message(e: &std::io::Error) -> String {
+    format!(
+        "Could not write the book. Check that there is enough free disk space and that the location is writable. ({e})"
+    )
+}
+
+/// Like `save`, but reports `progress(done, total)` as it writes and stops early when
+/// `cancel` is set. Used by the background save job.
+pub fn save_with_progress(
+    src: &Path,
+    dest: &Path,
+    changes: &HashMap<String, String>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), SaveError> {
+    let tmp = tmp_path(dest);
+    let total = expected_total(src, changes).map_err(SaveError::Failed)?;
+    let file = File::create(&tmp).map_err(|e| SaveError::Failed(disk_message(&e)))?;
+    let mut sink = Tracked {
+        file,
+        done: 0,
+        reported: 0,
+        total,
+        cancel,
+        progress,
+    };
+
+    let written = write_book(src, &mut sink, changes).and_then(|_| {
+        sink.file.flush().map_err(|e| e.to_string())
+    });
+    if written.is_ok() {
+        (sink.progress)(total, total);
+    }
+    drop(sink);
+
+    match written {
+        Ok(()) => fs::rename(&tmp, dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            SaveError::Failed(disk_message(&e))
+        }),
+        Err(message) => {
+            let _ = fs::remove_file(&tmp);
+            if cancel.load(Ordering::Relaxed) {
+                Err(SaveError::Cancelled)
+            } else {
+                Err(SaveError::Failed(message))
+            }
+        }
+    }
+}
+
+fn write_book<W: Write + Seek>(
+    src: &Path,
+    sink: W,
+    changes: &HashMap<String, String>,
+) -> Result<(), String> {
+    let mut archive = ZipArchive::new(File::open(src).map_err(err)?).map_err(err)?;
+    let mut writer = ZipWriter::new(sink);
 
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -1332,6 +1450,73 @@ mod tests {
         );
         assert_eq!(book.media_active_class.as_deref(), Some("hl"));
         assert_eq!(book.media_playback_class.as_deref(), Some("playing"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Pseudo-random bytes, so deflate cannot shrink them and a save writes many chunks.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn save_with_progress_reports_increasing_progress_and_finishes_at_total() {
+        let dir = temp_dir("progress");
+        let src = dir.join("src.epub");
+        let big = incompressible(3_000_000);
+        make_epub(
+            &src,
+            &[
+                ("META-INF/container.xml", b"<c/>"),
+                ("OEBPS/big.bin", &big),
+            ],
+        );
+        let dest = dir.join("out.epub");
+        let cancel = AtomicBool::new(false);
+
+        let mut reports: Vec<(u64, u64)> = Vec::new();
+        save_with_progress(&src, &dest, &HashMap::new(), &cancel, &mut |done, total| {
+            reports.push((done, total));
+        })
+        .unwrap();
+
+        assert!(reports.len() > 1, "several progress reports for a 3 MB save");
+        assert!(reports.windows(2).all(|w| w[0].0 <= w[1].0), "progress never goes back");
+        let (last_done, last_total) = *reports.last().unwrap();
+        assert_eq!(last_done, last_total);
+        assert_eq!(read_bytes(&dest, "OEBPS/big.bin").unwrap(), big);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_save_leaves_the_original_untouched() {
+        let dir = temp_dir("cancel");
+        let src = dir.join("src.epub");
+        let big = incompressible(3_000_000);
+        make_epub(&src, &[("OEBPS/big.bin", &big)]);
+        let before = fs::read(&src).unwrap();
+        let dest = dir.join("out.epub");
+
+        let cancel = AtomicBool::new(false);
+        let result = save_with_progress(&src, &dest, &HashMap::new(), &cancel, &mut |done, _| {
+            if done > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+
+        assert_eq!(result, Err(SaveError::Cancelled));
+        assert_eq!(fs::read(&src).unwrap(), before, "original unchanged");
+        assert!(!dest.exists(), "no output written");
+        assert!(!tmp_path(&dest).exists(), "temporary file removed");
 
         fs::remove_dir_all(dir).unwrap();
     }

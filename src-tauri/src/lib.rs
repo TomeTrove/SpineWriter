@@ -8,9 +8,10 @@ mod unpack;
 
 use unpack::UnpackCache;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use recent::RecentStore;
 use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -460,27 +461,103 @@ async fn read_bytes(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-/// Saves edited text entries to `dest` (or in place when `dest` is None), then reopens the result.
+/// The save running in the background, if any: its id and cancel flag.
+#[derive(Default)]
+pub struct SaveJob {
+    slot: Mutex<Option<(u64, Arc<AtomicBool>)>>,
+    next_id: AtomicU64,
+}
+
+impl SaveJob {
+    /// Frees the slot once the job with `id` has ended, so another save can start.
+    fn finish(&self, id: u64) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map(|(current, _)| *current) == Some(id) {
+            *slot = None;
+        }
+    }
+}
+
+/// Starts saving edited text entries to `dest` (or in place when `dest` is None) on a
+/// dedicated thread. Returns at once with the job id. Progress arrives as `save-progress`
+/// events and the outcome as `save-finished`, so the window keeps responding meanwhile.
 #[tauri::command]
-async fn save_epub(
+fn start_save(
     dest: Option<String>,
     changes: HashMap<String, String>,
     app: AppHandle,
     state: State<'_, BookState>,
-) -> Result<epub::BookInfo, String> {
+    jobs: State<'_, SaveJob>,
+) -> Result<u64, String> {
     let src = current_path(&state)?;
     let dest = dest.map(PathBuf::from).unwrap_or_else(|| src.clone());
-    let info = blocking({
-        let dest = dest.clone();
-        move || {
-            epub::save(&src, &dest, &changes)?;
-            epub::open(&dest)
+    let id = jobs.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = jobs.slot.lock().map_err(|e| e.to_string())?;
+        if slot.is_some() {
+            return Err("A save is already in progress".to_string());
         }
-    })
-    .await?;
-    set_path(&state, dest.clone())?;
-    remember(&app, &dest)?;
-    Ok(info)
+        *slot = Some((id, cancel.clone()));
+    }
+    let worker = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("save".into())
+        .spawn(move || run_save(worker, id, src, dest, changes, cancel));
+    if let Err(e) = spawned {
+        jobs.finish(id);
+        return Err(e.to_string());
+    }
+    Ok(id)
+}
+
+/// Asks the running save to stop. The original file is left untouched.
+#[tauri::command]
+fn cancel_save(jobs: State<'_, SaveJob>) {
+    let running = jobs.slot.lock().ok().and_then(|slot| slot.clone());
+    if let Some((_, cancel)) = running {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Body of the save thread: writes the book, reopens it, and reports the outcome.
+fn run_save(
+    app: AppHandle,
+    id: u64,
+    src: PathBuf,
+    dest: PathBuf,
+    changes: HashMap<String, String>,
+    cancel: Arc<AtomicBool>,
+) {
+    let changed: HashSet<String> = changes.keys().cloned().collect();
+    let progress_app = app.clone();
+    let result = epub::save_with_progress(&src, &dest, &changes, &cancel, &mut |done, total| {
+        let _ = progress_app.emit(
+            "save-progress",
+            serde_json::json!({ "id": id, "done": done, "total": total }),
+        );
+    });
+
+    let payload = match result {
+        Ok(()) => match epub::open(&dest) {
+            Ok(book) => {
+                let _ = set_path(&app.state::<BookState>(), dest.clone());
+                // A video that was not edited stays unpacked and playable across the save.
+                app.state::<UnpackCache>().rebind(&src, &dest, &changed);
+                let _ = remember(&app, &dest);
+                serde_json::json!({ "id": id, "status": "ok", "book": book })
+            }
+            Err(message) => serde_json::json!({ "id": id, "status": "error", "message": message }),
+        },
+        Err(epub::SaveError::Cancelled) => serde_json::json!({ "id": id, "status": "cancelled" }),
+        Err(epub::SaveError::Failed(message)) => {
+            serde_json::json!({ "id": id, "status": "error", "message": message })
+        }
+    };
+
+    // Free the slot before announcing the end, so the next save can start right away.
+    app.state::<SaveJob>().finish(id);
+    let _ = app.emit("save-finished", payload);
 }
 
 /// Sets the unsaved text the reader should show, keyed by entry name.
@@ -512,6 +589,7 @@ pub fn run() {
         .manage(Overlay::default())
         .manage(EntryCache::default())
         .manage(MediaState::default())
+        .manage(SaveJob::default())
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
@@ -585,7 +663,8 @@ pub fn run() {
             create_epub,
             read_text,
             read_bytes,
-            save_epub,
+            start_save,
+            cancel_save,
             set_overlay,
             parse_metadata,
             apply_metadata,

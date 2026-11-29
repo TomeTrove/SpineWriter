@@ -5,6 +5,7 @@
 //! seeking instant. Only one unpacked entry is kept at a time.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
@@ -105,10 +106,18 @@ fn disk_error(name: &str, e: &std::io::Error) -> String {
     )
 }
 
+/// The one entry that is unpacked: which book and entry it came from, its key, and its file.
+struct Unpacked {
+    key: String,
+    path: PathBuf,
+    book: PathBuf,
+    name: String,
+}
+
 /// Holds the folder of unpacked entries and the one entry that is currently unpacked.
 pub struct UnpackCache {
     dir: PathBuf,
-    current: Mutex<Option<(String, PathBuf)>>,
+    current: Mutex<Option<Unpacked>>,
 }
 
 impl UnpackCache {
@@ -139,19 +148,46 @@ impl UnpackCache {
     ) -> Result<PathBuf, String> {
         let key = key_for(book, name)?;
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((k, path)) = current.as_ref() {
-            if *k == key && path.is_file() {
-                return Ok(path.clone());
+        if let Some(u) = current.as_ref() {
+            if u.key == key && u.path.is_file() {
+                return Ok(u.path.clone());
             }
         }
-        if let Some((_, old)) = current.take() {
-            let _ = fs::remove_file(old);
+        if let Some(old) = current.take() {
+            let _ = fs::remove_file(old.path);
         }
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let dest = self.dir.join(file_name_for(&key));
         unpack_to(book, name, &dest, &mut progress)?;
-        *current = Some((key, dest.clone()));
+        *current = Some(Unpacked {
+            key,
+            path: dest.clone(),
+            book: book.to_path_buf(),
+            name: name.to_string(),
+        });
         Ok(dest)
+    }
+
+    /// Called after a save. The unpacked copy stays valid if its entry was not changed, so
+    /// the book's new version (new size and time) is matched to it. Otherwise it is removed.
+    pub fn rebind(&self, old_book: &Path, new_book: &Path, changed: &HashSet<String>) {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = matches!(
+            current.as_ref(),
+            Some(u) if u.book == old_book && !changed.contains(&u.name)
+        );
+        if keep {
+            if let Some(u) = current.as_mut() {
+                if let Ok(new_key) = key_for(new_book, &u.name) {
+                    u.key = new_key;
+                    u.book = new_book.to_path_buf();
+                    return;
+                }
+            }
+        }
+        if let Some(old) = current.take() {
+            let _ = fs::remove_file(old.path);
+        }
     }
 }
 
@@ -196,6 +232,37 @@ mod tests {
         assert_eq!(needs_unpack_over(&path, "big.mp4", 10_000).unwrap(), Some(50_000));
         assert_eq!(needs_unpack_over(&path, "stored.mp4", 10_000).unwrap(), None);
         assert_eq!(needs_unpack_over(&path, "small.mp4", 10_000).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rebind_keeps_the_copy_for_a_saved_book_unless_its_entry_changed() {
+        let dir = temp_dir("rebind");
+        let path = dir.join("b.epub");
+        let video: Vec<u8> = (0..30_000u32).map(|i| (i * 9 % 247) as u8).collect();
+        book_with(&path, &[("v.mp4", &video, CompressionMethod::Deflated)]);
+        let cache = UnpackCache::new(dir.join("cache"));
+        cache.clear();
+        let unpacked = cache.ensure(&path, "v.mp4", |_, _| {}).unwrap();
+
+        // The book is rewritten (new size and time) but the video entry is unchanged.
+        let rewritten = dir.join("b2.epub");
+        book_with(
+            &rewritten,
+            &[("v.mp4", &video, CompressionMethod::Deflated), ("new.xhtml", b"<html/>", CompressionMethod::Stored)],
+        );
+        cache.rebind(&path, &rewritten, &HashSet::new());
+        let mut calls = 0;
+        let again = cache.ensure(&rewritten, "v.mp4", |_, _| calls += 1).unwrap();
+        assert_eq!(again, unpacked, "the same unpacked file is used");
+        assert_eq!(calls, 0, "no second unpack after a save");
+
+        // If the video itself was changed by the save, the copy is dropped.
+        let changed: HashSet<String> = ["v.mp4".to_string()].into_iter().collect();
+        cache.rebind(&rewritten, &rewritten, &changed);
+        assert!(!unpacked.exists());
+
+        cache.clear();
         fs::remove_dir_all(dir).unwrap();
     }
 

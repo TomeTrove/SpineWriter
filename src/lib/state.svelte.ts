@@ -1,6 +1,7 @@
 import { SvelteSet } from "svelte/reactivity";
 import type { EditorState } from "@codemirror/state";
-import { api, type BookInfo, type EntryInfo, type Kind } from "./api";
+import { api, runSave, type BookInfo, type EntryInfo, type Kind } from "./api";
+import { notify } from "./notify.svelte";
 import { baseName, isEpubPath, isMediaPath, isReadOnly } from "./util";
 import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
@@ -52,8 +53,15 @@ class Store {
     return ask(message, { title: DIALOG_TITLE, kind: "warning" });
   }
 
+  /** True while a background save runs; opening or creating a book waits for it. */
+  saving = $state(false);
+  private saveDone: Promise<void> | null = null;
+
   async open(path: string): Promise<void> {
-    this.adopt(await api.openEpub(path));
+    if (this.blockedBySave()) return;
+    const book = await api.openEpub(path);
+    this.adopt(book);
+    notify.success(`Opened ${baseName(book.path)}`);
   }
 
   /**
@@ -61,11 +69,13 @@ class Store {
    * (after asking about unsaved edits); audio goes to the player and leaves the book alone.
    */
   async openAny(path: string): Promise<void> {
+    if (this.blockedBySave()) return;
     if (isMediaPath(path)) {
-      // Standalone audio becomes an item in the Reader; the open book is left alone.
+      // Standalone audio or video becomes an item in the Reader; the open book is left alone.
       const info = await media.openFile(path);
       reader.addStandalone(path, info.title, this.book?.spine.length ?? 0);
       ui.setView("reader");
+      notify.success(`Opened ${info.title}`);
       return;
     }
     if (!isEpubPath(path)) {
@@ -76,12 +86,22 @@ class Store {
   }
 
   /** Asks for a location, then creates a new book there and opens it. */
+  /** Refuses to replace the open book while a save runs. Shows a warning when it does. */
+  private blockedBySave(): boolean {
+    if (!this.saving) return false;
+    notify.warning("Wait for the save to finish before opening another file.");
+    return true;
+  }
+
   async createNew(): Promise<void> {
+    if (this.blockedBySave()) return;
     if (!(await this.confirmDiscard())) return;
     const { save } = await import("@tauri-apps/plugin-dialog");
     const dest = await save({ filters: [EPUB_FILTER], defaultPath: "Untitled.epub" });
     if (!dest) return;
-    this.adopt(await api.createEpub(dest));
+    const book = await api.createEpub(dest);
+    this.adopt(book);
+    notify.success(`Created ${baseName(book.path)}`);
   }
 
   private adopt(book: BookInfo): void {
@@ -188,20 +208,62 @@ class Store {
     await this.commit(dest);
   }
 
+  /**
+   * Saves on a background thread (in Rust). A progress toast shows the work and offers
+   * Cancel; the window stays usable meanwhile. The outcome is reported as a toast.
+   */
   private async commit(dest: string | null): Promise<void> {
+    if (!this.book) return;
+    if (this.saving) {
+      notify.info("A save is already in progress.");
+      return;
+    }
+
     // Snapshot the states being saved so edits made during the save are not lost.
     const snapshot = new Map(this.states);
     const changes = Store.toChanges(snapshot);
+    const name = baseName(dest ?? this.book.path);
+    const progress = notify.progress(`Saving ${name}…`, {
+      actions: [{ label: "Cancel", run: () => void api.cancelSave() }],
+    });
 
-    this.book = await api.saveEpub(dest, changes);
+    let finish: () => void = () => {};
+    this.saveDone = new Promise<void>((resolve) => (finish = resolve));
+    this.saving = true;
+    try {
+      const outcome = await runSave(dest, changes, (p) => {
+        const fraction = p.total > 0 ? p.done / p.total : 0;
+        progress.update(fraction, `Saving ${name}… ${Math.floor(fraction * 100)}%`);
+      });
 
-    for (const [name, saved] of snapshot) {
-      if (this.states.get(name) === saved) {
-        this.dirty.delete(name);
-        this.states.delete(name);
+      if (outcome.status === "ok" && outcome.book) {
+        this.book = outcome.book;
+        for (const [n, saved] of snapshot) {
+          if (this.states.get(n) === saved) {
+            this.dirty.delete(n);
+            this.states.delete(n);
+          }
+        }
+        this.revision++;
+        progress.succeed(dest ? `Saved as ${baseName(dest)}` : `Saved ${name}`);
+      } else if (outcome.status === "cancelled") {
+        progress.close();
+        notify.info("Save cancelled. The file was not changed.");
+      } else {
+        progress.fail(`Save failed: ${outcome.message ?? "unknown error"}`);
       }
+    } catch (e) {
+      progress.fail(`Save failed: ${e}`);
+    } finally {
+      this.saving = false;
+      this.saveDone = null;
+      finish();
     }
-    this.revision++;
+  }
+
+  /** Resolves once any running save has finished (used before quitting). */
+  async idle(): Promise<void> {
+    await this.saveDone;
   }
 }
 

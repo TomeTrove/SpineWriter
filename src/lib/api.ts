@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export type Kind = "html" | "css" | "xml" | "text" | "image" | "font" | "audio" | "video" | "other";
 
@@ -59,6 +60,44 @@ export interface Metadata {
   identifier: string;
 }
 
+export interface SaveProgress {
+  id: number;
+  done: number;
+  total: number;
+}
+
+export interface SaveFinished {
+  id: number;
+  status: "ok" | "cancelled" | "error";
+  book?: BookInfo;
+  message?: string;
+}
+
+/**
+ * Saves `changes` (entry name -> new text) to `dest`, or in place when `dest` is null.
+ *
+ * The save runs on a background thread in Rust. Progress is passed to `onProgress`, and the
+ * promise resolves with how it ended. Listeners are registered before the job starts, so no
+ * event can be missed.
+ */
+export async function runSave(
+  dest: string | null,
+  changes: Record<string, string>,
+  onProgress: (progress: SaveProgress) => void,
+): Promise<SaveFinished> {
+  let resolveDone: (finished: SaveFinished) => void = () => {};
+  const done = new Promise<SaveFinished>((resolve) => (resolveDone = resolve));
+  const offProgress = await listen<SaveProgress>("save-progress", (e) => onProgress(e.payload));
+  const offFinished = await listen<SaveFinished>("save-finished", (e) => resolveDone(e.payload));
+  try {
+    await invoke<number>("start_save", { dest, changes });
+    return await done;
+  } finally {
+    offProgress();
+    offFinished();
+  }
+}
+
 /** Typed wrappers around the Rust commands in src-tauri/src/lib.rs. */
 export const api = {
   initialPath: () => invoke<string | null>("initial_path"),
@@ -74,9 +113,8 @@ export const api = {
   readBytes: async (name: string) =>
     new Uint8Array(await invoke<ArrayBuffer>("read_bytes", { name })),
 
-  /** Writes `changes` (entry name -> new text) and returns the reopened book. */
-  saveEpub: (dest: string | null, changes: Record<string, string>) =>
-    invoke<BookInfo>("save_epub", { dest, changes }),
+  /** Asks the running background save to stop (the original file is kept). */
+  cancelSave: () => invoke<void>("cancel_save"),
 
   /** Opens a standalone audio file (File > Open) in the player. */
   openAudio: (path: string) => invoke<AudioInfo>("open_audio", { path }),
