@@ -4,6 +4,7 @@ mod range;
 mod reader_script;
 mod recent;
 mod scripts;
+mod settings;
 mod smil;
 mod unpack;
 
@@ -644,6 +645,7 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(RecentStore::load(data_dir.join("recent.json")));
+            app.manage(settings::SettingsFile(data_dir.join("settings.json")));
             app.manage(scripts::ScriptsFolder::load(
                 data_dir.join("scripts.json"),
                 data_dir.join("scripts"),
@@ -693,7 +695,10 @@ pub fn run() {
             scripts::list_scripts,
             scripts::read_script,
             scripts::new_script,
-            scripts::export_file
+            scripts::export_file,
+            settings::read_settings,
+            settings::write_settings,
+            settings::settings_path
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

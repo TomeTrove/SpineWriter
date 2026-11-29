@@ -11,8 +11,10 @@
   import ReaderView from "./lib/views/ReaderView.svelte";
   import PlaceholderView from "./lib/views/PlaceholderView.svelte";
   import ScriptsView from "./lib/views/ScriptsView.svelte";
+  import SettingsView from "./lib/views/SettingsView.svelte";
   import FindView from "./lib/views/FindView.svelte";
   import { find } from "./lib/find/find.svelte";
+  import { settings } from "./lib/settings.svelte";
   import { media } from "./lib/media.svelte";
   import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
   import Toasts from "./lib/Toasts.svelte";
@@ -61,8 +63,13 @@
   // Keyboard shortcuts run here, in the page, with the same actions as the menu. The native menu
   // accelerators are not used: WebView2 handles Ctrl+S itself, so they did not fire reliably.
   function handleShortcut(event: KeyboardEvent) {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
     const key = event.key.toLowerCase();
+    if (event.altKey && event.shiftKey && key === "f") {
+      event.preventDefault();
+      store.requestFormat();
+      return;
+    }
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
     if (key === "s") {
       event.preventDefault();
       run(() => (event.shiftKey ? store.saveAs() : store.save()));
@@ -82,6 +89,8 @@
   onMount(() => {
     const unlisten = listen<string>("menu", (event) => handleMenu(event.payload));
     window.addEventListener("keydown", handleShortcut);
+    // Formatter settings are read before the first format can run.
+    run(() => settings.load());
 
     // Tauri prevents the close by default for async handlers; only allow it when safe.
     const unlistenClose = getCurrentWindow().onCloseRequested(async (event) => {
@@ -151,7 +160,7 @@
       {:else if ui.view === "claude"}
         <PlaceholderView title="Claude" text="Ask Claude about this book. Coming soon." />
       {:else}
-        <PlaceholderView title="Settings" text="Settings will appear here. Coming soon." />
+        <SettingsView />
       {/if}
     </div>
 

@@ -193,6 +193,13 @@ class Store {
     this.active = name;
   }
 
+  /** Bumps each time the open file should be formatted (shortcut, tab-bar button or menu). */
+  formatRequests = $state(0);
+
+  requestFormat(): void {
+    this.formatRequests++;
+  }
+
   /** A text range the editor should select and scroll to (set by the Find tab). */
   reveal = $state<{ name: string; from: number; to: number } | null>(null);
 

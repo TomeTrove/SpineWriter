@@ -164,4 +164,12 @@ export const api = {
   /** Writes a file next to the open book. Rejects with "exists:..." when it is there and overwrite is false. */
   exportFile: (name: string, text: string, overwrite: boolean) =>
     invoke<void>("export_file", { name, text, overwrite }),
+
+  /** Text of settings.json in the app data folder ("{}" if it does not exist yet). */
+  readSettings: () => invoke<string>("read_settings"),
+
+  /** Saves settings.json. Rejects with a message when the text is not valid JSON. */
+  writeSettings: (json: string) => invoke<void>("write_settings", { json }),
+
+  settingsPath: () => invoke<string>("settings_path"),
 };

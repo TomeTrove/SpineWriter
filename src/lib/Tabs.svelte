@@ -21,6 +21,14 @@
       >
     </div>
   {/each}
+  <button
+    type="button"
+    class="format"
+    title="Format document (Shift+Alt+F)"
+    aria-label="Format document"
+    disabled={!store.active}
+    onclick={() => store.requestFormat()}>Format</button
+  >
 </div>
 
 <style>
@@ -47,6 +55,13 @@
     background: #1e1e1e;
     color: #ffffff;
     border-top: 2px solid #007acc;
+  }
+
+  .format {
+    margin: auto 6px auto auto;
+    padding: 2px 10px;
+    font-size: 12px;
+    flex-shrink: 0;
   }
 
   .close {
