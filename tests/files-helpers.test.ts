@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { folderMoves, isInside, mediaTypeFor, manifestId, relativeHref, resolveHref, validatePath } from "../src/lib/files/paths.ts";
 import { referencesTo, rewriteRefs } from "../src/lib/files/refs.ts";
-import { addItem, coverPath, manifestIdFor, manifestPaths, removeItem, setCover } from "../src/lib/files/opf.ts";
+import { addItem, coverPath, manifestIdFor, manifestPaths, removeItem, setCover, spinePaths } from "../src/lib/files/opf.ts";
 
 const OPF = "OEBPS/content.opf";
 
@@ -193,4 +193,12 @@ test("folderMoves renames a folder and keeps nested subfolders", () => {
 test("folderMoves moves a folder into another folder", () => {
   const moves = folderMoves(["OEBPS/css/style.css"], "OEBPS/css", "OEBPS/archive/css");
   assert.deepEqual([...moves], [["OEBPS/css/style.css", "OEBPS/archive/css/style.css"]]);
+});
+
+test("spinePaths follows the spine order, not the manifest order", () => {
+  const opf = `<package><manifest>
+    <item id="a" href="text/a.xhtml" media-type="application/xhtml+xml"/>
+    <item id="b" href="text/b.xhtml" media-type="application/xhtml+xml"/>
+  </manifest><spine><itemref idref="b"/><itemref idref="a"/><itemref idref="gone"/></spine></package>`;
+  assert.deepEqual(spinePaths(opf, OPF), ["OEBPS/text/b.xhtml", "OEBPS/text/a.xhtml"]);
 });

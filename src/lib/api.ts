@@ -126,7 +126,10 @@ export const api = {
 
   readText: (name: string) => invoke<string>("read_text", { name }),
 
-  /** Raw bytes come back as an ArrayBuffer (see `read_bytes` in lib.rs). */
+  /**
+   * Bytes of a file in the working book, by its current name (unsaved files included).
+   * Raw bytes come back as an ArrayBuffer (see `read_bytes` in lib.rs).
+   */
   readBytes: async (name: string) =>
     new Uint8Array(await invoke<ArrayBuffer>("read_bytes", { name })),
 
@@ -145,8 +148,12 @@ export const api = {
   /** Sentences of a read-aloud chapter, from its SMIL file. */
   readOverlay: (smil: string) => invoke<Par[]>("read_overlay", { smil }),
 
-  /** Unsaved text the reader should show instead of the archive's version. */
-  setOverlay: (changes: Record<string, string>) => invoke<void>("set_overlay", { changes }),
+  /**
+   * The working book the viewers show: unsaved text by current name, and the layout when the
+   * structure has changed (null while it matches the saved book).
+   */
+  setOverlay: (changes: Record<string, string>, layout: LayoutEntry[] | null) =>
+    invoke<void>("set_overlay", { changes, layout }),
 
   parseMetadata: (opf: string) => invoke<Metadata>("parse_metadata", { opf }),
 

@@ -6,7 +6,7 @@ import { baseName, isEditable, isEpubPath, isMediaPath, isReadOnly } from "./uti
 import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
 import { reader } from "./reader.svelte";
-import { addItem, manifestIds, removeItem, setCover } from "./files/opf";
+import { addItem, manifestIds, removeItem, setCover, spinePaths } from "./files/opf";
 import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
 import {
   dirOf,
@@ -80,9 +80,20 @@ class Store {
     }));
   }
 
-  /** Reading order as it is now: the saved order minus deleted files, with new chapters at the end. */
+  /**
+   * Reading order from the package file's unsaved text, or null when that text is saved.
+   * Reading it from the OPF means spine edits (and the chapter adds and removes that go
+   * through the OPF) show up at once.
+   */
+  private opfSpine = $state<string[] | null>(null);
+
+  /** Reading order as it is now: the OPF's spine when it has unsaved edits, else the saved book's. */
   get spineNow(): string[] {
     if (!this.book) return [];
+    if (this.opfSpine !== null) {
+      const names = new Set(this.entries.map((e) => e.name));
+      return this.opfSpine.filter((name) => names.has(name));
+    }
     if (this.files === null) return this.book.spine;
     const currentFor = new Map<string, string>();
     for (const [name, origin] of Object.entries(this.files)) {
@@ -142,7 +153,7 @@ class Store {
     if (isMediaPath(path)) {
       // Standalone audio or video becomes an item in the Reader; the open book is left alone.
       const info = await media.openFile(path);
-      reader.addStandalone(path, info.title, this.book?.spine.length ?? 0);
+      reader.addStandalone(path, info.title, this.spineNow.length);
       ui.setView("reader");
       notify.success(`Opened ${info.title}`);
       return;
@@ -181,6 +192,7 @@ class Store {
     this.active = null;
     this.dirty.clear();
     this.states.clear();
+    this.refreshSpine();
     this.files = null;
     this.emptyFolders = [];
     this.revision++;
@@ -235,6 +247,7 @@ class Store {
       if (!discard) return;
       this.dirty.delete(name);
       this.states.delete(name);
+      this.refreshSpine();
     }
     this.closeTabs(new Set([name]));
   }
@@ -263,7 +276,15 @@ class Store {
   private edited(name: string, state: EditorState): void {
     this.states.set(name, state);
     this.dirty.add(name);
+    if (name === this.book?.opf_path) this.refreshSpine();
     this.revision++;
+  }
+
+  /** Re-reads the reading order from the unsaved package file, or clears it when the file is saved. */
+  private refreshSpine(): void {
+    const opf = this.book?.opf_path;
+    const state = opf ? this.states.get(opf) : undefined;
+    this.opfSpine = opf && state ? spinePaths(state.doc.toString(), opf) : null;
   }
 
   /** Text of a file as saved in the book. Throws for a file that has not been saved yet. */
@@ -273,16 +294,42 @@ class Store {
     return api.readText(archive);
   }
 
-  /** Bytes of a file as saved in the book (for example an image). */
+  /** Bytes of a file in the working book, by its current name (unsaved files included). */
   async readBytes(name: string): Promise<Uint8Array> {
-    const archive = this.archiveName(name);
-    if (archive === null) throw new Error(`"${baseName(name)}" has not been saved yet.`);
-    return api.readBytes(archive);
+    await this.syncWorking();
+    return api.readBytes(name);
   }
 
   /** Unsaved text of every dirty file, keyed by entry name. */
   pendingChanges(): Record<string, string> {
     return Store.toChanges(this.states);
+  }
+
+  /** Where each file of the working book gets its bytes, or null while the structure is the saved one. */
+  workingLayout(): LayoutEntry[] | null {
+    if (this.files === null) return null;
+    return this.buildLayout(this.states);
+  }
+
+  /** The revision last sent to Rust as the working book. */
+  private syncedRevision = -1;
+  /** Sends are chained so Rust receives them in order. */
+  private syncQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * Sends the working book (unsaved text and structure) to Rust, so the reader and the file
+   * previews show what is being edited. Resolves once Rust has it. Sends only when something changed.
+   */
+  syncWorking(): Promise<void> {
+    if (!this.book) return Promise.resolve();
+    if (this.syncedRevision !== this.revision) {
+      this.syncedRevision = this.revision;
+      const changes = this.pendingChanges();
+      const layout = this.workingLayout();
+      const send = () => api.setOverlay(changes, layout);
+      this.syncQueue = this.syncQueue.then(send, send);
+    }
+    return this.syncQueue;
   }
 
   /** Current text of a file: unsaved text if it is dirty, otherwise what is on disk. */
@@ -409,6 +456,7 @@ class Store {
     if (this.active !== null) this.active = mapping.get(this.active) ?? this.active;
 
     this.files = next;
+    this.refreshSpine();
     for (const update of updates) await this.setText(update.name, update.text);
     this.revision++;
     return true;
@@ -702,6 +750,7 @@ class Store {
         }
         this.files = null;
         this.emptyFolders = [];
+        this.refreshSpine();
         this.revision++;
         progress.succeed(dest ? `Saved as ${baseName(dest)}` : `Saved ${name}`);
       } else if (outcome.status === "cancelled") {

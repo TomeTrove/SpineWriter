@@ -39,10 +39,64 @@ pub struct MediaState(Mutex<MediaSlot>);
 #[derive(Default)]
 pub struct EntryCache(Mutex<Option<epub::CachedEntry>>);
 
-/// Unsaved text the reader should show instead of the archive's version.
-/// Set by the frontend before the reader is shown, cleared when a book is opened or saved.
+/// The book as it is being edited, as the viewers see it. `text` is unsaved text keyed by
+/// current name. `layout`, once the structure has changed, says where each file's bytes come
+/// from (the same layout the save writes). Set by the frontend before a viewer reads, and
+/// cleared when a book is opened or saved.
 #[derive(Default)]
-pub struct Overlay(Mutex<HashMap<String, String>>);
+pub struct WorkingBook {
+    text: HashMap<String, String>,
+    layout: Option<HashMap<String, epub::Source>>,
+}
+
+#[derive(Default)]
+pub struct Overlay(Mutex<WorkingBook>);
+
+/// Where the bytes of a file in the working book come from.
+#[derive(Debug, PartialEq)]
+enum Found {
+    Text(String),
+    /// An entry of the saved book, under its saved name.
+    Archive(String),
+    /// A file on disk the user added and has not saved yet.
+    Disk(PathBuf),
+    Missing,
+}
+
+/// Looks a file up by its current name. Unsaved text wins; otherwise the layout (when there is
+/// one) says where the bytes are. Without a layout the name is the saved entry name.
+fn locate(working: &WorkingBook, name: &str) -> Found {
+    if let Some(text) = working.text.get(name) {
+        return Found::Text(text.clone());
+    }
+    match &working.layout {
+        None => Found::Archive(name.to_string()),
+        Some(layout) => match layout.get(name) {
+            Some(epub::Source::Archive { name }) => Found::Archive(name.clone()),
+            Some(epub::Source::Disk { path }) => Found::Disk(PathBuf::from(path)),
+            Some(epub::Source::Text) | None => Found::Missing,
+        },
+    }
+}
+
+fn locate_in(app: &AppHandle, name: &str) -> Found {
+    let overlay = app.state::<Overlay>();
+    let found = match overlay.0.lock() {
+        Ok(working) => locate(&working, name),
+        Err(_) => Found::Missing,
+    };
+    found
+}
+
+/// Bytes of a file in the working book, by current name.
+fn read_working(app: &AppHandle, name: &str) -> Result<Vec<u8>, String> {
+    match locate_in(app, name) {
+        Found::Text(text) => Ok(text.into_bytes()),
+        Found::Archive(entry) => epub::read_bytes(&current_path(&app.state::<BookState>())?, &entry),
+        Found::Disk(path) => std::fs::read(&path).map_err(|e| e.to_string()),
+        Found::Missing => Err(format!("{name} is not in the book")),
+    }
+}
 
 /// Content-Security-Policy for chapters shown in the reader iframe: no scripts,
 /// and resources may only come from the book itself.
@@ -74,14 +128,11 @@ where
 }
 
 /// Records a book as recently used and rebuilds the menu so the list stays current.
-/// Also clears the reader overlay, since the book on disk is now the source of truth.
+/// Also clears the working book, since the book on disk is now the source of truth.
 fn remember(app: &AppHandle, path: &Path) -> Result<(), String> {
     app.state::<RecentStore>().add(path);
-    app.state::<Overlay>()
-        .0
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clear();
+    let overlay = app.state::<Overlay>();
+    *overlay.0.lock().map_err(|e| e.to_string())? = WorkingBook::default();
     refresh_menu(app)
 }
 
@@ -173,6 +224,19 @@ fn serve_audio(app: &AppHandle, name: &str, range_header: Option<&str>) -> tauri
     .unwrap_or_else(|_| error_response())
 }
 
+/// Serves a file on disk in byte ranges (audio or video the user added and has not saved).
+fn serve_file(path: &Path, mime: &str, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    let Ok(total) = std::fs::metadata(path).map(|m| m.len()) else {
+        return error_response();
+    };
+    range::respond(range::plan(range_header, total), total, mime, |start, len| {
+        media::read_file_range(path, start, len)
+    })
+    .unwrap_or_else(|_| error_response())
+}
+
+/// Serves one resource of the working book to the reader: unsaved text, the saved archive,
+/// or a file the user added. A name that is not in the book (for example a deleted file) is a 404.
 fn serve_epub(
     app: &AppHandle,
     uri_path: &str,
@@ -184,26 +248,25 @@ fn serve_epub(
         .to_string();
 
     let mime = epub::mime_for(&name);
+    let found = locate_in(app, &name);
     if mime.starts_with("audio/") || mime.starts_with("video/") {
-        return serve_audio(app, &name, range_header);
+        return match found {
+            Found::Archive(entry) => serve_audio(app, &entry, range_header),
+            Found::Disk(path) => serve_file(&path, mime, range_header),
+            Found::Text(_) | Found::Missing => error_response(),
+        };
     }
 
-    let overlay = app
-        .state::<Overlay>()
-        .0
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&name).cloned());
-
-    let bytes = match overlay {
-        Some(text) => Ok(text.into_bytes()),
-        None => match current_path(&app.state::<BookState>()) {
-            Ok(book) => epub::read_bytes(&book, &name),
-            Err(e) => Err(e),
-        },
+    let read = match found {
+        Found::Text(text) => Ok(text.into_bytes()),
+        Found::Archive(entry) => {
+            current_path(&app.state::<BookState>()).and_then(|book| epub::read_bytes(&book, &entry))
+        }
+        Found::Disk(path) => std::fs::read(&path).map_err(|e| e.to_string()),
+        Found::Missing => Err(format!("{name} is not in the book")),
     };
 
-    let Ok(mut bytes) = bytes else {
+    let Ok(mut bytes) = read else {
         return error_response();
     };
 
@@ -251,6 +314,11 @@ async fn read_overlay(smil: String, app: AppHandle) -> Result<Vec<smil::Par>, St
 #[tauri::command]
 async fn open_entry_audio(name: String, app: AppHandle) -> Result<media::AudioInfo, String> {
     let book = current_path(&app.state::<BookState>())?;
+    // Audio is read from the saved book, so a file added and not saved yet cannot be opened here.
+    let name = match locate_in(&app, &name) {
+        Found::Archive(entry) => entry,
+        _ => return Err(format!("{name} has not been saved yet")),
+    };
     let handle = app.clone();
     let (info, cover) = blocking(move || {
         let unpacked = match unpack::needs_unpack(&book, &name)? {
@@ -465,12 +533,8 @@ async fn read_text(name: String, state: State<'_, BookState>) -> Result<String, 
 
 /// Returns raw bytes (not JSON), so large images are not serialized as number arrays.
 #[tauri::command]
-async fn read_bytes(
-    name: String,
-    state: State<'_, BookState>,
-) -> Result<tauri::ipc::Response, String> {
-    let book = current_path(&state)?;
-    let bytes = blocking(move || epub::read_bytes(&book, &name)).await?;
+async fn read_bytes(name: String, app: AppHandle) -> Result<tauri::ipc::Response, String> {
+    let bytes = blocking(move || read_working(&app, &name)).await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -582,9 +646,12 @@ fn run_save(
 #[tauri::command]
 fn set_overlay(
     changes: HashMap<String, String>,
+    layout: Option<Vec<epub::LayoutEntry>>,
     overlay: State<'_, Overlay>,
 ) -> Result<(), String> {
-    *overlay.0.lock().map_err(|e| e.to_string())? = changes;
+    let layout: Option<HashMap<String, epub::Source>> =
+        layout.map(|entries| entries.into_iter().map(|e| (e.name, e.from)).collect());
+    *overlay.0.lock().map_err(|e| e.to_string())? = WorkingBook { text: changes, layout };
     Ok(())
 }
 
@@ -712,4 +779,51 @@ pub fn run() {
                 app.state::<UnpackCache>().clear();
             }
         });
+}
+
+#[cfg(test)]
+mod working_book_tests {
+    use super::*;
+
+    fn working(text: &[(&str, &str)], layout: Option<&[(&str, epub::Source)]>) -> WorkingBook {
+        WorkingBook {
+            text: text.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect(),
+            layout: layout.map(|l| l.iter().map(|(n, s)| (n.to_string(), s.clone())).collect()),
+        }
+    }
+
+    #[test]
+    fn without_a_layout_names_are_saved_entries_and_unsaved_text_wins() {
+        let w = working(&[("OEBPS/ch1.xhtml", "edited")], None);
+        assert_eq!(locate(&w, "OEBPS/ch1.xhtml"), Found::Text("edited".into()));
+        assert_eq!(locate(&w, "OEBPS/ch2.xhtml"), Found::Archive("OEBPS/ch2.xhtml".into()));
+    }
+
+    #[test]
+    fn a_renamed_file_resolves_to_its_saved_entry() {
+        let layout = [("OEBPS/images/new.png", epub::Source::Archive { name: "OEBPS/cover.png".into() })];
+        let w = working(&[], Some(&layout));
+        assert_eq!(locate(&w, "OEBPS/images/new.png"), Found::Archive("OEBPS/cover.png".into()));
+    }
+
+    #[test]
+    fn a_file_added_from_disk_is_read_from_disk() {
+        let layout = [("OEBPS/images/cover.jpg", epub::Source::Disk { path: "C:/pics/cover.jpg".into() })];
+        let w = working(&[], Some(&layout));
+        assert_eq!(locate(&w, "OEBPS/images/cover.jpg"), Found::Disk(PathBuf::from("C:/pics/cover.jpg")));
+    }
+
+    #[test]
+    fn a_deleted_file_is_missing_even_though_the_archive_has_it() {
+        let layout = [("OEBPS/ch1.xhtml", epub::Source::Text)];
+        let w = working(&[], Some(&layout));
+        assert_eq!(locate(&w, "OEBPS/old.xhtml"), Found::Missing);
+    }
+
+    #[test]
+    fn text_listed_in_the_layout_but_not_sent_is_missing() {
+        let layout = [("OEBPS/ch1.xhtml", epub::Source::Text)];
+        let w = working(&[], Some(&layout));
+        assert_eq!(locate(&w, "OEBPS/ch1.xhtml"), Found::Missing);
+    }
 }

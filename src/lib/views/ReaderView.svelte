@@ -4,7 +4,7 @@
   import { store } from "../state.svelte";
   import { reader, type Extra } from "../reader.svelte";
   import { media } from "../media.svelte";
-  import { api, type BookInfo, type Par } from "../api";
+  import { api, type BookInfo, type EntryInfo, type Par } from "../api";
   import type { TocEntry } from "../reader/toc.ts";
   import { baseName, epubUrl, isVideoPath } from "../util";
   import AudioStage from "./AudioStage.svelte";
@@ -25,19 +25,31 @@
     video?: boolean;
   }
 
-  function buildItems(book: BookInfo | null, extras: Extra[], titles: Record<string, string>): Item[] {
+  /**
+   * The reader's items in the working book's order: its reading order (with unsaved chapters
+   * and removals applied), then the standalone files opened this session.
+   */
+  function buildItems(
+    book: BookInfo | null,
+    spineNow: string[],
+    entries: EntryInfo[],
+    extras: Extra[],
+    titles: Record<string, string>,
+  ): Item[] {
     const spine: Item[] = [];
     if (book) {
-      const kinds = new Map(book.entries.map((e) => [e.name, e.kind]));
-      for (const name of book.spine) {
+      const kinds = new Map(entries.map((e) => [e.name, e.kind]));
+      for (const name of spineNow) {
         const kind = kinds.get(name);
+        const saved = store.archiveName(name);
         spine.push({
           id: name,
           kind: kind === "audio" || kind === "video" ? "audio" : "text",
           label: titles[name] ?? baseName(name),
           entry: name,
           video: kind === "video",
-          overlay: Object.hasOwn(book.overlays, name),
+          // Read-aloud belongs to the saved chapter, so a chapter not saved yet has none.
+          overlay: saved !== null && Object.hasOwn(book.overlays, saved),
         });
       }
     }
@@ -52,7 +64,7 @@
     return [...spine, ...files];
   }
 
-  const items = $derived(buildItems(store.book, reader.extras, reader.titles));
+  const items = $derived(buildItems(store.book, store.spineNow, store.entries, reader.extras, reader.titles));
   const index = $derived(Math.min(reader.selected, Math.max(items.length - 1, 0)));
   const current = $derived(items[index]);
   const count = $derived(items.length);
@@ -79,7 +91,7 @@
   const overlayPage = $derived(current?.kind === "text" && current.overlay);
   // A read-aloud chapter is the one whose sentences are loaded in the media engine.
   const overlayOn = $derived(
-    overlayPage && media.overlay !== null && media.overlay[0]?.text_entry === current?.entry,
+    overlayPage && media.overlay !== null && media.overlay[0]?.text_entry === savedName(current),
   );
   const sheetMode = $derived.by<"full" | "compact" | "mini" | null>(() => {
     if (current?.kind === "audio") return sheetCollapsed ? "mini" : "full";
@@ -87,6 +99,11 @@
     if (media.source) return "mini";
     return null;
   });
+
+  /** The saved name of a text item's file (null for a chapter that is not saved yet). */
+  function savedName(item: Item | undefined): string | null {
+    return item?.entry ? store.archiveName(item.entry) : null;
+  }
 
   function pageUrl(item: Item): string {
     const overlay = item.overlay ? "&overlay=1" : "";
@@ -103,7 +120,8 @@
     const entry = item.entry ?? "";
     const cached = parsCache.get(entry);
     if (cached) return cached;
-    const smil = store.book?.overlays[entry];
+    const saved = savedName(item);
+    const smil = saved !== null ? store.book?.overlays[saved] : undefined;
     const pars = smil ? await api.readOverlay(smil) : [];
     parsCache.set(entry, pars);
     return pars;
@@ -236,8 +254,8 @@
       reader.resetSelection();
     }
     let cancelled = false;
-    api
-      .setOverlay(store.pendingChanges())
+    store
+      .syncWorking()
       .then(() => {
         if (cancelled) return;
         if (newBook) void select(0);

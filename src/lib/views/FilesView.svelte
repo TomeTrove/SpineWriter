@@ -29,10 +29,10 @@
         {@const saved = store.archiveName(entry.name)}
         {#if isEditable(entry.kind)}
           <Editor />
-        {:else if !saved && (entry.kind === "image" || entry.kind === "audio" || entry.kind === "video")}
+        {:else if entry.kind === "image"}
+          <ImageView name={entry.name} />
+        {:else if !saved && (entry.kind === "audio" || entry.kind === "video")}
           <div class="empty">Save to preview this file.</div>
-        {:else if entry.kind === "image" && saved}
-          <ImageView name={saved} />
         {:else if entry.kind === "audio" && saved}
           <AudioView name={saved} size={entry.size} />
         {:else if entry.kind === "video" && saved}

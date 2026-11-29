@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from "./api";
+  import { store } from "./state.svelte";
   import { mimeFor } from "./util";
 
   let { name }: { name: string } = $props();
@@ -12,11 +12,11 @@
     let cancelled = false;
     let objectUrl: string | null = null;
 
-    api
+    store
       .readBytes(entry)
       .then((bytes) => {
         if (cancelled) return;
-        objectUrl = URL.createObjectURL(new Blob([bytes], { type: mimeFor(entry) }));
+        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeFor(entry) }));
         url = objectUrl;
       })
       .catch((e) => {

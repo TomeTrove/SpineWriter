@@ -57,6 +57,22 @@ export function manifestPaths(opf: string, opfPath: string): string[] {
     .map((href) => resolveHref(dirOf(opfPath), href));
 }
 
+/** Archive paths of the reading order: each spine itemref's manifest item, in spine order. */
+export function spinePaths(opf: string, opfPath: string): string[] {
+  const pathById = new Map<string, string>();
+  for (const tag of opf.match(ITEM) ?? []) {
+    const id = attr(tag, "id");
+    const href = attr(tag, "href");
+    if (id !== undefined && href !== undefined) pathById.set(id, resolveHref(dirOf(opfPath), href));
+  }
+  const paths: string[] = [];
+  for (const tag of opf.match(ITEMREF) ?? []) {
+    const path = pathById.get(attr(tag, "idref") ?? "");
+    if (path !== undefined) paths.push(path);
+  }
+  return paths;
+}
+
 /** Every manifest id in use, so a new item can get a free one. */
 export function manifestIds(opf: string): Set<string> {
   const ids = new Set<string>();

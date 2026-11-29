@@ -19,24 +19,27 @@
   ];
   let people = $state<Person[]>([]);
   let error = $state<string | null>(null);
-  /** The book's cover: its path, and the saved file to preview (null until saved). */
-  let cover = $state<{ path: string; archive: string | null } | null>(null);
-  /** Object URL of the saved cover image (the window's CSP only allows blob: images). */
+  /** The book's cover: the path of its image in the working book. */
+  let cover = $state<{ path: string } | null>(null);
+  /** Object URL of the cover image, saved or not (the window's CSP only allows blob: images). */
   let coverUrl = $state<string | null>(null);
 
+  // Re-reads the image when the cover changes. externalVersion bumps when the cover is set or
+  // removed (it goes through setText), so typing elsewhere does not reload the image.
   $effect(() => {
-    const archive = cover?.archive ?? null;
-    if (!archive) {
+    const path = cover?.path ?? null;
+    void store.externalVersion;
+    if (!path) {
       coverUrl = null;
       return;
     }
     let cancelled = false;
     let objectUrl: string | null = null;
     store
-      .readBytes(archive)
+      .readBytes(path)
       .then((bytes) => {
         if (cancelled) return;
-        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeFor(archive) }));
+        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeFor(path) }));
         coverUrl = objectUrl;
       })
       .catch(() => (coverUrl = null));
@@ -66,7 +69,7 @@
       meta = parsed;
       people = peopleFrom(parsed);
       const path = coverPath(opf, opfPath);
-      cover = path === undefined ? null : { path, archive: store.archiveName(path) };
+      cover = path === undefined ? null : { path };
       error = null;
     } catch (e) {
       error = String(e);
@@ -166,7 +169,7 @@
         {#if coverUrl}
           <img src={coverUrl} alt="Cover" />
         {:else if cover}
-          <span>New cover. It appears here after you save.</span>
+          <span>Cover image not found.</span>
         {:else}
           <span>No cover</span>
         {/if}
