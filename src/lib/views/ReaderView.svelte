@@ -190,7 +190,8 @@
     padding: 3px 10px;
   }
 
-  .toggle {
+  /* Scoped under .toolbar so it overrides the general toolbar button padding. */
+  .toolbar .toggle {
     width: 30px;
     height: 26px;
     padding: 0;
@@ -208,7 +209,8 @@
     background: #2d2d30;
   }
 
-  .toggle svg {
+  .toolbar .toggle svg {
+    flex-shrink: 0;
     width: 18px;
     height: 18px;
     fill: none;
