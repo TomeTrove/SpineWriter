@@ -10,6 +10,17 @@ const config: UserConfig = {
   appearance: "dark",
   head: [
     ["link", { rel: "icon", type: "image/svg+xml", href: "/SpineWriter/favicon.svg" }],
+    // Link previews (Slack, Discord, X, etc.) use these. Their image URLs must be absolute.
+    ["meta", { property: "og:type", content: "website" }],
+    ["meta", { property: "og:site_name", content: "SpineWriter" }],
+    ["meta", { property: "og:title", content: "SpineWriter: a fast EPUB editor" }],
+    ["meta", { property: "og:description", content: "Edit EPUB code, read and listen, manage files, find and replace, and script books in TypeScript." }],
+    ["meta", { property: "og:url", content: "https://tometrove.github.io/SpineWriter/" }],
+    ["meta", { property: "og:image", content: "https://tometrove.github.io/SpineWriter/social-preview.png" }],
+    ["meta", { property: "og:image:width", content: "1280" }],
+    ["meta", { property: "og:image:height", content: "640" }],
+    ["meta", { name: "twitter:card", content: "summary_large_image" }],
+    ["meta", { name: "twitter:image", content: "https://tometrove.github.io/SpineWriter/social-preview.png" }],
     ["meta", { name: "theme-color", content: "#1e1e1e" }],
   ],
   lang: "en-US",
