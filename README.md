@@ -63,4 +63,6 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 Push a tag such as `v0.1.0` and `.github/workflows/release.yml` builds installers for Windows, macOS (Apple Silicon and Intel) and Linux, and attaches them to a draft GitHub Release.
 
+The tag is the version: the release workflow sets `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock` to the tag's version before it builds. To change the version in the repository ahead of a release, run `npm run set-version -- 0.4.0`; `node scripts/set-version.mjs --check` confirms the files agree (CI runs this check).
+
 Keep the version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json` in sync. Keep the Tauri npm packages (`@tauri-apps/api`, `@tauri-apps/cli`) and the Rust `tauri` crate on the same minor version (currently 2.12).

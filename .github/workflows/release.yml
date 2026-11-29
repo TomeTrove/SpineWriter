@@ -39,6 +39,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set the app version from the tag
+        # A tag such as v0.4.0 sets every version file to 0.4.0 before the build, so the
+        # installers, the app's About/version and the release name all match the tag.
+        run: node scripts/set-version.mjs --from-tag
+
       - name: Install Linux system dependencies
         if: startsWith(matrix.runner, 'ubuntu')
         run: |

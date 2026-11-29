@@ -27,6 +27,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Check the version files agree
+        run: node scripts/set-version.mjs --check
+
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update

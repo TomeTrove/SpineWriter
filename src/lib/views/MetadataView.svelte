@@ -3,6 +3,7 @@
   import { api, type Metadata } from "../api";
   import { coverPath } from "../files/opf";
   import { mimeFor } from "../util";
+  import SubjectInput from "../metadata/SubjectInput.svelte";
 
   let meta = $state<Metadata | null>(null);
   let error = $state<string | null>(null);
@@ -105,6 +106,7 @@
 {#if !store.book}
   <div class="empty">Open an EPUB from the File menu to edit its metadata.</div>
 {:else if meta}
+  <div class="scroller">
   <form class="form" onsubmit={(e) => e.preventDefault()}>
     <h2>Metadata</h2>
 
@@ -162,7 +164,12 @@
       <legend>Subjects</legend>
       {#each meta.subjects as _subject, i (i)}
         <div class="row">
-          <input type="text" bind:value={meta.subjects[i]} onchange={commit} aria-label="Subject {i + 1}" />
+          <SubjectInput
+            bind:value={meta.subjects[i]}
+            ariaLabel="Subject {i + 1}"
+            taken={meta.subjects.filter((_, j) => j !== i)}
+            onCommit={commit}
+          />
           <button type="button" onclick={() => removeRow(meta!.subjects, i)} aria-label="Remove subject">×</button>
         </div>
       {/each}
@@ -188,6 +195,7 @@
       <p class="error" role="alert">{error}</p>
     {/if}
   </form>
+  </div>
 {:else if error}
   <div class="empty error">{error}</div>
 {/if}
@@ -202,12 +210,20 @@
     color: #f48771;
   }
 
-  .form {
+  /* The full-width area scrolls, so its scrollbar sits at the window edge. */
+  .scroller {
     flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  /* The content is centred and kept to a readable width inside the scroll area. */
+  .form {
     max-width: 640px;
     margin: 0 auto;
     padding: 24px 28px;
-    overflow: auto;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     gap: 14px;

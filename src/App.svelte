@@ -15,6 +15,7 @@
   import FindView from "./lib/views/FindView.svelte";
   import { find } from "./lib/find/find.svelte";
   import { settings } from "./lib/settings.svelte";
+  import { formatAllFiles } from "./lib/format/formatBook.ts";
   import { media } from "./lib/media.svelte";
   import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
   import Toasts from "./lib/Toasts.svelte";
@@ -53,6 +54,8 @@
     else if (id === "save") run(() => store.save());
     else if (id === "save_as") run(() => store.saveAs());
     else if (id === "run_script") ui.setView("scripts");
+    else if (id === "format") store.requestFormat();
+    else if (id === "format_all") run(() => formatAllFiles());
     else if (id === "find") {
       ui.setView("find");
       find.requestFocus();

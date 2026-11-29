@@ -347,6 +347,10 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
     let sep_save = PredefinedMenuItem::separator(app)?;
     let find = MenuItem::with_id(app, "find", "Find in Book…", true, None::<&str>)?;
     let run_script = MenuItem::with_id(app, "run_script", "Run Script…", true, None::<&str>)?;
+    let format_current = MenuItem::with_id(app, "format", "Format Current", true, None::<&str>)?;
+    let format_all = MenuItem::with_id(app, "format_all", "Format All", true, None::<&str>)?;
+    let format_menu = Submenu::with_items(app, "Format", true, &[&format_current, &format_all])?;
+    let tools_menu = Submenu::with_items(app, "Tools", true, &[&format_menu])?;
     let sep_quit = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
 
@@ -369,7 +373,7 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
         ],
     )?;
 
-    Menu::with_items(app, &[&file_menu])
+    Menu::with_items(app, &[&file_menu, &tools_menu])
 }
 
 fn refresh_menu(app: &AppHandle) -> Result<(), String> {
