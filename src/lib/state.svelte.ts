@@ -1,7 +1,10 @@
 import { SvelteSet } from "svelte/reactivity";
 import type { EditorState } from "@codemirror/state";
 import { api, type BookInfo, type EntryInfo, type Kind } from "./api";
-import { baseName, isReadOnly } from "./util";
+import { baseName, isEpubPath, isMediaPath, isReadOnly } from "./util";
+import { media } from "./media.svelte";
+import { ui } from "./ui.svelte";
+import { reader } from "./reader.svelte";
 
 const DIALOG_TITLE = "SpineWriter";
 const EPUB_FILTER = { name: "EPUB", extensions: ["epub"] };
@@ -53,8 +56,21 @@ class Store {
     this.adopt(await api.openEpub(path));
   }
 
-  /** Open from the Recent menu. Asks before discarding unsaved edits. */
-  async openRecent(path: string): Promise<void> {
+  /**
+   * Opens any supported file, chosen by its extension: an EPUB replaces the open book
+   * (after asking about unsaved edits); audio goes to the player and leaves the book alone.
+   */
+  async openAny(path: string): Promise<void> {
+    if (isMediaPath(path)) {
+      // Standalone audio becomes an item in the Reader; the open book is left alone.
+      const info = await media.openFile(path);
+      reader.addStandalone(path, info.title, this.book?.spine.length ?? 0);
+      ui.setView("reader");
+      return;
+    }
+    if (!isEpubPath(path)) {
+      throw new Error(`Unsupported file type: ${baseName(path)}`);
+    }
     if (!(await this.confirmDiscard())) return;
     await this.open(path);
   }
@@ -69,6 +85,9 @@ class Store {
   }
 
   private adopt(book: BookInfo): void {
+    // Audio that belonged to the previous book would point at the wrong book.
+    media.unloadFromBook();
+    reader.resetSelection();
     this.book = book;
     this.tabs = [];
     this.active = null;

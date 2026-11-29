@@ -23,6 +23,7 @@ pub enum Kind {
     Image,
     Font,
     Audio,
+    Video,
     Other,
 }
 
@@ -42,6 +43,7 @@ impl Kind {
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Kind::Image,
             "ttf" | "otf" | "woff" | "woff2" => Kind::Font,
             "mp3" | "m4a" | "m4b" | "wav" | "aac" | "ogg" | "oga" | "opus" | "flac" => Kind::Audio,
+            "mp4" | "m4v" | "webm" | "ogv" | "mov" => Kind::Video,
             _ => Kind::Other,
         }
     }
@@ -62,6 +64,13 @@ pub struct BookInfo {
     /// Entry names of the spine, in reading order.
     pub spine: Vec<String>,
     pub entries: Vec<EntryInfo>,
+    /// Chapter entry name -> its media overlay (SMIL) entry name. Only SMIL files that
+    /// exist in the archive are listed.
+    pub overlays: HashMap<String, String>,
+    /// Book-defined class for the currently read sentence (`media:active-class`).
+    pub media_active_class: Option<String>,
+    /// Book-defined class while read-aloud plays (`media:playback-active-class`).
+    pub media_playback_class: Option<String>,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -102,12 +111,36 @@ pub fn open(path: &Path) -> Result<BookInfo, String> {
         });
     }
 
+    // Read-aloud: a chapter maps to its SMIL only when that SMIL file really exists.
+    let overlays = {
+        let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let mut overlays = HashMap::new();
+        for idref in &opf.spine {
+            let (Some(href), Some(smil_id)) = (opf.manifest.get(idref), opf.overlay_of.get(idref))
+            else {
+                continue;
+            };
+            let Some(smil_href) = opf.manifest.get(smil_id) else {
+                continue;
+            };
+            let chapter = resolve(&base_dir, href);
+            let smil = resolve(&base_dir, smil_href);
+            if names.contains(smil.as_str()) {
+                overlays.insert(chapter, smil);
+            }
+        }
+        overlays
+    };
+
     Ok(BookInfo {
         path: path.to_string_lossy().into_owned(),
         title: opf.title,
         opf_path,
         spine,
         entries,
+        overlays,
+        media_active_class: opf.active_class,
+        media_playback_class: opf.playback_class,
     })
 }
 
@@ -356,7 +389,15 @@ struct Opf {
     manifest: HashMap<String, String>,
     /// itemref idrefs in reading order
     spine: Vec<String>,
+    /// manifest item id -> id of its `media-overlay` (SMIL) item
+    overlay_of: HashMap<String, String>,
+    /// `media:active-class` and `media:playback-active-class` metadata
+    active_class: Option<String>,
+    playback_class: Option<String>,
 }
+
+const ACTIVE_CLASS: &str = "media:active-class";
+const PLAYBACK_CLASS: &str = "media:playback-active-class";
 
 fn parse_opf(xml: &str) -> Result<Opf, String> {
     let mut reader = Reader::from_str(xml);
@@ -365,6 +406,9 @@ fn parse_opf(xml: &str) -> Result<Opf, String> {
     let mut title = String::new();
     let mut manifest = HashMap::new();
     let mut spine = Vec::new();
+    let mut overlay_of = HashMap::new();
+    let mut active_class = None;
+    let mut playback_class = None;
 
     loop {
         match reader.read_event().map_err(err)? {
@@ -374,9 +418,33 @@ fn parse_opf(xml: &str) -> Result<Opf, String> {
                     .map_err(err)?
                     .into_owned();
             }
+            Event::Start(e)
+                if e.local_name().as_ref() == "meta"
+                    && matches!(
+                        attr(&e, "property").ok().flatten().as_deref(),
+                        Some(ACTIVE_CLASS) | Some(PLAYBACK_CLASS)
+                    ) =>
+            {
+                let property = attr(&e, "property")?.unwrap_or_default();
+                let raw = reader.read_text(e.name()).map_err(err)?.into_inner();
+                let value = quick_xml::escape::unescape(&raw)
+                    .map_err(err)?
+                    .trim()
+                    .to_string();
+                if !value.is_empty() {
+                    if property == ACTIVE_CLASS {
+                        active_class = Some(value);
+                    } else {
+                        playback_class = Some(value);
+                    }
+                }
+            }
             Event::Empty(e) | Event::Start(e) => match e.local_name().as_ref() {
                 "item" => {
                     if let (Some(id), Some(href)) = (attr(&e, "id")?, attr(&e, "href")?) {
+                        if let Some(smil) = attr(&e, "media-overlay")? {
+                            overlay_of.insert(id.clone(), smil);
+                        }
                         manifest.insert(id, href);
                     }
                 }
@@ -396,6 +464,9 @@ fn parse_opf(xml: &str) -> Result<Opf, String> {
         title,
         manifest,
         spine,
+        overlay_of,
+        active_class,
+        playback_class,
     })
 }
 
@@ -414,7 +485,7 @@ fn attr(e: &BytesStart, key: &str) -> Result<Option<String>, String> {
 }
 
 /// Turns an OPF-relative href into a zip entry name, e.g. "OEBPS/" + "text/a%20b.xhtml#x".
-fn resolve(base_dir: &str, href: &str) -> String {
+pub(crate) fn resolve(base_dir: &str, href: &str) -> String {
     let path = href.split('#').next().unwrap_or("");
     let decoded = percent_decode(path);
     let joined = if decoded.starts_with('/') {
@@ -473,6 +544,10 @@ pub fn mime_for(name: &str) -> &'static str {
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "mp3" => "audio/mpeg",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
         "m4a" | "m4b" => "audio/mp4",
         "wav" => "audio/wav",
         "aac" => "audio/aac",
@@ -488,6 +563,34 @@ pub struct CachedEntry {
     pub book: PathBuf,
     pub name: String,
     pub bytes: Arc<Vec<u8>>,
+}
+
+/// The whole (decompressed) entry, kept in `cache` for later reads of the same entry.
+pub fn entry_bytes_cached(
+    book: &Path,
+    name: &str,
+    cache: &Mutex<Option<CachedEntry>>,
+) -> Result<Arc<Vec<u8>>, String> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard
+        .as_ref()
+        .filter(|c| c.book == book && c.name == name)
+    {
+        return Ok(c.bytes.clone());
+    }
+    let mut zip = ZipArchive::new(File::open(book).map_err(err)?).map_err(err)?;
+    let mut buf = Vec::new();
+    zip.by_name(name)
+        .map_err(|e| format!("{name}: {e}"))?
+        .read_to_end(&mut buf)
+        .map_err(err)?;
+    let bytes = Arc::new(buf);
+    *guard = Some(CachedEntry {
+        book: book.to_path_buf(),
+        name: name.to_string(),
+        bytes: bytes.clone(),
+    });
+    Ok(bytes)
 }
 
 /// Uncompressed size of an entry.
@@ -1109,6 +1212,48 @@ mod tests {
     }
 
     #[test]
+    fn video_kinds_and_mime_types() {
+        for (name, mime) in [
+            ("v/clip.mp4", "video/mp4"),
+            ("v/lesson.M4V", "video/mp4"),
+            ("v/talk.webm", "video/webm"),
+            ("v/old.mov", "video/quicktime"),
+        ] {
+            assert_eq!(Kind::from_name(name), Kind::Video, "{name}");
+            assert_eq!(mime_for(name), mime, "{name}");
+        }
+    }
+
+    #[test]
+    fn odd_video_names_from_real_books_resolve_and_range_read() {
+        // Hrefs as written in OPF files: partly percent-encoded, with unicode and brackets.
+        let href = "Video/01%20DIMS%20October%20A%26P%20-%20U2\u{ff1a}%20Intro%2C%2010\u{29f8}20\u{29f8}26%20%5B1238028967%5D.mp4";
+        let entry = "OEBPS/Video/01 DIMS October A&P - U2\u{ff1a} Intro, 10\u{29f8}20\u{29f8}26 [1238028967].mp4";
+        assert_eq!(resolve("OEBPS/", href), entry);
+
+        let dir = temp_dir("odd-names");
+        let path = dir.join("odd.epub");
+        let video: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 256) as u8).collect();
+        let mut w = ZipWriter::new(File::create(&path).unwrap());
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("mimetype", stored).unwrap();
+        w.write_all(b"application/epub+zip").unwrap();
+        w.start_file(entry, deflated).unwrap();
+        w.write_all(&video).unwrap();
+        w.finish().unwrap();
+
+        let cache = Mutex::new(None);
+        assert_eq!(entry_size(&path, entry).unwrap(), video.len() as u64);
+        assert_eq!(
+            read_range(&path, entry, 5_000, 1_000, &cache).unwrap(),
+            video[5_000..6_000].to_vec()
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ranged_reads_match_for_stored_and_deflated_entries() {
         let dir = temp_dir("ranges");
         let path = dir.join("media.epub");
@@ -1146,6 +1291,49 @@ mod tests {
         assert_eq!(mime_for("img/cover.png"), "image/png");
         assert_eq!(mime_for("fonts/a.woff2"), "font/woff2");
         assert_eq!(mime_for("blob.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn overlays_map_chapters_to_existing_smil_files_and_read_classes() {
+        let dir = temp_dir("overlay");
+        let path = dir.join("read.epub");
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Read Aloud</dc:title>
+    <meta property="media:active-class">hl</meta>
+    <meta property="media:playback-active-class">playing</meta>
+  </metadata>
+  <manifest>
+    <item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml" media-overlay="s1"/>
+    <item id="c2" href="text/c2.xhtml" media-type="application/xhtml+xml" media-overlay="s2"/>
+    <item id="s1" href="smil/c1.smil" media-type="application/smil+xml"/>
+    <item id="s2" href="smil/missing.smil" media-type="application/smil+xml"/>
+  </manifest>
+  <spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#;
+        let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        make_epub(
+            &path,
+            &[
+                ("META-INF/container.xml", container.as_bytes()),
+                ("OEBPS/content.opf", opf.as_bytes()),
+                ("OEBPS/text/c1.xhtml", b"<html/>"),
+                ("OEBPS/text/c2.xhtml", b"<html/>"),
+                ("OEBPS/smil/c1.smil", b"<smil/>"),
+            ],
+        );
+
+        let book = open(&path).unwrap();
+        assert_eq!(book.overlays.len(), 1, "missing SMIL must not be mapped");
+        assert_eq!(
+            book.overlays.get("OEBPS/text/c1.xhtml").map(String::as_str),
+            Some("OEBPS/smil/c1.smil")
+        );
+        assert_eq!(book.media_active_class.as_deref(), Some("hl"));
+        assert_eq!(book.media_playback_class.as_deref(), Some("playing"));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

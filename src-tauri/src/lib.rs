@@ -1,6 +1,12 @@
 mod epub;
+mod media;
 mod range;
+mod reader_script;
 mod recent;
+mod smil;
+mod unpack;
+
+use unpack::UnpackCache;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +19,17 @@ use tauri::{AppHandle, Emitter, Manager, State, Wry};
 /// The EPUB currently open. Editor text lives in the frontend; Rust only needs the path.
 #[derive(Default)]
 pub struct BookState(Mutex<Option<PathBuf>>);
+
+/// The standalone audio file the user opened, and its cover art. Only this file is
+/// served through the `media://` protocol.
+#[derive(Default)]
+pub struct MediaSlot {
+    pub path: Option<PathBuf>,
+    pub cover: Option<media::Cover>,
+}
+
+#[derive(Default)]
+pub struct MediaState(Mutex<MediaSlot>);
 
 /// Holds the last decompressed compressed-audio entry, so ranged reads don't re-inflate it.
 #[derive(Default)]
@@ -74,11 +91,71 @@ fn error_response() -> tauri::http::Response<Vec<u8>> {
 
 /// Serves one resource of the open book to the reader: unsaved overlay text first,
 /// then the archive.
+/// Serves the opened standalone audio file (`/audio`) in byte ranges, or its cover (`/cover`).
+fn serve_media(
+    app: &AppHandle,
+    uri_path: &str,
+    range_header: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
+    let slot = app.state::<MediaState>();
+    let guard = match slot.0.lock() {
+        Ok(g) => g,
+        Err(_) => return error_response(),
+    };
+    // The cover is served whether the audio is a standalone file or inside an EPUB.
+    if uri_path.trim_end_matches('/') == "/cover" {
+        let Some(cover) = guard.cover.as_ref() else {
+            return error_response();
+        };
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", cover.mime)
+            .header("Cache-Control", "no-store")
+            .body(cover.bytes.clone())
+            .unwrap_or_else(|_| error_response());
+    }
+    let Some(path) = guard.path.clone() else {
+        return error_response();
+    };
+    drop(guard);
+
+    let Ok(total) = std::fs::metadata(&path).map(|m| m.len()) else {
+        return error_response();
+    };
+    let mime = path
+        .file_name()
+        .map(|n| epub::mime_for(&n.to_string_lossy()))
+        .unwrap_or("application/octet-stream");
+    range::respond(
+        range::plan(range_header, total),
+        total,
+        mime,
+        |start, len| media::read_file_range(&path, start, len),
+    )
+    .unwrap_or_else(|_| error_response())
+}
+
 /// Audio is served in byte ranges (for seeking). Unsaved text never applies to audio.
 fn serve_audio(app: &AppHandle, name: &str, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
     let Ok(book) = current_path(&app.state::<BookState>()) else {
         return error_response();
     };
+    // Large compressed entries (videos) are served from their unpacked copy, which allows seeking.
+    if let Ok(Some(_)) = unpack::needs_unpack(&book, name) {
+        let Ok(path) = app.state::<UnpackCache>().ensure(&book, name, |_, _| {}) else {
+            return error_response();
+        };
+        let Ok(total) = std::fs::metadata(&path).map(|m| m.len()) else {
+            return error_response();
+        };
+        return range::respond(
+            range::plan(range_header, total),
+            total,
+            epub::mime_for(name),
+            |start, len| media::read_file_range(&path, start, len),
+        )
+        .unwrap_or_else(|_| error_response());
+    }
     let Ok(total) = epub::entry_size(&book, name) else {
         return error_response();
     };
@@ -96,12 +173,14 @@ fn serve_epub(
     app: &AppHandle,
     uri_path: &str,
     range_header: Option<&str>,
+    wants_overlay: bool,
 ) -> tauri::http::Response<Vec<u8>> {
     let name = epub::percent_decode(uri_path)
         .trim_start_matches('/')
         .to_string();
 
-    if epub::mime_for(&name).starts_with("audio/") {
+    let mime = epub::mime_for(&name);
+    if mime.starts_with("audio/") || mime.starts_with("video/") {
         return serve_audio(app, &name, range_header);
     }
 
@@ -120,15 +199,24 @@ fn serve_epub(
         },
     };
 
-    let Ok(bytes) = bytes else {
+    let Ok(mut bytes) = bytes else {
         return error_response();
     };
 
     let mime = epub::mime_for(&name);
+    let mut csp = READER_CSP.to_string();
     if mime == "application/xhtml+xml" {
         // Tell the reader which chapter is now showing, so the spine highlight follows
         // link clicks. Only chapters emit; styles, images and fonts do not.
         let _ = app.emit("reader-page", name.clone());
+        if wants_overlay {
+            // Read-aloud chapters get the highlight script. The nonce is fresh per response,
+            // so the book's own scripts (which have no nonce) still cannot run.
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            bytes = reader_script::inject(&text, &nonce).into_bytes();
+            csp = reader_script::overlay_csp(&nonce);
+        }
     }
     let mut builder = tauri::http::Response::builder()
         .status(200)
@@ -136,9 +224,69 @@ fn serve_epub(
         .header("Cache-Control", "no-store")
         .header("Access-Control-Allow-Origin", "*");
     if mime == "application/xhtml+xml" {
-        builder = builder.header("Content-Security-Policy", READER_CSP);
+        builder = builder.header("Content-Security-Policy", csp);
     }
     builder.body(bytes).unwrap_or_else(|_| error_response())
+}
+
+/// The SMIL pars (sentence to audio range) of a read-aloud chapter.
+#[tauri::command]
+async fn read_overlay(smil: String, app: AppHandle) -> Result<Vec<smil::Par>, String> {
+    let book = current_path(&app.state::<BookState>())?;
+    blocking(move || {
+        let xml = epub::read_bytes(&book, &smil).and_then(|b| {
+            String::from_utf8(b).map_err(|_| format!("{smil} is not valid UTF-8"))
+        })?;
+        Ok(smil::parse_overlay(&xml, &smil))
+    })
+    .await
+}
+
+/// Reads the tags, chapters and cover of audio inside the open EPUB, so the player can
+/// show them. The audio itself is played through the epub:// protocol.
+#[tauri::command]
+async fn open_entry_audio(name: String, app: AppHandle) -> Result<media::AudioInfo, String> {
+    let book = current_path(&app.state::<BookState>())?;
+    let handle = app.clone();
+    let (info, cover) = blocking(move || {
+        let unpacked = match unpack::needs_unpack(&book, &name)? {
+            Some(_) => Some(handle.state::<UnpackCache>().ensure(&book, &name, |_, _| {})?),
+            None => None,
+        };
+        let cache = handle.state::<EntryCache>();
+        media::read_entry_info(&book, &name, &cache.0, unpacked.as_deref())
+    })
+    .await?;
+    let slot = app.state::<MediaState>();
+    let mut guard = slot.0.lock().map_err(|e| e.to_string())?;
+    guard.path = None;
+    guard.cover = cover;
+    Ok(info)
+}
+
+/// Unpacks a large compressed entry (a video) before it plays, reporting progress as
+/// `unpack-progress` events. Returns false when no unpacking is needed.
+#[tauri::command]
+async fn prepare_entry(name: String, app: AppHandle) -> Result<bool, String> {
+    let book = current_path(&app.state::<BookState>())?;
+    let handle = app.clone();
+    blocking(move || {
+        if unpack::needs_unpack(&book, &name)?.is_none() {
+            return Ok(false);
+        }
+        let events = handle.clone();
+        let label = name.clone();
+        handle
+            .state::<UnpackCache>()
+            .ensure(&book, &name, move |done, total| {
+                let _ = events.emit(
+                    "unpack-progress",
+                    serde_json::json!({ "name": label, "done": done, "total": total }),
+                );
+            })?;
+        Ok(true)
+    })
+    .await
 }
 
 fn recent_label(path: &Path) -> String {
@@ -247,6 +395,29 @@ async fn open_epub(
     Ok(info)
 }
 
+/// Opens a standalone audio file for the player. Does not touch the open book.
+#[tauri::command]
+async fn open_audio(
+    path: String,
+    app: AppHandle,
+    state: State<'_, MediaState>,
+) -> Result<media::AudioInfo, String> {
+    let p = PathBuf::from(&path);
+    let (info, cover) = blocking({
+        let p = p.clone();
+        move || media::read_info(&p)
+    })
+    .await?;
+    {
+        let mut slot = state.0.lock().map_err(|e| e.to_string())?;
+        slot.path = Some(p.clone());
+        slot.cover = cover;
+    }
+    app.state::<RecentStore>().add(&p);
+    refresh_menu(&app)?;
+    Ok(info)
+}
+
 /// Creates a new book at `dest` (title taken from the file name) and opens it.
 #[tauri::command]
 async fn create_epub(
@@ -340,8 +511,9 @@ pub fn run() {
         .manage(BookState::default())
         .manage(Overlay::default())
         .manage(EntryCache::default())
+        .manage(MediaState::default())
         .plugin(tauri_plugin_dialog::init())
-        .register_asynchronous_uri_scheme_protocol("epub", |ctx, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let path = request.uri().path().to_string();
             let range = request
@@ -351,7 +523,28 @@ pub fn run() {
                 .map(str::to_string);
             tauri::async_runtime::spawn(async move {
                 let response = tauri::async_runtime::spawn_blocking(move || {
-                    serve_epub(&app, &path, range.as_deref())
+                    serve_media(&app, &path, range.as_deref())
+                })
+                .await
+                .unwrap_or_else(|_| error_response());
+                responder.respond(response);
+            });
+        })
+        .register_asynchronous_uri_scheme_protocol("epub", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let wants_overlay = request
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|p| p == "overlay=1"));
+            tauri::async_runtime::spawn(async move {
+                let response = tauri::async_runtime::spawn_blocking(move || {
+                    serve_epub(&app, &path, range.as_deref(), wants_overlay)
                 })
                 .await
                 .unwrap_or_else(|_| error_response());
@@ -361,6 +554,13 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(RecentStore::load(data_dir.join("recent.json")));
+
+            // Unpacked videos live in the cache folder and are removed at startup and exit.
+            let unpack_cache = unpack::UnpackCache::new(
+                app.path().app_cache_dir()?.join("media-cache"),
+            );
+            unpack_cache.clear();
+            app.manage(unpack_cache);
 
             let recent = app.state::<RecentStore>().existing();
             let menu = build_menu(app.handle(), &recent)?;
@@ -388,8 +588,17 @@ pub fn run() {
             save_epub,
             set_overlay,
             parse_metadata,
-            apply_metadata
+            apply_metadata,
+            open_audio,
+            open_entry_audio,
+            read_overlay,
+            prepare_entry
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<UnpackCache>().clear();
+            }
+        });
 }

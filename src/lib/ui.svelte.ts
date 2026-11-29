@@ -5,8 +5,10 @@ const STORAGE_KEY = "spinewriter.view";
 
 function loadView(): View {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY) as View | null;
-    if (saved && VIEWS.includes(saved)) return saved;
+    const saved = localStorage.getItem(STORAGE_KEY);
+    // The Player tab was merged into the Reader.
+    if (saved === "player") return "reader";
+    if (saved && (VIEWS as string[]).includes(saved)) return saved as View;
   } catch {
     // localStorage can be unavailable; fall back to the default view.
   }

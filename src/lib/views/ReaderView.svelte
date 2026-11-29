@@ -2,51 +2,204 @@
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { store } from "../state.svelte";
-  import { api } from "../api";
-  import { baseName, epubUrl } from "../util";
+  import { reader, type Extra } from "../reader.svelte";
+  import { media } from "../media.svelte";
+  import { api, type BookInfo, type Par } from "../api";
+  import { baseName, epubUrl, isVideoPath } from "../util";
+  import AudioStage from "./AudioStage.svelte";
+  import AudioSheet from "./AudioSheet.svelte";
 
-  let index = $state(0);
-  // The iframe's address. Only set when the reader loads a page itself (overlay push,
-  // Previous/Next, spine click). Link clicks inside the book change the highlight only.
-  let src = $state<string | null>(null);
-  // Makes every explicit load a new URL, so the iframe reloads even for the same chapter.
-  let loadId = 0;
-  let error = $state<string | null>(null);
-  let lastBookPath: string | null = null;
-  let spineList: HTMLElement | undefined = $state();
-  // The chapter list on the right can be collapsed to give the page more room.
-  let spineOpen = $state(true);
-
-  const spine = $derived(store.book?.spine ?? []);
-  const count = $derived(spine.length);
-  const current = $derived(Math.min(index, Math.max(count - 1, 0)));
-
-  function load(i: number) {
-    loadId++;
-    src = `${epubUrl(spine[i])}?n=${loadId}`;
+  /** One entry in the reader: a text page, or an audio item (from the EPUB or a file). */
+  interface Item {
+    id: string;
+    kind: "text" | "audio";
+    label: string;
+    /** Spine entry name (text pages, and audio that is part of the EPUB). */
+    entry?: string;
+    /** Standalone file path (File > Open). */
+    path?: string;
+    /** Text page with a read-aloud (media overlay). */
+    overlay: boolean;
+    /** Audio item that is a video. */
+    video?: boolean;
   }
 
-  // Before showing the book, send its unsaved text to Rust so the reader matches the editor.
+  function buildItems(book: BookInfo | null, extras: Extra[], titles: Record<string, string>): Item[] {
+    const spine: Item[] = [];
+    if (book) {
+      const kinds = new Map(book.entries.map((e) => [e.name, e.kind]));
+      for (const name of book.spine) {
+        const kind = kinds.get(name);
+        spine.push({
+          id: name,
+          kind: kind === "audio" || kind === "video" ? "audio" : "text",
+          label: titles[name] ?? baseName(name),
+          entry: name,
+          video: kind === "video",
+          overlay: Object.hasOwn(book.overlays, name),
+        });
+      }
+    }
+    const files: Item[] = extras.map((x) => ({
+      id: `file:${x.path}`,
+      kind: "audio",
+      label: titles[`file:${x.path}`] ?? x.title,
+      path: x.path,
+      video: isVideoPath(x.path),
+      overlay: false,
+    }));
+    return [...spine, ...files];
+  }
+
+  const items = $derived(buildItems(store.book, reader.extras, reader.titles));
+  const index = $derived(Math.min(reader.selected, Math.max(items.length - 1, 0)));
+  const current = $derived(items[index]);
+  const count = $derived(items.length);
+
+  let spineOpen = $state(true);
+  let spineList: HTMLElement | undefined = $state();
+  // The iframe's address. Only set when the reader loads a page itself.
+  let src = $state<string | null>(null);
+  let loadId = 0;
+  let iframe = $state<HTMLIFrameElement>();
+  let error = $state<string | null>(null);
+  // The audio sheet can be hidden to a mini bar while an audio item is selected.
+  let sheetCollapsed = $state(false);
+  let lastBookPath: string | null = null;
+  const parsCache = new Map<string, Par[]>();
+
+  const overlayPage = $derived(current?.kind === "text" && current.overlay);
+  // A read-aloud chapter is the one whose sentences are loaded in the media engine.
+  const overlayOn = $derived(
+    overlayPage && media.overlay !== null && media.overlay[0]?.text_entry === current?.entry,
+  );
+  const sheetMode = $derived.by<"full" | "compact" | "mini" | null>(() => {
+    if (current?.kind === "audio") return sheetCollapsed ? "mini" : "full";
+    if (overlayOn) return "compact";
+    if (media.source) return "mini";
+    return null;
+  });
+
+  function pageUrl(item: Item): string {
+    const overlay = item.overlay ? "&overlay=1" : "";
+    return `${epubUrl(item.entry ?? "")}?n=${++loadId}${overlay}`;
+  }
+
+  /** Sends a message to the read-aloud script in the page frame. */
+  function toPage(message: Record<string, unknown>): void {
+    iframe?.contentWindow?.postMessage(message, "*");
+  }
+
+  async function overlayPars(item: Item): Promise<Par[]> {
+    const entry = item.entry ?? "";
+    const cached = parsCache.get(entry);
+    if (cached) return cached;
+    const smil = store.book?.overlays[entry];
+    const pars = smil ? await api.readOverlay(smil) : [];
+    parsCache.set(entry, pars);
+    return pars;
+  }
+
+  /** Makes an audio item the loaded audio, unless it already is. */
+  async function loadAudio(item: Item): Promise<void> {
+    const bookPath = store.book?.path ?? "";
+    if (item.path) {
+      if (media.source?.key !== item.path) await media.openFile(item.path);
+    } else if (item.entry) {
+      if (media.source?.key !== `${bookPath}::${item.entry}`) await media.openEntry(bookPath, item.entry);
+      reader.setTitle(item.id, media.info?.title ?? baseName(item.entry));
+    }
+    media.ownerId = item.id;
+  }
+
+  /** Selects an item. Read-aloud and audio items start playing when `play` is set. */
+  async function select(i: number, options: { play?: boolean } = {}): Promise<void> {
+    const item = items[i];
+    if (!item) return;
+    reader.select(i);
+    error = null;
+    try {
+      if (item.kind === "audio") {
+        sheetCollapsed = false;
+        media.clearOverlay();
+        await loadAudio(item);
+        if (options.play) media.play();
+        return;
+      }
+      if (item.overlay) {
+        const pars = await overlayPars(item);
+        const bookPath = store.book?.path ?? "";
+        if (pars.length > 0) {
+          await media.setOverlay(bookPath, pars);
+          media.ownerId = item.id;
+        } else {
+          media.clearOverlay();
+        }
+        src = pageUrl(item);
+        if (options.play && media.overlay) media.play();
+        return;
+      }
+      // A video is paused when the reader moves on to text; audio keeps playing.
+      media.pauseIfVideo();
+      media.clearOverlay();
+      src = pageUrl(item);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  /** Previous / Next / spine click. Audio keeps playing across text chapters. */
+  function go(i: number): void {
+    const item = items[i];
+    if (!item) return;
+    void select(i, { play: media.playing && (item.kind === "audio" || item.overlay) });
+  }
+
+  /** After audio or read-aloud ends, continue into the next audio or read-aloud item only. */
+  function advance(): void {
+    const next = items[index + 1];
+    if (next && (next.kind === "audio" || next.overlay)) void select(index + 1, { play: true });
+  }
+
+  /** Brings the mini bar's audio back into view as the selected item. */
+  function openOwner(): void {
+    const at = items.findIndex((i) => i.id === media.ownerId);
+    if (at >= 0) void select(at);
+    sheetCollapsed = false;
+  }
+
+  // Keep the engine's callbacks pointed at the current reader state.
+  media.onSentence = (par) => {
+    const cls = store.book?.media_active_class ?? undefined;
+    toPage({ type: "active", id: par?.fragment ?? "", cls });
+  };
+  media.onPlayingChange = (playing) => {
+    if (!media.overlay) return;
+    toPage({ type: "playing", playing, cls: store.book?.media_playback_class ?? undefined });
+  };
+  media.onOverlayEnd = () => advance();
+  media.onEnded = () => advance();
+
+  // Before showing a book, the unsaved text is sent to Rust so the reader matches the editor.
   $effect(() => {
     const book = store.book;
     void store.revision;
-    if (!book) {
-      src = null;
-      return;
-    }
-    if (book.path !== lastBookPath) {
+    if (!book) return;
+    // A newly opened book (possibly while this view is already showing) selects its first
+    // item, which sets up its audio, video or read-aloud. Other changes just reload the page.
+    const newBook = book.path !== lastBookPath;
+    if (newBook) {
       lastBookPath = book.path;
-      index = 0;
-      src = null;
+      parsCache.clear();
+      reader.resetSelection();
     }
     let cancelled = false;
     api
       .setOverlay(store.pendingChanges())
       .then(() => {
         if (cancelled) return;
-        error = null;
-        const length = store.book?.spine.length ?? 0;
-        if (length > 0) load(Math.min(index, length - 1));
+        if (newBook) void select(0);
+        else if (current?.kind === "text") src = pageUrl(current);
       })
       .catch((e) => {
         if (!cancelled) error = String(e);
@@ -56,45 +209,61 @@
     };
   });
 
-  // Rust reports each chapter it serves, including ones reached by clicking a link.
-  // Follow it in the highlight without reloading the frame.
   onMount(() => {
-    const unlisten = listen<string>("reader-page", (event) => {
-      const pos = store.book?.spine.indexOf(event.payload) ?? -1;
-      if (pos >= 0) index = pos;
+    const unlistenPage = listen<string>("reader-page", (event) => {
+      // Link clicks inside the book: follow them in the highlight, without reloading.
+      const at = items.findIndex((i) => i.kind === "text" && i.entry === event.payload);
+      if (at >= 0) reader.select(at);
     });
+
+    const onMessage = (event: MessageEvent) => {
+      if (!iframe || event.source !== iframe.contentWindow) return;
+      const data = event.data as { type?: string; id?: string } | null;
+      if (data?.type === "ready") {
+        // The page loaded: re-apply the highlight and the playing state.
+        const par = media.currentPar;
+        toPage({ type: "active", id: par?.fragment ?? "", cls: store.book?.media_active_class ?? undefined });
+        toPage({
+          type: "playing",
+          playing: media.playing,
+          cls: store.book?.media_playback_class ?? undefined,
+        });
+      } else if (data?.type === "click" && typeof data.id === "string") {
+        const par = media.overlay?.find((p) => p.fragment === data.id);
+        if (par) {
+          void media.seekToPar(par);
+          media.play();
+        }
+      }
+    };
+    window.addEventListener("message", onMessage);
+
+    void select(index);
+
     return () => {
-      unlisten.then((fn) => fn());
+      unlistenPage.then((fn) => fn());
+      window.removeEventListener("message", onMessage);
     };
   });
 
-  // Keep the highlighted chapter visible in the spine list.
+  // Keep the selected item visible in the list.
   $effect(() => {
-    void current;
+    void index;
     void spineOpen;
     spineList?.querySelector<HTMLElement>("button.active")?.scrollIntoView({ block: "nearest" });
   });
-
-  function go(i: number) {
-    if (i >= 0 && i < count) {
-      index = i;
-      load(i);
-    }
-  }
 </script>
 
-{#if !store.book}
-  <div class="empty">Open an EPUB from the File menu to read it.</div>
-{:else if count === 0}
-  <div class="empty">This book has no reading order (spine) to show.</div>
+{#if items.length === 0}
+  <div class="empty">Open an EPUB or an audio file from the File menu to read it.</div>
 {:else}
   <div class="reader">
     <section class="stage">
       <div class="toolbar">
         <div class="nav">
-          <button type="button" onclick={() => go(current - 1)} disabled={current === 0}>Previous</button>
-          <span class="position">{current + 1} of {count}</span>
-          <button type="button" onclick={() => go(current + 1)} disabled={current >= count - 1}>Next</button>
+          <button type="button" onclick={() => go(index - 1)} disabled={index === 0}>Previous</button>
+          <span class="position">{index + 1} of {count}</span>
+          <button type="button" onclick={() => go(index + 1)} disabled={index >= count - 1}>Next</button>
         </div>
         <button
           type="button"
@@ -112,10 +281,33 @@
         </button>
       </div>
 
-      {#if error}
-        <div class="empty error">{error}</div>
-      {:else if src}
-        <iframe title="Book preview: {baseName(spine[current])}" class="page" sandbox="" {src}></iframe>
+      <div class="main">
+        {#if error}
+          <div class="empty error">{error}</div>
+        {:else if current?.kind === "audio"}
+          <AudioStage fallbackTitle={current.label} />
+        {:else if src}
+          <iframe
+            bind:this={iframe}
+            title="Book preview: {current ? baseName(current.label) : ''}"
+            class="page"
+            sandbox={overlayPage ? "allow-scripts" : ""}
+            {src}
+          ></iframe>
+        {/if}
+      </div>
+
+      {#if sheetMode}
+        <AudioSheet
+          mode={sheetMode}
+          onCollapse={() => (sheetCollapsed = true)}
+          onExpand={openOwner}
+          onOpenOwner={openOwner}
+          onMiniPlay={() => {
+            openOwner();
+            media.play();
+          }}
+        />
       {/if}
     </section>
 
@@ -123,17 +315,22 @@
       <aside class="spine" aria-label="Reading order">
         <div class="spine-head">Spine</div>
         <ol bind:this={spineList}>
-          {#each spine as name, i (name)}
+          {#each items as item, i (item.id)}
             <li>
               <button
                 type="button"
-                class:active={i === current}
-                aria-current={i === current ? "true" : undefined}
-                title={name}
+                class:active={i === index}
+                aria-current={i === index ? "true" : undefined}
+                title={item.id}
                 onclick={() => go(i)}
               >
                 <span class="num">{i + 1}</span>
-                <span class="label">{baseName(name)}</span>
+                <span class="label">{item.label}</span>
+                {#if item.video}
+                  <span class="note" aria-label="Video">▶</span>
+                {:else if item.kind === "audio" || item.overlay}
+                  <span class="note" aria-label="Audio">♪</span>
+                {/if}
               </button>
             </li>
           {/each}
@@ -177,7 +374,6 @@
     border-bottom: 1px solid #3c3c3c;
   }
 
-  /* Navigation stays centred; the chapter-list toggle sits at the top right. */
   .nav {
     flex: 1;
     display: flex;
@@ -203,7 +399,7 @@
     border-color: transparent;
   }
 
-  .toggle.on {
+  .toolbar .toggle.on {
     color: #ffffff;
     border-color: #007acc;
     background: #2d2d30;
@@ -219,15 +415,17 @@
     stroke-linejoin: round;
   }
 
-  .toggle:focus-visible {
-    outline: 2px solid #007acc;
-    outline-offset: 1px;
-  }
-
   .position {
     min-width: 90px;
     text-align: center;
     color: #9d9d9d;
+  }
+
+  .main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
   }
 
   .page {
@@ -239,7 +437,7 @@
   }
 
   .spine {
-    width: 220px;
+    width: 240px;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -292,8 +490,14 @@
   }
 
   .label {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .note {
+    color: #4ec9b0;
   }
 </style>

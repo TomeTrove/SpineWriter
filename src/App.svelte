@@ -10,6 +10,8 @@
   import MetadataView from "./lib/views/MetadataView.svelte";
   import ReaderView from "./lib/views/ReaderView.svelte";
   import PlaceholderView from "./lib/views/PlaceholderView.svelte";
+  import { media } from "./lib/media.svelte";
+  import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
 
   // Runs an action and shows any failure in the status bar instead of throwing.
   async function run(action: () => Promise<unknown>) {
@@ -22,10 +24,17 @@
   }
 
   async function openWithDialog() {
-    if (!(await store.confirmDiscard())) return;
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const path = await open({ multiple: false, filters: [{ name: "EPUB", extensions: ["epub"] }] });
-    if (typeof path === "string") await store.open(path);
+    const path = await open({
+      multiple: false,
+      filters: [
+        { name: "Books, audio and video", extensions: ["epub", ...AUDIO_EXTENSION_LIST, ...VIDEO_EXTENSION_LIST] },
+        { name: "EPUB", extensions: ["epub"] },
+        { name: "Audio", extensions: AUDIO_EXTENSION_LIST },
+        { name: "Video", extensions: VIDEO_EXTENSION_LIST },
+      ],
+    });
+    if (typeof path === "string") await store.openAny(path);
   }
 
   // Menu items are defined in src-tauri/src/lib.rs and arrive here as "menu" events.
@@ -36,7 +45,7 @@
     else if (id === "open") run(openWithDialog);
     else if (id === "save") run(() => store.save());
     else if (id === "save_as") run(() => store.saveAs());
-    else if (id.startsWith(RECENT_PREFIX)) run(() => store.openRecent(id.slice(RECENT_PREFIX.length)));
+    else if (id.startsWith(RECENT_PREFIX)) run(() => store.openAny(id.slice(RECENT_PREFIX.length)));
   }
 
   onMount(() => {
@@ -56,7 +65,7 @@
     // Open a file passed on the command line (file association) right after first paint.
     run(async () => {
       const path = await api.initialPath();
-      if (path) await store.open(path);
+      if (path) await store.openAny(path);
     });
 
     return () => {
@@ -67,9 +76,12 @@
 
   // Window title shows the book name, with a dot when there are unsaved changes.
   $effect(() => {
+    // Book name (with a dot for unsaved edits), else the audio title, else the app name.
     const title = store.book
       ? `${store.hasDirty ? "• " : ""}${store.title} — SpineWriter`
-      : "SpineWriter";
+      : media.info
+        ? `${media.info.title} — SpineWriter`
+        : "SpineWriter";
     void getCurrentWindow().setTitle(title);
   });
 </script>

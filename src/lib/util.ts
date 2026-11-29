@@ -26,6 +26,53 @@ export function epubUrl(name: string): string {
   return `${base}/${path}`;
 }
 
+/**
+ * URL for the standalone audio file (`audio`) or its cover (`cover`), served by the
+ * `media://` protocol. Same origin scheme rule as `epubUrl`.
+ */
+export function mediaUrl(part: "audio" | "cover"): string {
+  const isWindows = navigator.userAgent.includes("Windows");
+  return isWindows ? `http://media.localhost/${part}` : `media://localhost/${part}`;
+}
+
+const AUDIO_EXTENSIONS = ["mp3", "wav", "m4a", "m4b", "aac", "ogg", "oga", "opus", "flac"];
+const VIDEO_EXTENSIONS = ["mp4", "m4v", "webm", "ogv", "mov"];
+
+function extensionOf(path: string): string {
+  return path.split(/[\\/]/).pop()?.split(".").pop()?.toLowerCase() ?? "";
+}
+
+export function isAudioPath(path: string): boolean {
+  return AUDIO_EXTENSIONS.includes(extensionOf(path));
+}
+
+export function isVideoPath(path: string): boolean {
+  return VIDEO_EXTENSIONS.includes(extensionOf(path));
+}
+
+/** Audio or video: anything the player can play. */
+export function isMediaPath(path: string): boolean {
+  return isAudioPath(path) || isVideoPath(path);
+}
+
+export function isEpubPath(path: string): boolean {
+  return path.toLowerCase().endsWith(".epub");
+}
+
+export const AUDIO_EXTENSION_LIST = AUDIO_EXTENSIONS;
+export const VIDEO_EXTENSION_LIST = VIDEO_EXTENSIONS;
+
+/** Seconds as m:ss, or h:mm:ss for an hour or more. */
+export function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
 export function baseName(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
