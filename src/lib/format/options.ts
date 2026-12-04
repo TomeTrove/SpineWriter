@@ -111,12 +111,46 @@ export interface Settings {
   newBook: NewBookDefaults;
   /** Scripts that drive Chrome: whether they may at all, and where Chrome is (empty to find it). */
   scripts: ScriptSettings;
+  /** How chapters look in the Reader. */
+  reader: ReaderSettings;
 }
 
 export interface ScriptSettings {
   allowChrome: boolean;
   chromePath: string;
 }
+
+/** Reader appearance. "book" (or 0 for line spacing, 100 for size) keeps the book's own look. */
+export const READER_THEMES = ["book", "light", "sepia", "dark"] as const;
+export const READER_FONTS = ["book", "serif", "sans", "mono"] as const;
+export const READER_WIDTHS = ["book", "narrow", "medium", "wide"] as const;
+export const READER_ALIGNS = ["book", "left", "justify"] as const;
+export const READER_MARGINS = ["book", "small", "medium", "large"] as const;
+export const READER_SPACINGS = [0, 1.2, 1.4, 1.6, 1.8, 2, 2.2, 2.4] as const;
+export const READER_SIZE = { min: 70, max: 250, step: 10, book: 100 } as const;
+
+export interface ReaderSettings {
+  theme: (typeof READER_THEMES)[number];
+  font: (typeof READER_FONTS)[number];
+  /** Percent of the book's own text size: 100 keeps it. */
+  textSize: number;
+  /** Line height: 0 keeps the book's own. */
+  lineSpacing: (typeof READER_SPACINGS)[number];
+  width: (typeof READER_WIDTHS)[number];
+  align: (typeof READER_ALIGNS)[number];
+  /** Space between the text and the edge of the page, left and right. */
+  margins: (typeof READER_MARGINS)[number];
+}
+
+export const DEFAULT_READER: ReaderSettings = {
+  theme: "book",
+  font: "book",
+  textSize: READER_SIZE.book,
+  lineSpacing: 0,
+  width: "book",
+  align: "book",
+  margins: "book",
+};
 
 export const DEFAULT_FORMAT: FormatOptions = {
   printWidth: 100,
@@ -213,6 +247,7 @@ export const DEFAULTS: Settings = {
   roles: DEFAULT_ROLES.map((r) => ({ ...r })),
   newBook: { ...DEFAULT_NEW_BOOK },
   scripts: { ...DEFAULT_SCRIPTS },
+  reader: { ...DEFAULT_READER },
 };
 
 /** A trimmed text value, or undefined when it is not text or is blank. */
@@ -317,6 +352,26 @@ function readScripts(raw: unknown): ScriptSettings {
   return out;
 }
 
+/** Reader appearance from a file: each value must be one of its choices, or it keeps the default. */
+function readReader(raw: unknown): ReaderSettings {
+  const out: ReaderSettings = { ...DEFAULT_READER };
+  if (typeof raw !== "object" || raw === null) return out;
+  const r = raw as Record<string, unknown>;
+  const pick = <T extends readonly unknown[]>(choices: T, value: unknown): T[number] | undefined =>
+    choices.includes(value) ? (value as T[number]) : undefined;
+  out.theme = pick(READER_THEMES, r.theme) ?? out.theme;
+  out.font = pick(READER_FONTS, r.font) ?? out.font;
+  out.width = pick(READER_WIDTHS, r.width) ?? out.width;
+  out.align = pick(READER_ALIGNS, r.align) ?? out.align;
+  out.margins = pick(READER_MARGINS, r.margins) ?? out.margins;
+  out.lineSpacing = pick(READER_SPACINGS, r.lineSpacing) ?? out.lineSpacing;
+  const size = r.textSize;
+  if (typeof size === "number" && Number.isInteger(size) && size >= READER_SIZE.min && size <= READER_SIZE.max) {
+    out.textSize = size;
+  }
+  return out;
+}
+
 function readNewBook(raw: unknown): NewBookDefaults {
   const out: NewBookDefaults = { ...DEFAULT_NEW_BOOK };
   if (typeof raw !== "object" || raw === null) return out;
@@ -390,6 +445,7 @@ export function fromJson(parsed: unknown): Settings {
     roles: readRoles(root.roles),
     newBook: readNewBook(root.newBook),
     scripts: readScripts(root.scripts),
+    reader: readReader(root.reader),
   };
 }
 

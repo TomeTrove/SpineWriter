@@ -9,6 +9,9 @@
   import { baseName, epubUrl, isVideoPath } from "../util";
   import AudioStage from "./AudioStage.svelte";
   import AudioSheet from "./AudioSheet.svelte";
+  import { settings } from "../settings.svelte";
+  import { appearanceCss } from "../reader/appearance.ts";
+  import ReaderAppearance from "../reader/ReaderAppearance.svelte";
 
   /** One entry in the reader: a text page, or an audio item (from the EPUB or a file). */
   interface Item {
@@ -70,6 +73,8 @@
   const count = $derived(items.length);
 
   let spineOpen = $state(true);
+  /** The Aa popover with the reading appearance controls. */
+  let aaOpen = $state(false);
   let spineList: HTMLElement | undefined = $state();
   // The book's table of contents (empty when it has none, or it could not be read).
   let toc = $state<TocEntry[]>([]);
@@ -105,11 +110,18 @@
     return item?.entry ? store.archiveName(item.entry) : null;
   }
 
+  /** The page address. The reading appearance travels in it, so the first paint already has it. */
   function pageUrl(item: Item): string {
-    const overlay = item.overlay ? "&overlay=1" : "";
+    const css = appearanceCss(settings.current.reader);
+    const appearance = css ? `&ra=${encodeURIComponent(css)}` : "";
     const hash = anchor ? `#${anchor}` : "";
-    return `${epubUrl(item.entry ?? "")}?n=${++loadId}${overlay}${hash}`;
+    return `${epubUrl(item.entry ?? "")}?n=${++loadId}${appearance}${hash}`;
   }
+
+  // Changes to the appearance reach the open chapter at once, without reloading it.
+  $effect(() => {
+    toPage({ type: "appearance", css: appearanceCss(settings.current.reader) });
+  });
 
   /** Sends a message to the read-aloud script in the page frame. */
   function toPage(message: Record<string, unknown>): void {
@@ -310,7 +322,8 @@
       if (!iframe || event.source !== iframe.contentWindow) return;
       const data = event.data as { type?: string; id?: string } | null;
       if (data?.type === "ready") {
-        // The page loaded: re-apply the highlight and the playing state.
+        // The page loaded: re-apply the appearance, the highlight and the playing state.
+        toPage({ type: "appearance", css: appearanceCss(settings.current.reader) });
         const par = media.currentPar;
         toPage({ type: "active", id: par?.fragment ?? "", cls: store.book?.media_active_class ?? undefined });
         toPage({
@@ -346,6 +359,16 @@
   });
 </script>
 
+<svelte:window
+  onclick={(e) => {
+    // A click on the Aa control or inside its popover is handled there; any other click closes it.
+    if (!(e.target instanceof Element && e.target.closest(".appearance"))) aaOpen = false;
+  }}
+  onkeydown={(e) => {
+    if (e.key === "Escape") aaOpen = false;
+  }}
+/>
+
 {#if items.length === 0}
   <div class="empty">Open an EPUB or an audio file from the File menu to read it.</div>
 {:else}
@@ -356,6 +379,22 @@
           <button type="button" onclick={() => go(index - 1)} disabled={index === 0}>Previous</button>
           <span class="position">{index + 1} of {count}</span>
           <button type="button" onclick={() => go(index + 1)} disabled={index >= count - 1}>Next</button>
+        </div>
+        <div class="appearance">
+          <button
+            type="button"
+            class="aa"
+            class:on={aaOpen}
+            aria-label="Reading appearance"
+            aria-expanded={aaOpen}
+            title="Reading appearance"
+            onclick={() => (aaOpen = !aaOpen)}>Aa</button
+          >
+          {#if aaOpen}
+            <div class="popover" role="dialog" aria-label="Reading appearance">
+              <ReaderAppearance />
+            </div>
+          {/if}
         </div>
         <button
           type="button"
@@ -383,7 +422,7 @@
             bind:this={iframe}
             title="Book preview: {current ? baseName(current.label) : ''}"
             class="page"
-            sandbox={overlayPage ? "allow-scripts" : ""}
+            sandbox="allow-scripts"
             {src}
           ></iframe>
         {/if}
@@ -552,6 +591,42 @@
     color: #ffffff;
     border-color: #007acc;
     background: #2d2d30;
+  }
+
+  .appearance {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .toolbar .aa {
+    min-width: 30px;
+    height: 26px;
+    padding: 0 6px;
+    color: #9d9d9d;
+    background: transparent;
+    border-color: transparent;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .toolbar .aa.on {
+    color: #ffffff;
+    border-color: #007acc;
+    background: #2d2d30;
+  }
+
+  .popover {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 30;
+    width: 280px;
+    padding: 12px;
+    box-sizing: border-box;
+    background: #252526;
+    border: 1px solid #454545;
+    border-radius: 4px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
   }
 
   .toolbar .toggle svg {

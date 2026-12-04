@@ -3,10 +3,12 @@
   import FormattingSettings from "./settings/FormattingSettings.svelte";
   import GeneralSettings from "./settings/GeneralSettings.svelte";
   import MetadataSettings from "./settings/MetadataSettings.svelte";
+  import ReaderSettings from "./settings/ReaderSettings.svelte";
 
   const PAGES: { id: SettingsPage; label: string }[] = [
     { id: "general", label: "General" },
     { id: "formatting", label: "Formatting" },
+    { id: "reader", label: "Reader" },
     { id: "metadata", label: "Metadata" },
   ];
 </script>
@@ -26,6 +28,8 @@
   <div class="page">
     {#if ui.settingsPage === "formatting"}
       <FormattingSettings />
+    {:else if ui.settingsPage === "reader"}
+      <ReaderSettings />
     {:else if ui.settingsPage === "metadata"}
       <MetadataSettings />
     {:else}

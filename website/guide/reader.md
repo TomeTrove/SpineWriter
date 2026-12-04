@@ -19,6 +19,14 @@ If the book has no table of contents, the Contents view says so and shows the re
 - Click a link inside a page and the list highlight and page number follow it.
 - Use the icon at the top right to hide or show the list.
 
+## Appearance
+
+Click **Aa** at the top right to change how chapters look: the theme (Light, Sepia or Dark), the font, the text size, the line spacing, the page width and the alignment. Changes apply to the open page at once, and the page keeps its place.
+
+Each control has a **Book default** choice, which keeps the book's own styling. **Reset to book defaults** puts every control back to it. The same controls are in **Settings > Reader**, with a preview.
+
+These settings are saved in `settings.json` and apply to every book. A theme changes the text and background colours of the whole chapter, so a book's own coloured boxes take the theme colours while a theme is on.
+
 ## Audio and video
 
 Audio and video inside the book, and audio or video opened with **File > Open**, appear in the Reader as items. Audio plays in a bottom sheet with playback controls and the book's chapters, where it has them (m4a and m4b chapters). SpineWriter remembers where you stopped.

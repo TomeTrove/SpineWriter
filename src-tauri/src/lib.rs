@@ -103,10 +103,6 @@ fn read_working(app: &AppHandle, name: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Content-Security-Policy for chapters shown in the reader iframe: no scripts,
-/// and resources may only come from the book itself.
-const READER_CSP: &str = "script-src 'none'; object-src 'none'; default-src epub: http://epub.localhost data:; style-src epub: http://epub.localhost 'unsafe-inline'";
-
 fn set_path(state: &BookState, path: PathBuf) -> Result<(), String> {
     *state.0.lock().map_err(|e| e.to_string())? = Some(path);
     Ok(())
@@ -246,7 +242,7 @@ fn serve_epub(
     app: &AppHandle,
     uri_path: &str,
     range_header: Option<&str>,
-    wants_overlay: bool,
+    appearance: Option<String>,
 ) -> tauri::http::Response<Vec<u8>> {
     let name = epub::percent_decode(uri_path)
         .trim_start_matches('/')
@@ -276,27 +272,31 @@ fn serve_epub(
     };
 
     let mime = epub::mime_for(&name);
-    let mut csp = READER_CSP.to_string();
+    let mut csp = None;
     if mime == "application/xhtml+xml" {
         // Tell the reader which chapter is now showing, so the spine highlight follows
         // link clicks. Only chapters emit; styles, images and fonts do not.
         let _ = app.emit("reader-page", name.clone());
-        if wants_overlay {
-            // Read-aloud chapters get the highlight script. The nonce is fresh per response,
-            // so the book's own scripts (which have no nonce) still cannot run.
-            let nonce = uuid::Uuid::new_v4().simple().to_string();
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            bytes = reader_script::inject(&text, &nonce).into_bytes();
-            csp = reader_script::overlay_csp(&nonce);
-        }
+        // Every chapter gets the reader's page script, which applies the appearance and highlights
+        // read-aloud sentences. The nonce is fresh per response, so the book's own scripts (which
+        // have no nonce) still cannot run.
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = reader_script::inject(&text, &nonce);
+        let text = match appearance.as_deref() {
+            Some(css) => reader_script::inject_style(&text, css),
+            None => text,
+        };
+        bytes = text.into_bytes();
+        csp = Some(reader_script::page_csp(&nonce));
     }
     let mut builder = tauri::http::Response::builder()
         .status(200)
         .header("Content-Type", mime)
         .header("Cache-Control", "no-store")
         .header("Access-Control-Allow-Origin", "*");
-    if mime == "application/xhtml+xml" {
-        builder = builder.header("Content-Security-Policy", csp);
+    if let Some(policy) = csp {
+        builder = builder.header("Content-Security-Policy", policy);
     }
     builder.body(bytes).unwrap_or_else(|_| error_response())
 }
@@ -708,13 +708,15 @@ pub fn run() {
                 .get("range")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let wants_overlay = request
+            // The reader's appearance CSS, when the page address carries it (`ra=`, percent-encoded).
+            let appearance = request
                 .uri()
                 .query()
-                .is_some_and(|q| q.split('&').any(|p| p == "overlay=1"));
+                .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("ra=")))
+                .map(epub::percent_decode);
             tauri::async_runtime::spawn(async move {
                 let response = tauri::async_runtime::spawn_blocking(move || {
-                    serve_epub(&app, &path, range.as_deref(), wants_overlay)
+                    serve_epub(&app, &path, range.as_deref(), appearance)
                 })
                 .await
                 .unwrap_or_else(|_| error_response());
