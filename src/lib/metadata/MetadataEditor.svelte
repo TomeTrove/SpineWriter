@@ -7,6 +7,11 @@
   import LinkList from "./LinkList.svelte";
   import { readBookMetadata } from "./load";
   import { coverImage } from "./cover.svelte";
+  import MetadataLookup from "./MetadataLookup.svelte";
+  import { freeCoverName } from "./lookup";
+
+  /** Whether the Find online dialog is open. */
+  let lookupOpen = $state(false);
 
   let meta = $state<Metadata | null>(null);
   /** Authors and contributors as one list, each with a role. Split back into the fields on save. */
@@ -59,6 +64,33 @@
       filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "gif", "webp", "svg"] }],
     });
     if (typeof picked === "string") await store.setCover(picked);
+  }
+
+  /**
+   * Applies what the user ticked in Find online: the fields go through the same save as any form edit,
+   * and a ticked cover is kept in the book's images and made the cover.
+   */
+  async function applyFound(found: {
+    metadata: Metadata;
+    cover: { bytes: Uint8Array; ext: "jpg" | "png" | "gif" | "webp" } | null;
+  }): Promise<void> {
+    lookupOpen = false;
+    if (!meta) return;
+    meta = found.metadata;
+    people = peopleFrom(meta);
+    await commit();
+    if (found.cover) {
+      try {
+        const name = freeCoverName(
+          store.entries.map((entry) => entry.name),
+          found.cover.ext,
+        );
+        const kept = await api.stashCover(name, found.cover.bytes);
+        await store.setCover(kept);
+      } catch (e) {
+        error = String(e);
+      }
+    }
   }
 
   async function removeCover() {
@@ -150,6 +182,9 @@
       </div>
       <div class="cover-actions">
         <button type="button" onclick={chooseCover}>{cover ? "Change cover…" : "Add cover…"}</button>
+        <button type="button" onclick={() => (lookupOpen = true)} title="Search Open Library and Google Books for this book">
+          Find online…
+        </button>
         {#if cover}
           <button type="button" onclick={removeCover}>Remove cover</button>
         {/if}
@@ -290,6 +325,14 @@
       <p class="error" role="alert">{error}</p>
     {/if}
   </form>
+  {#if lookupOpen && meta}
+    <MetadataLookup
+      current={$state.snapshot(meta)}
+      hasCover={cover !== null}
+      onApply={applyFound}
+      onClose={() => (lookupOpen = false)}
+    />
+  {/if}
   </div>
 {:else if error}
   <div class="empty error">{error}</div>

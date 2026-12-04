@@ -94,6 +94,28 @@ export interface Metadata {
   sources: string[];
 }
 
+/** A book found online (see lookup.rs). `source` names the service it came from. */
+export interface FoundBook {
+  source: string;
+  id: string;
+  title: string;
+  authors: string[];
+  publisher: string;
+  date: string;
+  language: string;
+  description: string;
+  subjects: string[];
+  isbn: string;
+  link: string;
+  cover_url: string;
+}
+
+export interface LookupResult {
+  matches: FoundBook[];
+  /** Why a source gave no results, for example when it is busy. */
+  notes: string[];
+}
+
 /** Where a file of the saved book gets its bytes from (see `Source` in epub.rs). */
 export type LayoutSource = { kind: "archive"; name: string } | { kind: "text" } | { kind: "disk"; path: string };
 
@@ -251,6 +273,19 @@ export const api = {
   /** Keeps a script's image bytes in the app until the run is applied. Resolves with where they are kept. */
   stashFile: (name: string, bytes: Uint8Array) =>
     invoke<string>("stash_script_file", bytes, { headers: { "x-file-name": name } }),
+
+  /** Keeps a cover found online under its own file name. Resolves with where it is kept. */
+  stashCover: (name: string, bytes: Uint8Array) =>
+    invoke<string>("stash_cover", bytes, { headers: { "x-file-name": name } }),
+
+  /** Searches Open Library and Google Books. Sources that fail are named in `notes`. */
+  searchBooks: (query: string) => invoke<LookupResult>("search_books", { query }),
+
+  /** Fills in a found book's description where the search does not give it. */
+  lookupDetails: (book: FoundBook) => invoke<FoundBook>("lookup_details", { book }),
+
+  /** The bytes of a cover image from one of the lookup's image hosts. */
+  fetchCover: async (url: string) => new Uint8Array(await invoke<ArrayBuffer>("fetch_cover", { url })),
 
   /** Attaches to a Chrome already running with --remote-debugging-port on this port. */
   chromeConnect: (port: number) => invoke<number>("chrome_connect", { port }),

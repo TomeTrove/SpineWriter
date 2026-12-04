@@ -2,6 +2,7 @@ mod chrome;
 mod epub;
 mod external;
 mod identifiers;
+mod lookup;
 mod people;
 mod media;
 mod range;
@@ -792,7 +793,11 @@ pub fn run() {
             chrome::chrome_close_page,
             chrome::chrome_close,
             chrome::chrome_open,
-            stash::stash_script_file
+            stash::stash_script_file,
+            stash::stash_cover,
+            lookup::search_books,
+            lookup::lookup_details,
+            lookup::fetch_cover
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

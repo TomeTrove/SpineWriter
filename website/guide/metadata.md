@@ -19,6 +19,16 @@ The details page shows the cover, the authors and other contributors (grouped by
 
 Empty rows are dropped when the book is saved. Each row of Web links and Source has an **Open** button that opens the address in your default browser. It is enabled only for addresses starting with `https://` or `http://`.
 
+## Find a book online
+
+**Find online…** (beside the cover buttons on the Edit page) searches Open Library and Google Books for the book. It starts with the ISBN if the book has one, otherwise the title and first author. You can change the search text.
+
+Only the search text is sent, to those two services. Nothing else from the book leaves your computer, and nothing is sent until you press Search.
+
+Choosing a result compares it with the book. Each field the book is missing is ticked, so one click fills the gaps. A field that already has a different value starts unticked, so nothing is overwritten unless you tick it. Subjects and the web link are only added to. The cover is shown beside the book's own cover, and is used only when its row is ticked.
+
+**Apply selected** writes the ticked fields as ordinary edits, so **Undo** and **Save** work as usual. If one of the services does not answer, its name and the reason are shown above the results, and the other service's results still appear. Google Books sometimes limits how often it can be asked; try again in a minute.
+
 ## Subjects
 
 Each subject row has three parts:

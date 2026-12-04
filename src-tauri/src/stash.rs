@@ -61,6 +61,31 @@ pub fn stash_script_file(request: tauri::ipc::Request<'_>, app: AppHandle) -> Re
     Ok(path.display().to_string())
 }
 
+/// Stores a cover image found online under the file name it is given (so it can become the book's
+/// `images/cover-online.jpg`). Each one gets a folder of its own in the cache, cleared with the rest.
+#[tauri::command]
+pub fn stash_cover(request: tauri::ipc::Request<'_>, app: AppHandle) -> Result<String, String> {
+    let name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("The file name is missing.")?
+        .to_string();
+    check_file_name(&name)?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes,
+        _ => return Err("The file's bytes were not sent as raw data.".into()),
+    };
+    if bytes.len() > MAX_BYTES {
+        return Err(format!("{name} is larger than 30 MB."));
+    }
+    let dir = stash_dir(&app)?.join(uuid::Uuid::new_v4().simple().to_string());
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(&name);
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// Removes every stashed file. Called at startup and on exit, so nothing is left behind.
 pub fn clear(app: &AppHandle) {
     if let Ok(dir) = stash_dir(app) {
