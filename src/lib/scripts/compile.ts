@@ -1,28 +1,39 @@
 import { transform } from "sucrase";
 import { LIBRARIES } from "./libs";
+import { importOrder, isLocalSpecifier, resolveImport, stripComments } from "./modules";
 
 const blobUrls: string[] = [];
 
-/**
- * Turns a TypeScript script into an ES module. Types are removed by sucrase, and each
- * import specifier is replaced with a blob: URL of a shim for an allowed library.
- * Any other import fails here, with a message that says what to use instead.
- */
-export function compileScript(source: string, fileName: string): string {
-  const { code } = transform(source, { transforms: ["typescript"], filePath: fileName });
-  return code.replace(
-    /(\bfrom\s+|\bimport\s*\(?\s*)(["'])([^"'\r\n]+)\2/g,
-    (_match, prefix: string, quote: string, specifier: string) =>
-      `${prefix}${quote}${shimUrl(specifier)}${quote}`,
-  );
-}
+// Each import specifier in compiled code: `from "x"`, `import "x"` and `import("x")`.
+const IMPORT_PATTERN = /(\bfrom\s+|\bimport\s*\(?\s*)(["'])([^"'\r\n]+)\2/g;
 
-/** Imports a compiled script module and returns its namespace. */
-export async function loadModule(code: string): Promise<{ default?: unknown }> {
-  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
-  blobUrls.push(url);
+/**
+ * Loads a script and the local modules it imports (see modules.ts). Each file's types are removed
+ * by sucrase, and each import is replaced with the blob: URL of the module it names: a local module
+ * already built (dependencies come first), or a shim for an allowed library. Any other import fails
+ * here, with a message that says what to use instead.
+ */
+export async function loadProgram(
+  entry: string,
+  modules: Record<string, string>,
+): Promise<{ default?: unknown }> {
+  const urls = new Map<string, string>();
   try {
-    return await import(/* @vite-ignore */ url);
+    for (const path of importOrder(entry, modules)) {
+      // Comments go first, so an import written in a comment is neither loaded nor rewritten.
+      const { code } = transform(stripComments(modules[path]), { transforms: ["typescript"], filePath: path });
+      const linked = code.replace(IMPORT_PATTERN, (_match, prefix: string, quote: string, specifier: string) => {
+        const target = isLocalSpecifier(specifier)
+          ? urls.get(resolveImport(path, specifier))
+          : shimUrl(specifier);
+        if (target === undefined) throw new Error(`Cannot import "${specifier}" in ${path}.`);
+        return `${prefix}${quote}${target}${quote}`;
+      });
+      const url = URL.createObjectURL(new Blob([linked], { type: "text/javascript" }));
+      blobUrls.push(url);
+      urls.set(path, url);
+    }
+    return await import(/* @vite-ignore */ urls.get(entry) ?? "");
   } finally {
     releaseBlobUrls();
   }
@@ -40,10 +51,9 @@ function shimUrl(specifier: string): string {
   if (cached) return cached;
   const lib = LIBRARIES[specifier];
   if (!lib) {
-    const hint = specifier.startsWith(".")
-      ? "Relative imports are not supported; put the code in the script itself."
-      : `Scripts can import "epub-scripter", "cheerio" and "yaml". To write files, use ctx.exportFile(name, text).`;
-    throw new Error(`Cannot import "${specifier}" in a script. ${hint}`);
+    throw new Error(
+      `Cannot import "${specifier}" in a script. Scripts can import "epub-scripter", "cheerio" and "yaml", and files in the scripts folder with "./", "../" or "@/". To write files, use ctx.exportFile(name, text).`,
+    );
   }
   const url = URL.createObjectURL(new Blob([shimSource(specifier, lib)], { type: "text/javascript" }));
   blobUrls.push(url);

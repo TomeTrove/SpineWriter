@@ -252,6 +252,15 @@ class Store {
     this.closeTabs(new Set([name]));
   }
 
+  /**
+   * Adds an image a script made. Its bytes are kept by the app (at `stashedPath`) and copied into the
+   * book on save. Its package entry was written by the script, so the manifest is not touched here.
+   */
+  addStashedFile(name: string, stashedPath: string): void {
+    this.files = { ...this.ensureFiles(), [name]: { kind: "disk" as const, path: stashedPath } };
+    this.revision++;
+  }
+
   /** Asks which folder of the book to put an external file in (from the folders that exist), then adds it. */
   async addExternalWithPrompt(name: string): Promise<boolean> {
     if (!this.book || !this.extStates.has(name)) return false;
@@ -685,7 +694,11 @@ class Store {
   }
 
   /** Creates a text file (for example a chapter), adds it to the manifest, and opens it for editing. */
-  async createText(path: string, text: string, spine: boolean): Promise<boolean> {
+  /**
+   * Adds a new text file to the book. `manifest` is false when the caller has already written the
+   * package entries for it (as a script's addChapter does).
+   */
+  async createText(path: string, text: string, spine: boolean, manifest = true): Promise<boolean> {
     if (!this.canChange()) return false;
     const checked = validatePath(path);
     if (!checked.ok) return this.fail(checked.error);
@@ -696,7 +709,7 @@ class Store {
     this.files = next;
     const cm = await import("./cm");
     this.edited(name, await cm.makeState(kindFor(name), text, (s) => this.edited(name, s), false));
-    await this.addToManifest(name, spine);
+    if (manifest) await this.addToManifest(name, spine);
     this.openFile(name);
     this.revision++;
     return true;
@@ -851,11 +864,12 @@ class Store {
    * Saves on a background thread (in Rust). A progress toast shows the work and offers
    * Cancel; the window stays usable meanwhile. The outcome is reported as a toast.
    */
-  private async commit(dest: string | null): Promise<void> {
-    if (!this.book) return;
+  /** Resolves true when the file was written. */
+  private async commit(dest: string | null): Promise<boolean> {
+    if (!this.book) return false;
     if (this.saving) {
       notify.info("A save is already in progress.");
-      return;
+      return false;
     }
 
     // Snapshot the states being saved so edits made during the save are not lost.
@@ -894,6 +908,7 @@ class Store {
         this.refreshSpine();
         this.revision++;
         progress.succeed(dest ? `Saved as ${baseName(dest)}` : `Saved ${name}`);
+        return true;
       } else if (outcome.status === "cancelled") {
         progress.close();
         notify.info("Save cancelled. The file was not changed.");
@@ -907,6 +922,17 @@ class Store {
       this.saveDone = null;
       finish();
     }
+    return false;
+  }
+
+  /**
+   * Saves the open book to its own file, for a script's ctx.save(). Unlike save(), it saves the book even
+   * when an external file tab is active. Rejects when the save fails or is cancelled, so the script can see it.
+   */
+  async saveBook(): Promise<void> {
+    if (!this.book) throw new Error("No book is open to save.");
+    if (this.saving) throw new Error("A save is already in progress.");
+    if (!(await this.commit(null))) throw new Error("The save did not finish.");
   }
 
   /** Resolves once any running save has finished (used before quitting). */

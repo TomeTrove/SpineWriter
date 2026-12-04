@@ -1,11 +1,12 @@
 <script lang="ts">
   import { store } from "../state.svelte";
   import { api, type Metadata } from "../api";
-  import { coverPath } from "../files/opf";
   import { formatText } from "../format/format.ts";
   import { settings } from "../settings.svelte";
-  import { mimeFor } from "../util";
-  import SubjectInput from "../metadata/SubjectInput.svelte";
+  import SubjectInput from "./SubjectInput.svelte";
+  import LinkList from "./LinkList.svelte";
+  import { readBookMetadata } from "./load";
+  import { coverImage } from "./cover.svelte";
 
   let meta = $state<Metadata | null>(null);
   /** Authors and contributors as one list, each with a role. Split back into the fields on save. */
@@ -23,33 +24,8 @@
   let error = $state<string | null>(null);
   /** The book's cover: the path of its image in the working book. */
   let cover = $state<{ path: string } | null>(null);
-  /** Object URL of the cover image, saved or not (the window's CSP only allows blob: images). */
-  let coverUrl = $state<string | null>(null);
-
-  // Re-reads the image when the cover changes. externalVersion bumps when the cover is set or
-  // removed (it goes through setText), so typing elsewhere does not reload the image.
-  $effect(() => {
-    const path = cover?.path ?? null;
-    void store.externalVersion;
-    if (!path) {
-      coverUrl = null;
-      return;
-    }
-    let cancelled = false;
-    let objectUrl: string | null = null;
-    store
-      .readBytes(path)
-      .then((bytes) => {
-        if (cancelled) return;
-        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeFor(path) }));
-        coverUrl = objectUrl;
-      })
-      .catch(() => (coverUrl = null));
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  });
+  /** The cover as an image URL, saved or not (the window's CSP only allows blob: images). */
+  const coverUrl = coverImage(() => cover?.path ?? null);
   // True while this view writes the OPF, so the form isn't reloaded over the user's input.
   let writing = false;
 
@@ -66,12 +42,10 @@
 
   async function load(opfPath: string) {
     try {
-      const opf = await store.currentText(opfPath);
-      const parsed = await api.parseMetadata(opf);
-      meta = parsed;
-      people = peopleFrom(parsed);
-      const path = coverPath(opf, opfPath);
-      cover = path === undefined ? null : { path };
+      const loaded = await readBookMetadata(opfPath);
+      meta = loaded.meta;
+      people = peopleFrom(loaded.meta);
+      cover = loaded.coverPath === null ? null : { path: loaded.coverPath };
       error = null;
     } catch (e) {
       error = String(e);
@@ -164,12 +138,10 @@
 {:else if meta}
   <div class="scroller">
   <form class="form" onsubmit={(e) => e.preventDefault()}>
-    <h2>Metadata</h2>
-
     <section class="cover">
       <div class="frame">
-        {#if coverUrl}
-          <img src={coverUrl} alt="Cover" />
+        {#if coverUrl.url}
+          <img src={coverUrl.url} alt="Cover" />
         {:else if cover}
           <span>Cover image not found.</span>
         {:else}
@@ -290,6 +262,20 @@
       <input type="text" bind:value={meta.rights} onchange={commit} />
     </label>
 
+    <LinkList
+      bind:list={meta.links}
+      legend="Web links"
+      addLabel="Add link"
+      onCommit={commit}
+    />
+
+    <LinkList
+      bind:list={meta.sources}
+      legend="Source"
+      addLabel="Add source"
+      onCommit={commit}
+    />
+
     <label>
       <span>ISBN</span>
       <input type="text" bind:value={meta.isbn} onchange={commit} placeholder="978-0-306-40615-7" />
@@ -336,12 +322,6 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-  }
-
-  h2 {
-    margin: 0 0 4px;
-    font-size: 16px;
-    font-weight: 600;
   }
 
   label,

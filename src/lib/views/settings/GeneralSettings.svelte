@@ -59,6 +59,34 @@
     <div class="actions">
       <button type="button" onclick={chooseFolder}>Choose folder…</button>
     </div>
+    <div class="chrome">
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={settings.current.scripts.allowChrome}
+          onchange={(e) => {
+            const on = (e.currentTarget as HTMLInputElement).checked;
+            settings.update((d) => (d.scripts.allowChrome = on));
+          }}
+        />
+        Allow scripts to control Chrome
+      </label>
+      <p class="hint">
+        Scripts can open web pages in Chrome, for example to scrape them. Each run asks before it first uses
+        Chrome. Chrome that a script starts is closed when the run ends.
+      </p>
+      <label class="field">
+        <span>Chrome location (leave blank to find it)</span>
+        <input
+          type="text"
+          value={settings.current.scripts.chromePath}
+          onchange={(e) => {
+            const path = (e.currentTarget as HTMLInputElement).value;
+            settings.update((d) => (d.scripts.chromePath = path));
+          }}
+        />
+      </label>
+    </div>
     {#if error}
       <p class="error" role="alert">{error}</p>
     {/if}
@@ -134,6 +162,35 @@
 
   .actions {
     margin-top: 10px;
+  }
+
+  .chrome {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 14px;
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .chrome .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+
+  .chrome input[type="text"] {
+    font: inherit;
+    color: #d4d4d4;
+    background: #3c3c3c;
+    border: 1px solid #3c3c3c;
+    border-radius: 3px;
+    padding: 6px 8px;
   }
 
   .error {

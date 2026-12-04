@@ -1,3 +1,4 @@
+mod chrome;
 mod epub;
 mod external;
 mod identifiers;
@@ -9,6 +10,7 @@ mod recent;
 mod scripts;
 mod settings;
 mod smil;
+mod stash;
 mod subjects;
 mod unpack;
 
@@ -675,10 +677,12 @@ pub fn run() {
         .manage(BookState::default())
         .manage(Overlay::default())
         .manage(external::ExternalFiles::default())
+        .manage(chrome::ChromeState::default())
         .manage(EntryCache::default())
         .manage(MediaState::default())
         .manage(SaveJob::default())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("media", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             let path = request.uri().path().to_string();
@@ -769,19 +773,32 @@ pub fn run() {
             scripts::set_scripts_dir,
             scripts::list_scripts,
             scripts::read_script,
+            scripts::write_script,
+            scripts::new_package,
+            scripts::delete_script,
             scripts::new_script,
             scripts::export_file,
             settings::read_settings,
             settings::write_settings,
             settings::settings_path,
             external::open_external,
-            external::write_external
+            external::write_external,
+            chrome::chrome_launch,
+            chrome::chrome_connect,
+            chrome::chrome_new_page,
+            chrome::chrome_send,
+            chrome::chrome_close_page,
+            chrome::chrome_close,
+            chrome::chrome_open,
+            stash::stash_script_file
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<UnpackCache>().clear();
+                chrome::shutdown(&app.state::<chrome::ChromeState>());
+                stash::clear(app);
             }
         });
 }

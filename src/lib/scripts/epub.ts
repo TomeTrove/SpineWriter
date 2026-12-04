@@ -3,6 +3,7 @@
 import * as cheerio from "cheerio/slim";
 import type { CheerioAPI } from "cheerio/slim";
 import { parseNavDocument, parseNcx, type TocEntry } from "../reader/toc.ts";
+import { manifestId, relativeHref } from "../files/paths.ts";
 export type { TocEntry } from "../reader/toc.ts";
 
 // Chapters are written back with explicit closing tags (<h2></h2>, not <h2/>).
@@ -14,8 +15,27 @@ const WORD_CHAR = "\\p{L}\\p{N}_";
 export interface Host {
   readText(path: string): Promise<string>;
   readBinary(path: string): Promise<Uint8Array>;
+  /** Keeps a file's bytes in the app until the run's changes are applied. Resolves with where they are kept. */
+  stash(bytes: Uint8Array, name: string): Promise<string>;
   log(message: string): void;
   progress(fraction: number, message?: string): void;
+}
+
+const escapeXml = (text: string): string =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+/** The media type of an image file, from its extension. Undefined for anything that is not an image. */
+function imageMediaType(path: string): string | undefined {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  const types: Record<string, string> = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    gif: "image/gif",
+    webp: "image/webp",
+    svg: "image/svg+xml",
+  };
+  return types[ext];
 }
 
 export interface Layout {
@@ -67,10 +87,13 @@ export class Chapter {
   /** Serialized state right after dom() loaded it; a change is any difference from this. */
   private baseline: string | undefined;
 
-  constructor(
-    readonly item: ManifestItem,
-    private readonly epub: Epub,
-  ) {}
+  readonly item: ManifestItem;
+  private readonly epub: Epub;
+
+  constructor(item: ManifestItem, epub: Epub) {
+    this.item = item;
+    this.epub = epub;
+  }
 
   get id(): string {
     return this.item.id;
@@ -143,6 +166,11 @@ export class Chapter {
     const xml = this.doc.xml();
     return xml === this.baseline ? undefined : xml;
   }
+
+  /** @internal Makes the current text the baseline, so only later edits count as changes. */
+  rebase(): void {
+    if (this.doc) this.baseline = this.doc.xml();
+  }
 }
 
 /** An EPUB as seen by a script. Edits are collected and returned by changes(). */
@@ -154,13 +182,17 @@ export class Epub {
   private spineIds: string[] = [];
   private chapterCache = new Map<string, Chapter>();
   private written = new Map<string, string>();
+  /** Images added with addImage: book path to where the bytes are kept by the app. */
+  private binary = new Map<string, string>();
+  /** Chapters added with a title, to be listed in the book's table of contents when changes() runs. */
+  private tocAdds: { path: string; title: string }[] = [];
   private readonly entryNames: Set<string>;
+  private readonly host: Host;
+  private readonly opfPath: string;
 
-  private constructor(
-    private readonly host: Host,
-    private readonly opfPath: string,
-    entries: string[],
-  ) {
+  private constructor(host: Host, opfPath: string, entries: string[]) {
+    this.host = host;
+    this.opfPath = opfPath;
     this.entryNames = new Set(entries.map(normalizePath));
   }
 
@@ -412,8 +444,91 @@ export class Epub {
     this.written.set(p, text);
   }
 
+  /**
+   * Adds a new chapter at the end of the reading order: its file, its manifest entry and its spine
+   * entry. `path` is where it goes in the book (for example "text/new.xhtml"). Throws when the book
+   * already has a file at that path.
+   */
+  addChapter(path: string, xhtml: string, title?: string): void {
+    const p = normalizePath(path);
+    if (this.entryNames.has(p) || this.written.has(p)) {
+      throw new Error(`${p} is already in the book.`);
+    }
+    const id = manifestId(p, new Set(this.manifestItems.map((item) => item.id)));
+    const href = relativeHref(dirOf(this.opfPath), p);
+    this.writeText(p, xhtml);
+    this.opf("manifest").append(`<item id="${id}" href="${href}" media-type="application/xhtml+xml"/>`);
+    this.opf("spine").append(`<itemref idref="${id}"/>`);
+    this.opfDirty = true;
+    this.manifestItems.push({ id, href, path: p, mediaType: "application/xhtml+xml", properties: [] });
+    this.spineIds.push(id);
+    if (title !== undefined && title.trim() !== "") this.tocAdds.push({ path: p, title: title.trim() });
+  }
+
+  /**
+   * Adds an image to the book: a comic page, or a cover (`cover: true`). The bytes go to the app as
+   * they are added, so a long run does not hold every image in memory; they are copied into the book
+   * when the changes are saved.
+   */
+  async addImage(path: string, bytes: Uint8Array, options: { cover?: boolean } = {}): Promise<void> {
+    const p = normalizePath(path);
+    if (this.entryNames.has(p) || this.written.has(p) || this.binary.has(p)) {
+      throw new Error(`${p} is already in the book.`);
+    }
+    const mediaType = imageMediaType(p);
+    if (!mediaType) throw new Error(`${p} is not an image file (jpg, jpeg, png, gif, webp or svg).`);
+    const kept = await this.host.stash(bytes, p.slice(p.lastIndexOf("/") + 1));
+    const id = manifestId(p, new Set(this.manifestItems.map((item) => item.id)));
+    const href = relativeHref(dirOf(this.opfPath), p);
+    this.binary.set(p, kept);
+    const properties = options.cover ? ` properties="cover-image"` : "";
+    this.opf("manifest").append(`<item id="${id}" href="${href}" media-type="${mediaType}"${properties}/>`);
+    if (options.cover) this.opf("metadata").append(`<meta name="cover" content="${id}"/>`);
+    this.opfDirty = true;
+    this.manifestItems.push({ id, href, path: p, mediaType, properties: options.cover ? ["cover-image"] : [] });
+  }
+
+  /** The images added with addImage: book path to where the app keeps their bytes. */
+  binaryChanges(): Record<string, string> {
+    return Object.fromEntries(this.binary);
+  }
+
+  /**
+   * Lists the chapters added with a title in the book's table of contents: the EPUB 3 nav document
+   * and, when the book has one, the EPUB 2 NCX. Edits are written into the book's text.
+   */
+  private async applyToc(): Promise<void> {
+    if (this.tocAdds.length === 0) return;
+    const pending = this.tocAdds.splice(0);
+    const nav = this.manifestItems.find((item) => item.properties.includes("nav"));
+    if (nav) {
+      const text = await this.readText(nav.path);
+      const items = pending
+        .map((e) => `      <li><a href="${escapeXml(relativeHref(dirOf(nav.path), e.path))}">${escapeXml(e.title)}</a></li>`)
+        .join("\n");
+      const updated = text.replace(
+        /(<nav\b[^>]*epub:type="toc"[\s\S]*?)(<\/ol>)/,
+        (_match, before: string, close: string) => `${before}${items}\n    ${close}`,
+      );
+      if (updated !== text) this.writeText(nav.path, updated);
+    }
+    const ncx = this.manifestItems.find((item) => item.mediaType === "application/x-dtbncx+xml");
+    if (ncx) {
+      const text = await this.readText(ncx.path);
+      const start = (text.match(/<navPoint\b/g) ?? []).length;
+      const points = pending
+        .map(
+          (e, i) =>
+            `    <navPoint id="np-${start + i + 1}" playOrder="${start + i + 1}"><navLabel><text>${escapeXml(e.title)}</text></navLabel><content src="${escapeXml(relativeHref(dirOf(ncx.path), e.path))}"/></navPoint>`,
+        )
+        .join("\n");
+      const updated = text.replace(/<\/navMap>/, `${points}\n  </navMap>`);
+      if (updated !== text) this.writeText(ncx.path, updated);
+    }
+  }
+
   writeBinary(): void {
-    throw new Error("writeBinary is not supported in SpineWriter scripts yet.");
+    throw new Error("writeBinary is not supported in SpineWriter scripts. Use addImage for images.");
   }
 
   removeFile(): void {
@@ -422,8 +537,35 @@ export class Epub {
 
   // ------------------------------------------------------------- internals
 
+  /**
+   * @internal The changes not yet handed to the app, as `changes` and `binary`. Calling it again
+   * returns the same changes until markApplied() is called.
+   */
+  async pendingChanges(): Promise<{ changes: Record<string, string>; binary: Record<string, string> }> {
+    return { changes: await this.changes(), binary: this.binaryChanges() };
+  }
+
+  /**
+   * @internal Called once the app has applied the changes from pendingChanges(). Moves the baselines
+   * forward, so the next pendingChanges() returns only what the script changes from now on.
+   */
+  markApplied(): void {
+    if (this.opfDirty) {
+      this.opfBaseline = this.opf.xml();
+      this.opfDirty = false;
+    }
+    // The applied text now lives in the book, so it is read from the app; the book's file list
+    // gains the new files.
+    for (const path of this.written.keys()) this.entryNames.add(path);
+    for (const path of this.binary.keys()) this.entryNames.add(path);
+    this.written.clear();
+    this.binary.clear();
+    for (const chapter of this.chapterCache.values()) chapter.rebase();
+  }
+
   /** @internal Text of every file the script changed, keyed by entry name. */
   async changes(): Promise<Record<string, string>> {
+    await this.applyToc();
     const out: Record<string, string> = {};
     if (this.opfDirty) {
       const xml = this.opf.xml();

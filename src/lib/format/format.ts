@@ -64,6 +64,52 @@ export function prettierOptions(path: string, lang: LanguageId, options: FormatO
   }
 }
 
+/**
+ * Puts a blank line between sibling paragraphs (<p> elements at the same indentation). Works on the
+ * lines Prettier wrote, so it is applied after formatting. A blank line that is already there is kept,
+ * so running it twice gives the same text. Keeps the file's line endings.
+ */
+export function spaceParagraphs(text: string): string {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const out: string[] = [];
+  /** Indentation of the paragraph being read, when it runs over several lines. */
+  let openIndent: string | null = null;
+  /** Indentation of the paragraph that ended on the line before, when no other line came between. */
+  let after: string | null = null;
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const indent = line.slice(0, line.length - line.trimStart().length);
+    const startsParagraph = /^<p(?=[\s>/])/.test(trimmed);
+
+    if (openIndent === null && startsParagraph && after === indent && out.length > 0 && out[out.length - 1].trim() !== "") {
+      out.push("");
+    }
+    out.push(line);
+
+    if (openIndent !== null) {
+      if (/<\/p\s*>$/.test(trimmed)) {
+        after = openIndent;
+        openIndent = null;
+      } else {
+        after = null;
+      }
+      continue;
+    }
+    if (startsParagraph) {
+      if (/^<p\b[^>]*\/>$/.test(trimmed) || /<\/p\s*>$/.test(trimmed)) {
+        after = indent;
+      } else {
+        openIndent = indent;
+        after = null;
+      }
+    } else {
+      after = null;
+    }
+  }
+  return out.join(eol);
+}
+
 // Elements whose contents must be kept exactly: reformatting their whitespace changes how they show.
 const KEEP_CONTENT = /<(pre|textarea|script|style)\b([^>]*)>([\s\S]*?)<\/\1\s*>/g;
 const hole = (i: number) => `__SWKEEP${i}__`;
@@ -88,6 +134,10 @@ export async function formatText(
         })
       : text;
     let out = await format(masked, { ...prettierOptions(path, lang, options), plugins });
+    // Paragraph spacing runs before the held blocks go back, so nothing inside them is changed.
+    if ((lang === "xhtml" || lang === "html") && options.blankLineBetweenParagraphs) {
+      out = spaceParagraphs(out);
+    }
     if (kept.length > 0) {
       const restored = out.replace(
         /<(pre|textarea|script|style)\b([^>]*)>\s*__SWKEEP(\d+)__\s*<\/\1\s*>/g,

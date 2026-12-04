@@ -3,6 +3,7 @@
   import { find, MAX_MATCHES } from "../find/find.svelte";
   import { store } from "../state.svelte";
   import { runner } from "../scripts/runner.svelte";
+  import FindPanel from "../find/FindPanel.svelte";
 
   let field: HTMLInputElement | undefined = $state();
   /** Files the user collapsed in the results. */
@@ -33,6 +34,7 @@
 </script>
 
 <div class="find">
+  <div class="sidebar">
   <form
     class="bar"
     onsubmit={(e) => {
@@ -104,7 +106,13 @@
           <ul>
             {#each file.matches as match (match.from)}
               <li>
-                <button type="button" class="match" onclick={() => find.reveal(file.name, match)} title="Open at this match">
+                <button
+                  type="button"
+                  class="match"
+                  class:active={find.selected?.name === file.name && find.selected?.from === match.from}
+                  onclick={() => find.select(file.name, match)}
+                  title="Show this match in the panel"
+                >
                   <span class="line-no">{match.line}</span>
                   <span class="context">{match.before}<mark>{match.hit}</mark>{match.after}</span>
                 </button>
@@ -118,19 +126,38 @@
       </section>
     {/each}
   </div>
+  </div>
+
+  <FindPanel />
 </div>
 
 <style>
+  /* Two columns: the search and results on the left, the selected match's file on the right. */
   .find {
     flex: 1;
     min-width: 0;
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
     background: #1e1e1e;
     color: #d4d4d4;
-    padding: 12px 14px;
-    gap: 8px;
     overflow: hidden;
+  }
+
+  .sidebar {
+    width: 380px;
+    flex-shrink: 0;
+    min-height: 0;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border-right: 1px solid #3c3c3c;
+  }
+
+  .match.active {
+    border-color: #007acc;
+    background: #37373d;
   }
 
   .bar {

@@ -12,6 +12,7 @@
     { key: "insertFinalNewline", label: "End file with a newline", kind: "boolean" },
     { key: "singleAttributePerLine", label: "One attribute per line", kind: "boolean" },
     { key: "bracketSameLine", label: "Closing bracket on the same line", kind: "boolean" },
+    { key: "blankLineBetweenParagraphs", label: "Blank line between paragraphs (XHTML, HTML)", kind: "boolean" },
     { key: "xmlWhitespaceSensitivity", label: "XML whitespace", kind: "select", options: ["strict", "ignore"] },
     { key: "htmlWhitespaceSensitivity", label: "HTML whitespace", kind: "select", options: ["css", "strict", "ignore"] },
     { key: "singleQuote", label: "Single quotes (CSS, JavaScript)", kind: "boolean" },
@@ -21,7 +22,7 @@
   const SAMPLES: Record<LanguageId, { path: string; text: string }> = {
     xhtml: {
       path: "sample.xhtml",
-      text: `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Sample</title><link rel="stylesheet" href="../style.css"/></head><body><h1>Chapter 1</h1><p>Some <em>text</em> with a <br/> break, and a long line that keeps going past the print width so the wrapping shows.</p></body></html>`,
+      text: `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Sample</title><link rel="stylesheet" href="../style.css"/></head><body><h1>Chapter 1</h1><p>Some <em>text</em> with a <br/> break, and a long line that keeps going past the print width so the wrapping shows.</p><p>A second paragraph follows the first.</p></body></html>`,
     },
     xml: { path: "sample.opf", text: `<package version="3.0"><metadata><title>Book</title></metadata></package>` },
     html: { path: "sample.html", text: `<div><p class="a">Hello <b>world</b></p><img src="x.png" alt=""></div>` },

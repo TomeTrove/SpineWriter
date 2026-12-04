@@ -56,7 +56,7 @@
       onmousedown={(e) => e.stopPropagation()}
     >
       <h2 id="dialog-title">{request.title}</h2>
-      <p>{request.message}</p>
+      <p class="message">{request.message}</p>
 
       {#if request.detail.length > 0}
         <ul class="detail">
@@ -122,6 +122,13 @@
   p {
     margin: 0 0 10px;
     overflow-wrap: anywhere;
+  }
+
+  /* A script's message can have line breaks and be long: keep the breaks, and scroll rather than grow. */
+  .message {
+    max-height: 40vh;
+    overflow: auto;
+    white-space: pre-wrap;
   }
 
   .detail {

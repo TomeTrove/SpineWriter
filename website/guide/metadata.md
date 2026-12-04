@@ -1,6 +1,8 @@
 # Metadata and cover
 
-The Metadata tab edits the book's Dublin Core fields. Each change is written into the package file as you leave a field.
+The Metadata tab shows the book's details. Choose **Edit** in the top right to change them. The form is the same as before: each change is written into the package file as you leave a field. Choose **Done** to go back to the details.
+
+The details page shows the cover, the authors and other contributors (grouped by role), the series and collections, subjects, description, publisher, dates, ISBN, rights, and the web links and sources. Each address has an **Open** button. Empty fields are left out.
 
 ![The Metadata tab with a cover](/screenshots/metadata.png)
 
@@ -12,6 +14,10 @@ The Metadata tab edits the book's Dublin Core fields. Each change is written int
 - **Series** and **Number in series** (for example 2 or 1.5) record the book's place in a series.
 - **ISBN** is the book's ISBN-10 or ISBN-13. Hyphens and spaces are fine. The check digit is verified before the book is saved, and a wrong one shows an error. The ISBN is stored as a second identifier, marked as an ISBN the way EPUB 3 specifies. Clear the field to remove it.
 - **Identifier** is the book's own identifier, shown for reference, and cannot be changed here.
+- **Web links** are web pages about the book, such as its page on a publisher's site or the author's page about it. Add as many as you need. Each is stored as a related resource (`dc:relation`).
+- **Source** records where the book came from, such as the page it was downloaded from. Each is stored as `dc:source`. A source does not have to be a web address (a print citation works too).
+
+Empty rows are dropped when the book is saved. Each row of Web links and Source has an **Open** button that opens the address in your default browser. It is enabled only for addresses starting with `https://` or `http://`.
 
 ## Subjects
 

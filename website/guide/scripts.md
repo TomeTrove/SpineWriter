@@ -13,10 +13,10 @@ Edit scripts in any editor, then press **Run**. SpineWriter reads the file again
 ## Run a script
 
 1. Open a book.
-2. Open the Scripts tab and select a script.
-3. Press **Run**, or **Dry run** to see what would change without applying it.
+2. Open the Scripts tab and select a script. Its code is shown in an editor with TypeScript highlighting, so you can edit it there. **Ctrl+S** saves it, and **Revert** shows the saved version again.
+3. Press **Run**, or **Dry run** to see what would change without applying it. A run saves the script first, so it always runs the text you can see.
 
-Each script runs on the book as it is now, including your unsaved edits. Its changes appear as unsaved edits, so you can review them in the Files tab and then save or discard them. **Cancel** stops a run at any point, and nothing is applied.
+Each script runs on the book as it is now, including your unsaved edits. Its changes appear as unsaved edits, so you can review them in the Files tab and then save or discard them. **Cancel** stops a run at any point. Changes from the end of the run are dropped, but anything the script applied earlier with `ctx.checkpoint()` or `ctx.save()` is kept, and the cancel message says how many files were kept. A script that does a lot of work should call `ctx.checkpoint()` now and then, so a cancel does not lose everything.
 
 ## What a script looks like
 
@@ -48,6 +48,15 @@ export default defineScript(async (epub, ctx) => {
 | `ctx.log(...)` | Writes a line to the Scripts tab log. |
 | `ctx.progress(fraction, message?)` | Shows progress from 0 to 1 for a long run. `forEachChapter` reports it for you. |
 | `ctx.exportFile(name, text)` | Writes a text file next to the book, such as a glossary. It asks before replacing an existing file. Only a plain file name is accepted. |
+| `ctx.checkpoint()` | Applies the changes made so far to the open book, as unsaved edits, and keeps running. Resolves with how many files were applied. Work applied this way survives a Cancel or a failure later in the run. Later changes are applied at the next checkpoint or at the end of the run. |
+| `ctx.save()` | Applies the changes made so far, then writes the book to its `.epub` file. Resolves when the file is written; rejects if the save fails. Use it to put long runs on disk as they go. |
+
+If the user edited a file after the script read it, a checkpoint skips that file and says so in the log, as it does at the end of a run. Checkpoints and saves do nothing on a dry run except log what they would apply.
+| `ctx.prompt(message, { default?, title?, okLabel? })` | Asks the user for text, such as the address of a page to read. Resolves with the text, or `null` if they cancel; check for `null` and stop. |
+| `ctx.confirm(message, { title?, okLabel? })` | Asks a yes or no question. Resolves `true` only when confirmed. |
+| `ctx.choose(message, choices, { default?, title?, okLabel? })` | Asks the user to pick one choice. A choice is a string, or `{ value, label }`. Resolves with the value picked, or `null` if they cancel. |
+
+A prompt waits its turn if another dialog is open, and it closes if the run is cancelled. The example "Scrape a web page" asks for its address with `ctx.prompt` and rejects anything that is not a web address.
 
 ## The `epub` object
 
@@ -85,12 +94,61 @@ Paths are relative to the book, for example `OEBPS/text/ch01.xhtml`. Use `items(
 
 Chapters you never call `dom()` on, or `setHtml()`, are left byte for byte as they were.
 
+## Packages and modules
+
+Scripts can be split into several files.
+
+- A **script at the top** of the scripts folder is a one-off. It runs itself.
+- A **folder with a `main.ts`** is a package. Running any file in it runs that `main.ts`, and the other files in the folder are its modules. You can copy a whole package folder into the scripts folder.
+- A **folder without a `main.ts`** holds modules only. They can be edited and imported, but they have no Run.
+
+Modules are imported in two ways:
+
+- `./` and `../` are relative to the importing file: `import { slugify } from "./helpers"` and `import { x } from "../shared/x"`.
+- `@/` is from the scripts folder, wherever the importing file is: `import { dom } from "@/shared/dom"`. A package uses this to reach a shared library without counting `../`.
+
+The `.ts` extension is optional. A circular import (A imports B, which imports A) stops the run with a message that names the cycle. An import cannot leave the scripts folder.
+
+Modules do not receive `ctx`. Pass what they need from the entry script.
+
+The example "example-package" shows a package: `main.ts` imports `helpers.ts`.
+
+## Web pages with Chrome
+
+Scripts can open web pages in Chrome, for example to read a page and turn it into book content.
+
+- Turn on **Allow scripts to control Chrome** in Settings > General. It is off by default. Each run asks once before it first uses Chrome. If you say no, the script gets a clear error.
+- **Chrome location** in the same place is optional. Leave it blank and SpineWriter looks for Chrome, then Edge, in the usual install folders.
+- `ctx.chrome.launch({ headless: true })` starts a Chrome with its own temporary profile, so it never sees your logged-in sessions. Headless means no window. Chrome that a script starts is closed when the run ends, even if it fails or you cancel.
+- `ctx.chrome.connect(port)` attaches to a Chrome you started yourself with a debugging port. Closing never stops that browser. Start it with its own profile:
+
+```
+chrome --remote-debugging-port=9222 --user-data-dir="C:\tmp\scrape-profile"
+```
+
+A browser has pages. `browser.newPage(url?)` opens one. On a page:
+
+| Method | What it does |
+| --- | --- |
+| `goto(url, { timeout })` | Opens an address and waits for it to load |
+| `waitFor(selector, { timeout })` | Waits until an element matches a CSS selector |
+| `waitForLoad(timeout?)` | Waits for the page to finish loading |
+| `html()` | The page's HTML |
+| `text(selector?)` | Visible text of an element, or of the page; `null` if nothing matches |
+| `title()`, `url()` | The page's title and address |
+| `click(selector)`, `type(selector, text)` | Clicks an element, or types into an input |
+| `evaluate(expression)` | Runs JavaScript in the page and returns its value |
+| `send(method, params)` | Any Chrome DevTools Protocol command, for anything not listed here |
+| `close()` | Closes the page |
+
+The example "Scrape a web page" saves a page's HTML next to the book as `page.html`. It does nothing on a dry run.
+
 ## Limits of the sandbox
 
 Scripts run in a separate worker inside the app, which keeps them from harming the app or your computer:
 
-- They can import `epub-scripter` or `spinewriter`, `cheerio` and `yaml`. Other imports, including `node:fs` and relative files, are refused with a message.
-- They have no network access and cannot reach the file system directly. `ctx.exportFile` is the way to write a file.
+- They can import `epub-scripter` or `spinewriter`, `cheerio` and `yaml`, and files in the scripts folder (see Packages and modules below). Other imports, including `node:fs`, are refused with a message.
+- They cannot reach the network or the file system directly. The only route to the web is `ctx.chrome`, which needs your permission (see below). `ctx.exportFile` is the way to write a file.
 - They cannot use `window` or the app's own functions.
 
 A script that uses `node:fs` to write a file needs one change: replace the write with `ctx.exportFile(name, text)`.

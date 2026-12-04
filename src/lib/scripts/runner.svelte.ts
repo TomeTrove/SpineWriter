@@ -1,6 +1,11 @@
 import { api } from "../api";
 import { notify, type ProgressHandle } from "../notify.svelte";
+import { settings } from "../settings.svelte";
 import { store } from "../state.svelte";
+import { isChapterPath } from "../files/paths.ts";
+import { dialogs } from "../dialogs.svelte";
+import type { ChromeMethod } from "./chrome";
+import { chooseArgs, confirmArgs, promptArgs } from "./prompts";
 import type { FromWorker, RpcMethod, ToWorker } from "./protocol";
 
 export interface LogLine {
@@ -27,12 +32,20 @@ class Runner {
   private bookPath: string | null = null;
   /** Text the script read for each entry; used to spot edits made while it ran. */
   private seen = new Map<string, string>();
+  /** Files applied to the book by checkpoints, saves and the final apply. Kept when the run is cancelled or fails. */
+  private kept = 0;
+  /** Whether this run may use Chrome: null until the user is asked, once per run. */
+  private chromeAllowed: boolean | null = null;
+  /** Whether this run started or attached a browser, which must be closed when the run ends. */
+  private chromeUsed = false;
 
   get running(): boolean {
     return this.current !== null;
   }
 
-  start(name: string, source: string, dryRun: boolean): void {
+  /** Starts a run of `entry` (its path), with `modules` holding the entry and every module it imports. */
+  start(entry: string, modules: Record<string, string>, dryRun: boolean): void {
+    const name = entry;
     if (this.running) {
       notify.info("A script is already running.");
       return;
@@ -52,6 +65,9 @@ class Runner {
     this.log = [];
     this.bookPath = book.path;
     this.seen.clear();
+    this.kept = 0;
+    this.chromeAllowed = null;
+    this.chromeUsed = false;
     this.logLine("info", `${dryRun ? "Dry run of" : "Running"} ${name} on ${store.title}`);
     this.progress = notify.progress(`Running ${name}…`, {
       actions: [{ label: "Cancel", run: () => this.cancel() }],
@@ -64,8 +80,8 @@ class Runner {
 
     const request: ToWorker = {
       type: "run",
-      source,
-      fileName: name,
+      fileName: entry,
+      modules,
       inputPath: book.path,
       opfPath: book.opf_path,
       entries: store.entries.map((entry) => entry.name),
@@ -82,7 +98,7 @@ class Runner {
     this.logLine("info", "Cancelled.");
     this.progress?.close();
     this.finishRun();
-    notify.info(`${name} was cancelled. Nothing was applied.`);
+    notify.info(`${name} was cancelled. ${this.keptNote()}`);
   }
 
   private async handle(worker: Worker, message: FromWorker): Promise<void> {
@@ -98,7 +114,12 @@ class Runner {
         await this.answer(worker, message.id, message.method, message.args);
         break;
       case "done":
-        await this.apply(message.changes);
+        // If applying fails, the run must still end, or Run stays disabled until the app restarts.
+        try {
+          await this.apply(message.changes, message.binary);
+        } catch (error) {
+          this.fail(worker, error instanceof Error ? error.message : String(error));
+        }
         break;
       case "error":
         this.fail(worker, message.message);
@@ -132,7 +153,90 @@ class Runner {
       case "exportFile":
         await this.exportFile(String(args[0]), String(args[1]));
         return undefined;
+      case "checkpoint":
+        return this.checkpoint(args[0] as Record<string, string>, (args[1] ?? {}) as Record<string, string>);
+      case "saveBook":
+        await this.saveBook(args[0] as Record<string, string>, (args[1] ?? {}) as Record<string, string>);
+        return undefined;
+      case "chromeLaunch":
+      case "chromeOpen":
+      case "chromeConnect":
+      case "chromeNewPage":
+      case "chromeSend":
+      case "chromeClosePage":
+      case "chromeClose":
+        return this.chrome(method, args);
+      case "stashFile":
+        return api.stashFile(String(args[0]), args[1] as Uint8Array);
+      case "prompt": {
+        // The dialog's title defaults to the script's name. Cancelling gives null to the script.
+        const name = this.current ?? "";
+        const a = promptArgs(args[0], args[1], name);
+        return dialogs.prompt(a.title, a.message, a.value, a.okLabel, name);
+      }
+      case "confirm": {
+        const name = this.current ?? "";
+        const a = confirmArgs(args[0], args[1], name);
+        return dialogs.confirm(a.title, a.message, [], a.okLabel, false, name);
+      }
+      case "choose": {
+        const name = this.current ?? "";
+        const a = chooseArgs(args[0], args[1], args[2], name);
+        return dialogs.choose(a.title, a.message, a.choices, a.value, a.okLabel, name);
+      }
     }
+  }
+
+  /** Chrome requests. Refused unless Settings allows scripts to use Chrome, and confirmed once per run. */
+  private async chrome(method: ChromeMethod, args: unknown[]): Promise<unknown> {
+    await this.allowChrome();
+    switch (method) {
+      case "chromeLaunch":
+        this.chromeUsed = true;
+        return api.chromeLaunch(settings.current.scripts.chromePath, args[0] === true);
+      case "chromeOpen": {
+        // A browser on this port that is already running is attached to, and it stays open after the run.
+        this.chromeUsed = true;
+        const opened = await api.chromeOpen(
+          Number(args[0]),
+          settings.current.scripts.chromePath,
+          args[1] === true,
+          String(args[2] ?? ""),
+        );
+        return opened.port;
+      }
+      case "chromeConnect":
+        this.chromeUsed = true;
+        return api.chromeConnect(Number(args[0]));
+      case "chromeNewPage":
+        return api.chromeNewPage(String(args[0] ?? ""));
+      case "chromeSend":
+        return api.chromeSend(
+          String(args[0]),
+          String(args[1]),
+          (args[2] ?? {}) as Record<string, unknown>,
+          Number(args[3]),
+        );
+      case "chromeClosePage":
+        return api.chromeClosePage(String(args[0]));
+      case "chromeClose":
+        this.chromeUsed = false;
+        return api.chromeClose();
+    }
+  }
+
+  private async allowChrome(): Promise<void> {
+    if (!settings.current.scripts.allowChrome) {
+      throw new Error('Scripts may not control Chrome. Turn on "Allow scripts to control Chrome" in Settings > General.');
+    }
+    if (this.chromeAllowed === null) {
+      const { ask } = await import("@tauri-apps/plugin-dialog");
+      this.chromeAllowed = await ask(
+        `${this.current ?? "This script"} wants to control Chrome to open web pages. Allow it for this run?`,
+        { title: "SpineWriter", kind: "warning" },
+      );
+    }
+    if (!this.chromeAllowed) throw new Error("You chose not to let this script use Chrome.");
   }
 
   /** Writes a file next to the book. Asks before replacing one that already exists. */
@@ -152,61 +256,156 @@ class Runner {
     this.logLine("info", `Wrote ${name}`);
   }
 
-  private async apply(changes: Record<string, string>): Promise<void> {
+  /** The end of a run: applies the script's last changes, then reports the result. */
+  private async apply(changes: Record<string, string>, binary: Record<string, string> = {}): Promise<void> {
     const name = this.current;
-    const names = Object.keys(changes);
     if (this.dryRun) {
-      for (const file of names) this.logLine("info", `Would change ${file}`);
-      this.logLine("info", `Dry run: ${names.length} file(s) would change. Nothing was applied.`);
-      this.progress?.succeed(`Dry run of ${name}: ${names.length} file(s) would change.`);
+      const total = this.dryRunReport(changes, binary);
+      this.logLine("info", `Dry run: ${total} file(s) would change. Nothing was applied.`);
+      this.progress?.succeed(`Dry run of ${name}: ${total} file(s) would change.`);
       this.finishRun();
       return;
     }
 
-    let applied = 0;
-    const skipped: string[] = [];
     this.applying = true;
+    let result: { applied: number; skipped: string[] };
     try {
-      for (const file of names) {
-        const current = await store.currentText(file);
-        const seen = this.seen.get(file);
-        // The script worked from older text, and the user has edited it since: keep the user's edits.
-        if (seen !== undefined && current !== seen) {
-          skipped.push(file);
-          continue;
-        }
-        if (current === changes[file]) continue;
-        await store.setText(file, changes[file]);
-        applied++;
-      }
+      result = await this.applyChanges(changes, binary);
     } finally {
       this.applying = false;
     }
+    this.kept += result.applied;
+    this.reportSkipped(result.skipped);
+    this.logLine("info", `Applied ${result.applied} file(s). Review them, then save.`);
+    this.progress?.succeed(
+      this.kept > 0 ? `${name} changed ${this.kept} file(s). Review them, then save.` : `${name} made no changes.`,
+    );
+    if (result.skipped.length > 0) {
+      notify.warning(`${result.skipped.length} file(s) were edited while ${name} ran and were not changed.`);
+    }
+    this.finishRun();
+  }
 
+  /** ctx.checkpoint(): applies what the script has changed so far. The run goes on. */
+  private async checkpoint(changes: Record<string, string>, binary: Record<string, string>): Promise<number> {
+    if (this.dryRun) {
+      const total = this.dryRunReport(changes, binary);
+      this.logLine("info", `Checkpoint (dry run): ${total} file(s) would be applied.`);
+      return total;
+    }
+    this.applying = true;
+    let result: { applied: number; skipped: string[] };
+    try {
+      result = await this.applyChanges(changes, binary);
+    } finally {
+      this.applying = false;
+    }
+    this.kept += result.applied;
+    this.reportSkipped(result.skipped);
+    this.logLine("info", `Checkpoint: ${result.applied} file(s) applied. The script is still running.`);
+    return result.applied;
+  }
+
+  /** ctx.save(): applies what the script has changed so far, then writes the book to its file. */
+  private async saveBook(changes: Record<string, string>, binary: Record<string, string>): Promise<void> {
+    if (this.dryRun) {
+      this.dryRunReport(changes, binary);
+      this.logLine("info", "Save (dry run): the book would be saved. Nothing was written.");
+      return;
+    }
+    // Cancelling while the book is saved would leave the file half written, so Cancel is refused until it is done.
+    this.applying = true;
+    try {
+      const result = await this.applyChanges(changes, binary);
+      this.kept += result.applied;
+      this.reportSkipped(result.skipped);
+      await store.saveBook();
+      this.logLine("info", `Saved ${store.title || "the book"}. The script is still running.`);
+    } finally {
+      this.applying = false;
+    }
+  }
+
+  /**
+   * Writes the changes into the open book as unsaved edits. A file the user has edited since the script
+   * read it is skipped (and reported by the caller), so the user's edits are kept.
+   */
+  private async applyChanges(
+    changes: Record<string, string>,
+    binary: Record<string, string>,
+  ): Promise<{ applied: number; skipped: string[] }> {
+    let applied = 0;
+    const skipped: string[] = [];
+    for (const file of Object.keys(changes)) {
+      // A file the book does not have yet (a script's new chapter) is created. Its package entries
+      // were already written by the script, so the book's manifest is not touched again.
+      if (!store.entries.some((entry) => entry.name === file)) {
+        if (await store.createText(file, changes[file], isChapterPath(file), false)) {
+          this.seen.set(file, changes[file]);
+          applied++;
+        } else {
+          skipped.push(file);
+        }
+        continue;
+      }
+      const current = await store.currentText(file);
+      const seen = this.seen.get(file);
+      if (seen !== undefined && current !== seen) {
+        skipped.push(file);
+        continue;
+      }
+      if (current !== changes[file]) {
+        await store.setText(file, changes[file]);
+        applied++;
+      }
+      this.seen.set(file, changes[file]);
+    }
+
+    // Images are added as files kept by the app; they are copied into the book when it is saved.
+    for (const [path, kept] of Object.entries(binary)) {
+      store.addStashedFile(path, kept);
+      applied++;
+    }
+    return { applied, skipped };
+  }
+
+  /** Logs each change a dry run would have made. Returns how many there are. */
+  private dryRunReport(changes: Record<string, string>, binary: Record<string, string>): number {
+    const files = [...Object.keys(changes), ...Object.keys(binary)];
+    for (const file of files) this.logLine("info", `Would change ${file}`);
+    return files.length;
+  }
+
+  private reportSkipped(skipped: string[]): void {
     for (const file of skipped) {
       this.logLine("error", `Skipped ${file}: it was edited while the script ran.`);
     }
-    this.logLine("info", `Applied ${applied} file(s). Review them, then save.`);
-    this.progress?.succeed(
-      applied > 0
-        ? `${name} changed ${applied} file(s). Review them, then save.`
-        : `${name} made no changes.`,
-    );
-    if (skipped.length > 0) {
-      notify.warning(`${skipped.length} file(s) were edited while ${name} ran and were not changed.`);
-    }
-    this.finishRun();
+  }
+
+  /** What happens to the work of a run that stops early, for the messages. */
+  private keptNote(): string {
+    return this.kept > 0
+      ? `${this.kept} file(s) applied at checkpoints or saves were kept.`
+      : "Nothing was applied.";
   }
 
   private fail(worker: Worker, message: string): void {
     if (worker !== this.worker) return;
     const name = this.current;
     this.logLine("error", message);
+    this.logLine("info", this.keptNote());
     this.progress?.fail(`${name} failed: ${message.split("\n")[0]}`);
     this.finishRun();
   }
 
   private finishRun(): void {
+    // The script's prompts end with it: any dialog it still has open is cancelled, so none is left on screen.
+    if (this.current) dialogs.cancelOwner(this.current);
+    // A browser the run started is closed with it; one the user attached to is left open.
+    if (this.chromeUsed) {
+      this.chromeUsed = false;
+      void api.chromeClose().catch(() => {});
+    }
     this.worker?.terminate();
     this.worker = null;
     this.progress = null;

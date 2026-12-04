@@ -3,8 +3,10 @@
 /** Starts a script on a book. The worker reads the book through RPC calls, so it never sees the disk. */
 export interface RunRequest {
   type: "run";
-  source: string;
+  /** The entry file's path in the scripts folder, e.g. "clean.ts" or "pkg/main.ts". */
   fileName: string;
+  /** The entry and every local module it imports, by path. */
+  modules: Record<string, string>;
   inputPath: string;
   opfPath: string;
   /** Every entry name in the archive. */
@@ -12,8 +14,16 @@ export interface RunRequest {
   dryRun: boolean;
 }
 
+import type { ChromeMethod } from "./chrome";
+
 /** Calls the app can answer on behalf of the script. */
-export type RpcMethod = "readText" | "readBinary" | "exportFile";
+/** Asks the user for input while a script runs (see ctx.prompt, ctx.confirm and ctx.choose). */
+export type DialogMethod = "prompt" | "confirm" | "choose";
+
+/** Applies changes made so far to the open book (ctx.checkpoint), and to the book's file (ctx.save). */
+export type SaveMethod = "checkpoint" | "saveBook";
+
+export type RpcMethod = "readText" | "readBinary" | "exportFile" | "stashFile" | ChromeMethod | DialogMethod | SaveMethod;
 
 export type ToWorker =
   | RunRequest
@@ -24,5 +34,5 @@ export type FromWorker =
   | { type: "progress"; fraction: number; message?: string }
   | { type: "rpc"; id: number; method: RpcMethod; args: unknown[] }
   /** Changed files, by entry name. Nothing has been applied yet. */
-  | { type: "done"; changes: Record<string, string> }
+  | { type: "done"; changes: Record<string, string>; binary: Record<string, string> }
   | { type: "error"; message: string };

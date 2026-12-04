@@ -10,6 +10,7 @@ import {
   type Match,
   type SearchOptions,
 } from "./search";
+import { nextSelection, withFileMatches, type Selection } from "./selection";
 
 /** Matches shown in total. Past this the search stops and says so. */
 export const MAX_MATCHES = 5000;
@@ -39,6 +40,11 @@ class FindStore {
 
   /** Changes each time the Find field should take focus (Ctrl+Shift+F). */
   focusCount = $state(0);
+
+  /** The match the panel shows, or null when there is none. */
+  selected = $state<Selection | null>(null);
+  /** Changes when the panel should jump to the selection (a search, a pick, a replace), not when text is typed. */
+  jumps = $state(0);
 
   requestFocus(): void {
     this.focusCount++;
@@ -90,6 +96,7 @@ class FindStore {
     this.truncated = false;
     this.forceStale = false;
     this.searchedRevision = store.revision;
+    this.selected = null;
 
     if (this.query === "") {
       this.error = null;
@@ -130,7 +137,11 @@ class FindStore {
     } catch (error) {
       if (token === this.token) this.error = String(error);
     } finally {
-      if (token === this.token) this.running = false;
+      if (token === this.token) {
+        this.running = false;
+        this.selected = nextSelection(this.results, null);
+        this.jumps++;
+      }
     }
   }
 
@@ -197,6 +208,7 @@ class FindStore {
     this.truncated = false;
     this.forceStale = false;
     this.searchedRevision = store.revision;
+    this.selected = null;
     if (total === 0) {
       notify.warning("No matches left. Search again.");
     } else {
@@ -204,6 +216,44 @@ class FindStore {
       const fileWord = files === 1 ? "file" : "files";
       notify.success(`Replaced ${total} ${matches} in ${files} ${fileWord}. Review them, then save.`);
     }
+  }
+
+  /** Shows a match in the panel, selected. */
+  select(name: string, match: Match): void {
+    this.selected = { name, from: match.from };
+    this.jumps++;
+  }
+
+  /** The panel's match: its file, its place in that file, and the match itself. */
+  get selectedMatch(): { file: FileResult; index: number; match: Match } | null {
+    const sel = this.selected;
+    if (!sel) return null;
+    const file = this.results.find((f) => f.name === sel.name);
+    if (!file) return null;
+    const index = file.matches.findIndex((m) => m.from === sel.from);
+    if (index < 0) return null;
+    return { file, index, match: file.matches[index] };
+  }
+
+  /**
+   * The panel edited a file. Its matches are recomputed from its text now, so the list stays right
+   * while typing. This does not mark the search stale: the edit was made by the search's own panel.
+   */
+  async fileEdited(name: string): Promise<void> {
+    if (!this.hasSearched) return;
+    const pattern = this.pattern();
+    if (!pattern || !store.book) return;
+    const text = await store.currentText(name);
+    const { matches } = findMatches(text, pattern, MAX_MATCHES);
+    this.results = withFileMatches(
+      this.results,
+      name,
+      matches,
+      store.entries.map((entry) => entry.name),
+    );
+    this.selected = nextSelection(this.results, this.selected);
+    this.searchedRevision = store.revision;
+    this.forceStale = false;
   }
 
   /** Opens a match in the editor with its text selected. */
@@ -217,6 +267,8 @@ class FindStore {
     this.results = this.results
       .map((file) => (file.name === name ? { name, matches } : file))
       .filter((file) => file.matches.length > 0);
+    this.selected = nextSelection(this.results, this.selected);
+    this.jumps++;
     this.searchedRevision = store.revision;
     this.forceStale = false;
   }

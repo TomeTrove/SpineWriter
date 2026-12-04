@@ -19,6 +19,8 @@ export interface FormatOptions {
   singleQuote: boolean;
   proseWrap: "preserve" | "always" | "never";
   insertFinalNewline: boolean;
+  /** A blank line between sibling paragraphs. XHTML and HTML only. */
+  blankLineBetweenParagraphs: boolean;
 }
 
 /** Only the options that differ from the global ones need to be written. */
@@ -107,6 +109,13 @@ export interface Settings {
   /** Contributor roles offered for people in the Metadata tab. */
   roles: RoleEntry[];
   newBook: NewBookDefaults;
+  /** Scripts that drive Chrome: whether they may at all, and where Chrome is (empty to find it). */
+  scripts: ScriptSettings;
+}
+
+export interface ScriptSettings {
+  allowChrome: boolean;
+  chromePath: string;
 }
 
 export const DEFAULT_FORMAT: FormatOptions = {
@@ -123,6 +132,7 @@ export const DEFAULT_FORMAT: FormatOptions = {
   singleQuote: false,
   proseWrap: "preserve",
   insertFinalNewline: true,
+  blankLineBetweenParagraphs: true,
 };
 
 /**
@@ -192,6 +202,8 @@ export function defaultSubjects(): SubjectEntry[] {
   return [...plain, ...bisacEntries, ...themaEntries].sort((a, b) => a.label.localeCompare(b.label));
 }
 
+export const DEFAULT_SCRIPTS: ScriptSettings = { allowChrome: false, chromePath: "" };
+
 export const DEFAULTS: Settings = {
   version: 1,
   format: { ...DEFAULT_FORMAT },
@@ -200,6 +212,7 @@ export const DEFAULTS: Settings = {
   subjectSchemes: [...DEFAULT_SUBJECT_SCHEMES],
   roles: DEFAULT_ROLES.map((r) => ({ ...r })),
   newBook: { ...DEFAULT_NEW_BOOK },
+  scripts: { ...DEFAULT_SCRIPTS },
 };
 
 /** A trimmed text value, or undefined when it is not text or is blank. */
@@ -294,6 +307,16 @@ function readRoles(raw: unknown): RoleEntry[] {
 /** A language tag such as "en" or "en-GB". */
 const LANGUAGE_TAG = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/;
 
+/** Script settings from a file: the Chrome permission is a true/false, the path is text. */
+function readScripts(raw: unknown): ScriptSettings {
+  const out: ScriptSettings = { ...DEFAULT_SCRIPTS };
+  if (typeof raw !== "object" || raw === null) return out;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.allowChrome === "boolean") out.allowChrome = r.allowChrome;
+  if (typeof r.chromePath === "string") out.chromePath = r.chromePath.trim();
+  return out;
+}
+
 function readNewBook(raw: unknown): NewBookDefaults {
   const out: NewBookDefaults = { ...DEFAULT_NEW_BOOK };
   if (typeof raw !== "object" || raw === null) return out;
@@ -317,6 +340,7 @@ const TYPES: Record<keyof FormatOptions, "number" | "boolean" | string[]> = {
   singleQuote: "boolean",
   proseWrap: ["preserve", "always", "never"],
   insertFinalNewline: "boolean",
+  blankLineBetweenParagraphs: "boolean",
 };
 
 function isValid(key: keyof FormatOptions, value: unknown): boolean {
@@ -365,6 +389,7 @@ export function fromJson(parsed: unknown): Settings {
     subjectSchemes: readSchemes(root.subjectSchemes),
     roles: readRoles(root.roles),
     newBook: readNewBook(root.newBook),
+    scripts: readScripts(root.scripts),
   };
 }
 

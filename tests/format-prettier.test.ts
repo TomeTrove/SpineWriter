@@ -1,7 +1,7 @@
 // Run with: node --test tests/format-prettier.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatText } from "../src/lib/format/format.ts";
+import { formatText, spaceParagraphs } from "../src/lib/format/format.ts";
 import { languageForPath, parserFor } from "../src/lib/format/languages.ts";
 import { DEFAULT_FORMAT, type FormatOptions } from "../src/lib/format/options.ts";
 
@@ -80,4 +80,45 @@ test("insert final newline can be turned off", async () => {
 test("invalid input reports an error instead of throwing", async () => {
   const result = await formatText("<a><b></a>", "bad.xhtml", "xhtml", opts());
   assert.ok("error" in result);
+});
+
+test("sibling paragraphs get a blank line between them", () => {
+  assert.equal(spaceParagraphs("<body>\n  <p>One.</p>\n  <p>Two.</p>\n</body>"), "<body>\n  <p>One.</p>\n\n  <p>Two.</p>\n</body>");
+});
+
+test("a wrapped paragraph is followed by a blank line too", () => {
+  const src = "  <p>A long paragraph that\n    wraps here.</p>\n  <p>Next.</p>";
+  assert.equal(spaceParagraphs(src), "  <p>A long paragraph that\n    wraps here.</p>\n\n  <p>Next.</p>");
+});
+
+test("a blank line that is already there is not doubled, and running it twice changes nothing", () => {
+  const src = "  <p>One.</p>\n\n  <p>Two.</p>";
+  assert.equal(spaceParagraphs(src), src);
+  const once = spaceParagraphs("  <p>One.</p>\n  <p>Two.</p>");
+  assert.equal(spaceParagraphs(once), once);
+});
+
+test("paragraphs at different indentation, and paragraphs separated by another element, get no blank line", () => {
+  const nested = "<p>Outer</p>\n  <p>Inner</p>";
+  assert.equal(spaceParagraphs(nested), nested);
+  const heading = "  <p>One.</p>\n  <h2>Title</h2>\n  <p>Two.</p>";
+  assert.equal(spaceParagraphs(heading), heading);
+});
+
+test("CRLF files keep their line endings", () => {
+  assert.equal(spaceParagraphs("<p>A</p>\r\n<p>B</p>"), "<p>A</p>\r\n\r\n<p>B</p>");
+});
+
+test("XHTML paragraphs get a blank line when the option is on, and not when it is off", async () => {
+  const src = `<html xmlns="http://www.w3.org/1999/xhtml"><body><p>One.</p><p>Two.</p></body></html>`;
+  const on = must(await formatText(src, "c.xhtml", "xhtml", opts({ blankLineBetweenParagraphs: true })));
+  assert.match(on, /<\/p>\n\n\s*<p>Two\./);
+  const off = must(await formatText(src, "c.xhtml", "xhtml", opts({ blankLineBetweenParagraphs: false })));
+  assert.doesNotMatch(off, /<\/p>\n\n/);
+});
+
+test("paragraphs inside pre are kept exactly", async () => {
+  const src = `<html xmlns="http://www.w3.org/1999/xhtml"><body><pre><p>a</p>\n<p>b</p></pre><p>x</p><p>y</p></body></html>`;
+  const out = must(await formatText(src, "c.xhtml", "xhtml", opts()));
+  assert.match(out, /<pre><p>a<\/p>\n<p>b<\/p><\/pre>/);
 });

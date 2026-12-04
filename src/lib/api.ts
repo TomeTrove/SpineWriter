@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { isWebAddress } from "./metadata/links";
 
 export type Kind = "html" | "css" | "xml" | "text" | "image" | "font" | "audio" | "video" | "other";
 
@@ -87,6 +88,10 @@ export interface Metadata {
   identifier: string;
   /** ISBN-10 or ISBN-13 digits, with or without hyphens. Empty when the book has none. */
   isbn: string;
+  /** Web pages about the book (dc:relation), one per entry. */
+  links: string[];
+  /** Resources the book was derived from (dc:source), one per entry. */
+  sources: string[];
 }
 
 /** Where a file of the saved book gets its bytes from (see `Source` in epub.rs). */
@@ -140,6 +145,13 @@ export async function runSave(
 /** Typed wrappers around the Rust commands in src-tauri/src/lib.rs. */
 export const api = {
   initialPath: () => invoke<string | null>("initial_path"),
+
+  /** Opens a web address in the default browser. Anything that is not http or https is refused. */
+  openLink: async (url: string): Promise<void> => {
+    if (!isWebAddress(url)) throw new Error(`"${url}" is not a web address.`);
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url.trim());
+  },
 
   openEpub: (path: string) => invoke<BookInfo>("open_epub", { path }),
 
@@ -195,6 +207,15 @@ export const api = {
 
   readScript: (name: string) => invoke<string>("read_script", { name }),
 
+  /** Creates a package: a folder in the scripts folder with a main.ts that runs it. Resolves with the main.ts path. */
+  newPackage: (name: string) => invoke<string>("new_package", { name }),
+
+  /** Deletes one script file in the scripts folder. Folders are kept. */
+  deleteScript: (name: string) => invoke<void>("delete_script", { name }),
+
+  /** Saves the text of an existing script in the scripts folder. */
+  writeScript: (name: string, text: string) => invoke<void>("write_script", { name, text }),
+
   /** Creates a script from the template; returns its file name. */
   newScript: (name: string) => invoke<string>("new_script", { name }),
 
@@ -216,6 +237,35 @@ export const api = {
   /** Writes an opened external file back. Only paths opened this session are accepted. */
   writeExternal: (path: string, text: string, crlf: boolean, bom: boolean) =>
     invoke<void>("write_external", { path, text, crlf, bom }),
+
+  /** Starts Chrome for a script (headless or not). `customPath` is the Chrome location from Settings, or "". Resolves with the DevTools port. */
+  chromeLaunch: (customPath: string, headless: boolean) => invoke<number>("chrome_launch", { customPath, headless }),
+
+  /**
+   * Uses the Chrome already listening on `port`, or starts one there with the named profile ("" for a
+   * temporary one). Resolves with the port and whether this app started the browser.
+   */
+  chromeOpen: (port: number, customPath: string, headless: boolean, profile: string) =>
+    invoke<{ port: number; launched: boolean }>("chrome_open", { port, customPath, headless, profile }),
+
+  /** Keeps a script's image bytes in the app until the run is applied. Resolves with where they are kept. */
+  stashFile: (name: string, bytes: Uint8Array) =>
+    invoke<string>("stash_script_file", bytes, { headers: { "x-file-name": name } }),
+
+  /** Attaches to a Chrome already running with --remote-debugging-port on this port. */
+  chromeConnect: (port: number) => invoke<number>("chrome_connect", { port }),
+
+  /** Opens a page in the browser and resolves with its id. */
+  chromeNewPage: (url: string) => invoke<string>("chrome_new_page", { url }),
+
+  /** Sends a Chrome DevTools Protocol command to a page and resolves with its result. */
+  chromeSend: (pageId: string, method: string, params: Record<string, unknown>, timeoutMs: number) =>
+    invoke<unknown>("chrome_send", { pageId, method, params, timeoutMs }),
+
+  chromeClosePage: (pageId: string) => invoke<void>("chrome_close_page", { pageId }),
+
+  /** Ends the browser session: closes its pages, and stops Chrome if the app started it. */
+  chromeClose: () => invoke<void>("chrome_close"),
 };
 
 /** A text file outside the book as read: its text (LF endings) and what to restore on save. */

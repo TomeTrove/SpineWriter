@@ -1016,6 +1016,10 @@ pub struct Metadata {
     pub collections: Vec<crate::people::Collection>,
     /// People with a role other than author: narrators, translators, illustrators, editors, ….
     pub contributors: Vec<crate::people::Contributor>,
+    /// Web pages related to the book, one `dc:relation` each.
+    pub links: Vec<String>,
+    /// Resources the book was derived from, one `dc:source` each.
+    pub sources: Vec<String>,
     /// Read from the OPF, never written by `apply_metadata`.
     pub identifier: String,
     /// The ISBN as 10 or 13 characters (no hyphens); empty when the book has none.
@@ -1055,6 +1059,8 @@ impl Metadata {
                 .map(|c| crate::people::Contributor { name: clean(&c.name), role: clean(&c.role) })
                 .filter(|c| !c.name.is_empty() && !c.role.is_empty())
                 .collect(),
+            links: clean_list(&self.links),
+            sources: clean_list(&self.sources),
             identifier: String::new(),
             isbn: crate::identifiers::normalize(&self.isbn),
         }
@@ -1062,7 +1068,7 @@ impl Metadata {
 }
 
 /// Dublin Core element local names that `apply_metadata` writes, in output order.
-const FIELD_ORDER: [&str; 7] = [
+const FIELD_ORDER: [&str; 9] = [
     "title",
     "creator",
     "language",
@@ -1070,6 +1076,8 @@ const FIELD_ORDER: [&str; 7] = [
     "description",
     "date",
     "rights",
+    "relation",
+    "source",
 ];
 
 fn field_key(local: &str) -> Option<&'static str> {
@@ -1133,6 +1141,8 @@ pub fn parse_metadata(opf: &str) -> Result<Metadata, String> {
                 "description" => m.description = read_value(&mut reader, &e)?,
                 "date" => m.date = read_value(&mut reader, &e)?,
                 "rights" => m.rights = read_value(&mut reader, &e)?,
+                "relation" => m.links.push(read_value(&mut reader, &e)?),
+                "source" => m.sources.push(read_value(&mut reader, &e)?),
                 _ => depth += 1,
             },
             Event::Start(_) if in_meta => depth += 1,
@@ -1224,6 +1234,8 @@ pub fn apply_metadata(opf: &str, m: &Metadata) -> Result<String, String> {
     queues.insert("description", single(&wanted.description));
     queues.insert("date", single(&wanted.date));
     queues.insert("rights", single(&wanted.rights));
+    queues.insert("relation", wanted.links.iter().cloned().collect());
+    queues.insert("source", wanted.sources.iter().cloned().collect());
 
     let mut out: Vec<Event<'static>> = Vec::with_capacity(events.len());
     let mut in_meta = false;
@@ -1807,6 +1819,45 @@ mod tests {
         assert_eq!(back.collections, m.collections);
         assert!(written.contains(r#"property="collection-type">set</meta>"#));
         assert_eq!(apply_metadata(&written, &m).unwrap(), written);
+    }
+
+    #[test]
+    fn links_and_sources_round_trip_as_dc_relation_and_dc_source() {
+        let mut m = Metadata::default();
+        m.title = "Book".into();
+        m.links = vec!["https://example.com/book".into(), "https://example.com/author".into()];
+        m.sources = vec!["https://example.com/original".into(), "Print edition, 1998".into()];
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Book</dc:title></metadata></package>";
+        let written = apply_metadata(opf, &m).unwrap();
+        assert_eq!(written.matches("<dc:relation>").count(), 2);
+        assert_eq!(written.matches("<dc:source>").count(), 2);
+        let back = parse_metadata(&written).unwrap();
+        assert_eq!(back.links, m.links);
+        assert_eq!(back.sources, m.sources);
+        assert_eq!(apply_metadata(&written, &m).unwrap(), written);
+    }
+
+    #[test]
+    fn existing_links_and_sources_survive_an_unrelated_edit() {
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">            <dc:title>Book</dc:title>            <dc:relation>https://example.com/a</dc:relation>            <dc:source id=\"src\">https://example.com/original</dc:source>            </metadata></package>";
+        let mut m = parse_metadata(opf).unwrap();
+        assert_eq!(m.links, vec!["https://example.com/a"]);
+        assert_eq!(m.sources, vec!["https://example.com/original"]);
+        m.publisher = "Me".into();
+        let written = apply_metadata(opf, &m).unwrap();
+        assert!(written.contains("https://example.com/a"));
+        assert!(written.contains(r#"id="src""#), "the source element keeps its attributes");
+        assert_eq!(parse_metadata(&written).unwrap().links, m.links);
+    }
+
+    #[test]
+    fn removing_a_link_removes_its_element() {
+        let opf = "<package><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">            <dc:title>Book</dc:title>            <dc:relation>https://example.com/a</dc:relation>            <dc:relation>https://example.com/b</dc:relation>            </metadata></package>";
+        let mut m = parse_metadata(opf).unwrap();
+        m.links.retain(|l| l != "https://example.com/a");
+        let written = apply_metadata(opf, &m).unwrap();
+        assert!(!written.contains("https://example.com/a"));
+        assert_eq!(parse_metadata(&written).unwrap().links, vec!["https://example.com/b"]);
     }
 
     #[test]

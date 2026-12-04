@@ -68,6 +68,8 @@
   // Keyboard shortcuts run here, in the page, with the same actions as the menu. The native menu
   // accelerators are not used: WebView2 handles Ctrl+S itself, so they did not fire reliably.
   function handleShortcut(event: KeyboardEvent) {
+    // A key the focused editor already handled (such as Ctrl+S in a script) is not repeated here.
+    if (event.defaultPrevented) return;
     const key = event.key.toLowerCase();
     if (event.altKey && event.shiftKey && key === "f") {
       event.preventDefault();

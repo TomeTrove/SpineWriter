@@ -120,6 +120,15 @@ test("a missing role list gives the default roles", () => {
   assert.deepEqual(fromJson({}).roles, DEFAULT_ROLES);
 });
 
+test("scripts may use Chrome only when the setting says so, and the path is trimmed", () => {
+  assert.deepEqual(fromJson({}).scripts, { allowChrome: false, chromePath: "" });
+  assert.deepEqual(fromJson({ scripts: { allowChrome: "yes", chromePath: "  C:\\Chrome\\chrome.exe " } }).scripts, {
+    allowChrome: false,
+    chromePath: "C:\\Chrome\\chrome.exe",
+  });
+  assert.equal(fromJson({ scripts: { allowChrome: true } }).scripts.allowChrome, true);
+});
+
 test("the new-book language must look like a language tag, and rights are trimmed", () => {
   assert.deepEqual(fromJson({ newBook: { language: "en-GB", rights: "  CC BY  " } }).newBook, {
     language: "en-GB",
