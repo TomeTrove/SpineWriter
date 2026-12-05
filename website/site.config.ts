@@ -82,9 +82,9 @@ export const SHOWCASE: { image: string; alt: string; caption: string; docs: stri
     alt: "A script in the Scripts tab with its log",
     caption: "Scripts, with the log of a run",
     docs: "scripts",
-    size: { width: 850, height: 775 },
+    size: { width: 1142, height: 900 },
   },
 ];
 
 /** The size of the app window in the screenshots. Images have their own size if it differs. */
-export const SHOT_SIZE = { width: 1205, height: 775 };
+export const SHOT_SIZE = { width: 1440, height: 900 };

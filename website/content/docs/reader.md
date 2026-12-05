@@ -34,6 +34,8 @@ Click **Aa**, in the toolbar, to change how chapters look: the theme (Light, Sep
 
 Each control has a **Book default** choice, which keeps the book's own styling. **Reset to book defaults** puts every control back to it. The same controls are in **Settings > Reader**, with a preview.
 
+![Settings > Reader, with the appearance controls and a preview](/screenshots/settings-reader.png)
+
 These settings are saved in `settings.json` and apply to every book. A theme changes the text and background colours of the whole chapter, so a book's own coloured boxes take the theme colours while a theme is on.
 
 ## Audio and video
