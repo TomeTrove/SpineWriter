@@ -52,7 +52,7 @@ export const FEATURES: { icon: string; title: string; details: string }[] = [
 ];
 
 /** The screenshots in the showcase, each with its caption and the guide page it belongs to. */
-export const SHOWCASE: { image: string; alt: string; caption: string; docs: string }[] = [
+export const SHOWCASE: { image: string; alt: string; caption: string; docs: string; size?: { width: number; height: number } }[] = [
   {
     image: "reader.png",
     alt: "The Reader with the reading order on the right",
@@ -82,8 +82,9 @@ export const SHOWCASE: { image: string; alt: string; caption: string; docs: stri
     alt: "A script in the Scripts tab with its log",
     caption: "Scripts, with the log of a run",
     docs: "scripts",
+    size: { width: 850, height: 775 },
   },
 ];
 
-/** The screenshots are all this size, so the pages can reserve their space before they load. */
-export const SHOT_SIZE = { width: 1500, height: 975 };
+/** The size of the app window in the screenshots. Images have their own size if it differs. */
+export const SHOT_SIZE = { width: 1205, height: 775 };

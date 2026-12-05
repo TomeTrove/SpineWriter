@@ -22,15 +22,16 @@ Download the installer for your system from the [Download](/download) page. Wind
 
 ## The main window
 
-The rail on the left switches between the tabs:
+SpineWriter always opens on the **Metadata** page. The rail on the left switches between the tabs:
 
 | Tab | What it is for |
 | --- | --- |
+| Metadata | The book's details, cover and links, in a read-only view. **Edit** opens the form. |
 | Reader | Read the book, with its contents (or reading order) on the right. Plays audio and video. |
-| Metadata | Title, authors, publisher and other fields, plus the cover. |
 | Files | The file tree and the code editor for XHTML, CSS and the package file. |
 | Find & Replace | Search every text file and replace text. |
 | Scripts | Run TypeScript scripts over the book. |
+| Settings | The gear at the bottom of the rail: general options, formatting, the Reader's appearance and metadata lists. |
 
 ![The Reader tab with a chapter open](/screenshots/reader.png)
 

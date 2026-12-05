@@ -24,8 +24,8 @@ export function Showcase() {
               <img
                 src={asset(`/screenshots/${shot.image}`)}
                 alt={shot.alt}
-                width={SHOT_SIZE.width}
-                height={SHOT_SIZE.height}
+                width={shot.size?.width ?? SHOT_SIZE.width}
+                height={shot.size?.height ?? SHOT_SIZE.height}
                 loading="lazy"
                 className="block h-auto w-full"
               />

@@ -46,10 +46,10 @@ SpineWriter can't undo individual file operations. **Discard** is the way back t
 
 You can edit text files that are not in the book, such as your settings file or a stylesheet on disk.
 
-- **File > Open** (or Ctrl+O) accepts text files as well as books. Pick **All files** to open anything else in the dialog.
-- The **Open files** list above the book's files holds them, with **Open file…** to add another. The Settings page's **Edit settings.json** button opens the settings file here too.
+- **File > Open…** (or Ctrl+O) accepts text files as well as books. Pick **All files** to open anything else in the dialog. Each text file opens as a tab in the editor.
+- The Settings page's **Edit settings.json** button opens the settings file the same way.
 - Save (Ctrl+S) writes a text file back to its own place on disk. Its line endings and byte order mark are kept. A settings file must stay valid JSON, or the save is refused.
-- **Add to book** copies the file's current text into the book, in the folder you choose. Its tab then becomes the book's file, and the file on disk is left as it was.
+- Right-click the file's tab, or the editor, and choose **Add to book…** to copy the file's current text into the book, in the folder you choose. Its tab then becomes the book's file, and the file on disk is left as it was.
 - Files outside the book stay open when you open a different book. Closing one with unsaved edits asks first.
 
 Files outside the book are not searched by Find, not formatted by **Format all**, and not visible to scripts. Files larger than 8 MB, and files that are not UTF-8 text, cannot be opened.

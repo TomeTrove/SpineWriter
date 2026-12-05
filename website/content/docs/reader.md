@@ -24,11 +24,13 @@ If the book has no table of contents, the Contents view says so and shows the re
 
 - **Previous** and **Next** move between pages. The page count shows where you are.
 - Click a link inside a page and the list highlight and page number follow it.
-- Use the icon at the top right to hide or show the list.
+- Use the icon at the right end of the toolbar to hide or show the list.
 
 ## Appearance
 
-Click **Aa** at the top right to change how chapters look: the theme (Light, Sepia or Dark), the font, the text size, the line spacing, the page width and the alignment. Changes apply to the open page at once, and the page keeps its place.
+![The Aa popover with the reading appearance controls](/screenshots/reader-appearance.png)
+
+Click **Aa**, in the toolbar, to change how chapters look: the theme (Light, Sepia or Dark), the font, the text size, the line spacing, the page width, the margins and the alignment. Changes apply to the open page at once, and the page keeps its place.
 
 Each control has a **Book default** choice, which keeps the book's own styling. **Reset to book defaults** puts every control back to it. The same controls are in **Settings > Reader**, with a preview.
 

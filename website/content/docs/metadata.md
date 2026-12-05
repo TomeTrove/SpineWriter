@@ -7,9 +7,11 @@ order: 3
 
 # Metadata and cover
 
-The Metadata tab shows the book's details. Choose **Edit** in the top right to change them. The form is the same as before: each change is written into the package file as you leave a field. Choose **Done** to go back to the details.
+The Metadata tab opens first, and shows the book's details. Choose **Edit** in the top right to change them. In the form, each change is written into the package file as you leave a field. Choose **Done** to go back to the details.
 
 The details page shows the cover, the authors and other contributors (grouped by role), the series and collections, subjects, description, publisher, dates, ISBN, rights, and the web links and sources. Each address has an **Open** button. Empty fields are left out.
+
+Under the authors, the **Read** button opens the book in the Reader at its first item in reading order.
 
 ![The Metadata tab with a cover](/screenshots/metadata.png)
 

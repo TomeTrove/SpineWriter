@@ -7,7 +7,7 @@ order: 5
 
 # Find & Replace
 
-Find & Replace searches every text file in the book at once, including the edits you have not saved yet. Open it from the rail, or with **File > Find in Book…** (Ctrl+Shift+F).
+Find & Replace searches every text file in the book at once, including the edits you have not saved yet. Open it from the rail, or press **Ctrl+Shift+F** from anywhere in the app.
 
 ![Find & Replace results](/screenshots/find.png)
 
@@ -31,7 +31,7 @@ Searches stop at 5,000 matches, and the summary tells you when that happens.
 - **Replace in file** changes every match in one file.
 - **Replace All** changes every match in every listed file.
 
-Replacements are ordinary unsaved edits. Save when you are happy with them, or use **Discard** to leave the book as it was.
+Replacements are ordinary unsaved edits. Save when you are happy with them, or use **Discard** in the Files tab to leave the book as it was.
 
 With **Regex** on, the replacement can use capture groups: `$1` is the first group, `$2` the second, `$&` the whole match, and `$<name>` a named group. For example, with the regex `(\w+)@(\w+)` and the replacement `$2 at $1`, `ann@home` becomes `home at ann`.
 

@@ -17,6 +17,8 @@ Scripts live in one folder. By default it is the `scripts` folder in the app's d
 
 Edit scripts in any editor, then press **Run**. SpineWriter reads the file again each time, so the saved version is what runs. The `spinewriter.d.ts` file in the folder gives your editor autocompletion and checking.
 
+The Scripts tab lists the folder as a tree. Right-click a folder, or the empty space in the list, to create a **New script** or a **New package**. Right-click a script to **Delete** it. A new script goes in the folder of the script you have selected.
+
 ## Run a script
 
 1. Open a book.
@@ -58,10 +60,11 @@ export default defineScript(async (epub, ctx) => {
 | `ctx.checkpoint()` | Applies the changes made so far to the open book, as unsaved edits, and keeps running. Resolves with how many files were applied. Work applied this way survives a Cancel or a failure later in the run. Later changes are applied at the next checkpoint or at the end of the run. |
 | `ctx.save()` | Applies the changes made so far, then writes the book to its `.epub` file. Resolves when the file is written; rejects if the save fails. Use it to put long runs on disk as they go. |
 
-If the user edited a file after the script read it, a checkpoint skips that file and says so in the log, as it does at the end of a run. Checkpoints and saves do nothing on a dry run except log what they would apply.
 | `ctx.prompt(message, { default?, title?, okLabel? })` | Asks the user for text, such as the address of a page to read. Resolves with the text, or `null` if they cancel; check for `null` and stop. |
 | `ctx.confirm(message, { title?, okLabel? })` | Asks a yes or no question. Resolves `true` only when confirmed. |
 | `ctx.choose(message, choices, { default?, title?, okLabel? })` | Asks the user to pick one choice. A choice is a string, or `{ value, label }`. Resolves with the value picked, or `null` if they cancel. |
+
+If the user edited a file after the script read it, a checkpoint skips that file and says so in the log, as it does at the end of a run. Checkpoints and saves do nothing on a dry run except log what they would apply.
 
 A prompt waits its turn if another dialog is open, and it closes if the run is cancelled. The example "Scrape a web page" asks for its address with `ctx.prompt` and rejects anything that is not a web address.
 
@@ -106,7 +109,7 @@ Chapters you never call `dom()` on, or `setHtml()`, are left byte for byte as th
 Scripts can be split into several files.
 
 - A **script at the top** of the scripts folder is a one-off. It runs itself.
-- A **folder with a `main.ts`** is a package. Running any file in it runs that `main.ts`, and the other files in the folder are its modules. You can copy a whole package folder into the scripts folder.
+- A **folder with a `main.ts`** is a package. Running any file in it runs that `main.ts`, and the other files in the folder are its modules. You can copy a whole package folder into the scripts folder. In the Scripts tab a package starts collapsed: click its chevron to show its files, or click its name to open its `main.ts`.
 - A **folder without a `main.ts`** holds modules only. They can be edited and imported, but they have no Run.
 
 Modules are imported in two ways:
