@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200" viewBox="0 0 800 1200" role="img" aria-label="Page nine: that night Nao folds a second boat, and then a third.">
+<defs><pattern id="tone" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="2.5" fill="#222"/></pattern></defs><rect x="0" y="0" width="800" height="1200" fill="#ffffff" />
+<clipPath id="pg9-p0"><rect x="40" y="40" width="720" height="380"/></clipPath>
+<g clip-path="url(#pg9-p0)"><rect x="40" y="40" width="720" height="380" fill="#ffffff"/><rect x="0" y="0" width="720" height="380" fill="#ffffff" /><g transform="translate(200 240) scale(0.7)">
+<polygon points="-100,0 100,0 70,44 -70,44" fill="#b8862f" />
+<polygon points="-80,0 80,0 0,-92" fill="#f4ecd8" />
+<polygon points="0,-92 0,0 80,0" fill="#e7dcc0" />
+</g><g transform="translate(540 220) scale(0.6)">
+<polygon points="-100,0 100,0 70,44 -70,44" fill="#b8862f" />
+<polygon points="-80,0 80,0 0,-92" fill="#f4ecd8" />
+<polygon points="0,-92 0,0 80,0" fill="#e7dcc0" />
+</g></g>
+<rect x="40" y="40" width="720" height="380" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg9-p1"><rect x="40" y="450" width="720" height="380"/></clipPath>
+<g clip-path="url(#pg9-p1)"><rect x="40" y="450" width="720" height="380" fill="#ffffff"/><rect x="0" y="0" width="720" height="380" fill="url(#tone)" /><circle cx="360" cy="190" r="120" fill="#ffffff" /></g>
+<rect x="40" y="450" width="720" height="380" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg9-p2"><rect x="40" y="860" width="340" height="300"/></clipPath>
+<g clip-path="url(#pg9-p2)"><rect x="40" y="860" width="340" height="300" fill="#ffffff"/><rect x="0" y="0" width="340" height="300" fill="#ffffff" /><rect x="20" y="40" width="233.12" height="136.4" fill="#fff8e1" stroke="#111" stroke-width="2"/><text x="38" y="76" font-family="Georgia, serif" font-size="22" fill="#111">One for the sea.</text><text x="38" y="104.6" font-family="Georgia, serif" font-size="22" fill="#111">One for the</text><text x="38" y="133.2" font-family="Georgia, serif" font-size="22" fill="#111">harbour. One for</text><text x="38" y="161.8" font-family="Georgia, serif" font-size="22" fill="#111">Grandpa.</text></g>
+<rect x="40" y="860" width="340" height="300" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg9-p3"><rect x="420" y="860" width="340" height="300"/></clipPath>
+<g clip-path="url(#pg9-p3)"><rect x="420" y="860" width="340" height="300" fill="#ffffff"/><rect x="0" y="0" width="340" height="300" fill="#ffffff" /><rect x="30" y="120" width="281.92" height="88.4" rx="22" fill="#ffffff" stroke="#111" stroke-width="3"/><text x="170.96" y="162" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="24" fill="#111">Three boats, three</text><text x="170.96" y="193.2" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="24" fill="#111">journeys.</text></g>
+<rect x="420" y="860" width="340" height="300" fill="none" stroke="#111" stroke-width="8"/>
+</svg>

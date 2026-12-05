@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b"/></head>
+  <docTitle><text>Pip and the Moon</text></docTitle>
+  <navMap>
+    <navPoint id="np-1" playOrder="1"><navLabel><text>Page 1</text></navLabel><content src="text/page-01.xhtml"/></navPoint>
+    <navPoint id="np-2" playOrder="2"><navLabel><text>Page 2</text></navLabel><content src="text/page-02.xhtml"/></navPoint>
+    <navPoint id="np-3" playOrder="3"><navLabel><text>Page 3</text></navLabel><content src="text/page-03.xhtml"/></navPoint>
+    <navPoint id="np-4" playOrder="4"><navLabel><text>Page 4</text></navLabel><content src="text/page-04.xhtml"/></navPoint>
+    <navPoint id="np-5" playOrder="5"><navLabel><text>Page 5</text></navLabel><content src="text/page-05.xhtml"/></navPoint>
+    <navPoint id="np-6" playOrder="6"><navLabel><text>Page 6</text></navLabel><content src="text/page-06.xhtml"/></navPoint>
+    <navPoint id="np-7" playOrder="7"><navLabel><text>Page 7</text></navLabel><content src="text/page-07.xhtml"/></navPoint>
+    <navPoint id="np-8" playOrder="8"><navLabel><text>Page 8</text></navLabel><content src="text/page-08.xhtml"/></navPoint>
+  </navMap>
+</ncx>

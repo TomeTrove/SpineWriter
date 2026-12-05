@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200" viewBox="0 0 800 1200" role="img" aria-label="Page ten: the three boats sail together across the bay toward the lighthouse.">
+<defs><pattern id="tone" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="2.5" fill="#222"/></pattern></defs><rect x="0" y="0" width="800" height="1200" fill="#ffffff" />
+<clipPath id="pg10-p0"><rect x="40" y="40" width="720" height="900"/></clipPath>
+<g clip-path="url(#pg10-p0)"><rect x="40" y="40" width="720" height="900" fill="#ffffff"/><rect x="0" y="0" width="720" height="900" fill="#ffffff" /><rect x="0" y="480" width="720" height="420" fill="#7a7a7a" /><path d="M 20 510 q 30 -10 60 0 t 60 0 t 60 0" stroke="#a8a8a8" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 570 q 30 -10 60 0 t 60 0 t 60 0" stroke="#a8a8a8" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 630 q 30 -10 60 0 t 60 0 t 60 0" stroke="#a8a8a8" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 690 q 30 -10 60 0 t 60 0 t 60 0" stroke="#a8a8a8" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 750 q 30 -10 60 0 t 60 0 t 60 0" stroke="#a8a8a8" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 810 q 30 -10 60 0 t 60 0 t 60 0" stroke="#a8a8a8" stroke-width="4" fill="none" opacity="0.7"/><g transform="translate(220 360) scale(0.7)">
+<polygon points="-100,0 100,0 70,44 -70,44" fill="#b8862f" />
+<polygon points="-80,0 80,0 0,-92" fill="#f4ecd8" />
+<polygon points="0,-92 0,0 80,0" fill="#e7dcc0" />
+</g><g transform="translate(440 300) scale(0.6)">
+<polygon points="-100,0 100,0 70,44 -70,44" fill="#b8862f" />
+<polygon points="-80,0 80,0 0,-92" fill="#f4ecd8" />
+<polygon points="0,-92 0,0 80,0" fill="#e7dcc0" />
+</g><g transform="translate(580 420) scale(0.5)">
+<polygon points="-100,0 100,0 70,44 -70,44" fill="#b8862f" />
+<polygon points="-80,0 80,0 0,-92" fill="#f4ecd8" />
+<polygon points="0,-92 0,0 80,0" fill="#e7dcc0" />
+</g><polygon points="600,60 640,60 720,440 520,440" fill="#e6e6e6" opacity="0.6"/></g>
+<rect x="40" y="40" width="720" height="900" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg10-p1"><rect x="40" y="960" width="720" height="200"/></clipPath>
+<g clip-path="url(#pg10-p1)"><rect x="40" y="960" width="720" height="200" fill="#ffffff"/><rect x="0" y="0" width="720" height="200" fill="#ffffff" /><rect x="40" y="40" width="224.16000000000003" height="84.4" fill="#fff8e1" stroke="#111" stroke-width="2"/><text x="58" y="102" font-family="Georgia, serif" font-size="48" fill="#111">The End</text></g>
+<rect x="40" y="960" width="720" height="200" fill="none" stroke="#111" stroke-width="8"/>
+</svg>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200" viewBox="0 0 800 1200" role="img" aria-label="And that is how Pip and the moon became friends.">
+<defs><linearGradient id="a8" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f2a7a"/><stop offset="1" stop-color="#ff9ecb"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1200" fill="url(#a8)"/><circle cx="400" cy="420" r="380" fill="#fff3c4" opacity="0.18"/><circle cx="400" cy="420" r="200" fill="#fff3c4" /><g transform="translate(400 980) scale(2)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#ffb36b" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#ffb36b" />
+<polygon points="40,-30 20,-88 4,-40" fill="#ffb36b" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#ffb36b" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g><circle cx="120" cy="160" r="6" fill="#ffffff" opacity="0.85"/><circle cx="660" cy="220" r="5" fill="#ffffff" opacity="0.85"/><circle cx="200" cy="900" r="4" fill="#ffffff" opacity="0.85"/><circle cx="640" cy="760" r="4" fill="#ffffff" opacity="0.85"/><rect x="0" y="1080" width="800" height="120" fill="#6b5a9e" />
+</svg>

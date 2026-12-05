@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Inside the shed, a half-built boat rests on its frame.">
+<rect x="0" y="0" width="800" height="1000" fill="#c9a57a" /><rect x="60" y="620" width="680" height="60" fill="#8c6a4f" /><polygon points="120,620 680,620 420,420" fill="#e9d8bd" /><g transform="translate(180 720) scale(1.2)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#e1892a" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#e1892a" />
+<polygon points="40,-30 20,-88 4,-40" fill="#e1892a" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#e1892a" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g>
+</svg>

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="book-id">urn:uuid:6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a</dc:identifier>
+    <dc:title>الفانوس</dc:title>
+    <dc:creator>Ada Example</dc:creator>
+    <dc:language>ar</dc:language>
+    <dc:description>A girl lights an old lantern and shows a stranger the way home.</dc:description>
+    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="p1" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="text/story.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx" page-progression-direction="rtl">
+    <itemref idref="p1"/>
+    <itemref idref="p2"/>
+  </spine>
+</package>

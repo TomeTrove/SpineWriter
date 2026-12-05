@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Dusk falls on the village. Windows glow along the harbour.">
+<defs><linearGradient id="n1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b1d33"/><stop offset="1" stop-color="#1f3d60"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1000" fill="url(#n1)"/><circle cx="120" cy="120" r="2" fill="#ffffff" opacity="0.85"/><circle cx="640" cy="90" r="3" fill="#ffffff" opacity="0.85"/><circle cx="720" cy="300" r="2" fill="#ffffff" opacity="0.85"/><circle cx="200" cy="360" r="3" fill="#ffffff" opacity="0.85"/><circle cx="520" cy="200" r="2" fill="#ffffff" opacity="0.85"/>
+<circle cx="640" cy="220" r="133" fill="#fff3c4" opacity="0.18"/><circle cx="640" cy="220" r="70" fill="#fff3c4" /><rect x="0" y="780" width="800" height="220" fill="#1c2e3c" /><polygon points="0,780 260,640 520,780" fill="#162634" /><rect x="120" y="600" width="80" height="120" fill="#ffd36b" /><rect x="260" y="620" width="80" height="120" fill="#ffd36b" /><rect x="420" y="590" width="80" height="120" fill="#ffd36b" /><g transform="translate(640 300) scale(1.4)">
+<circle cx="0" cy="0" r="90" fill="#ffd36b" opacity="0.18"/>
+<rect x="-14" y="-58" width="28" height="10" fill="#3a3a44" />
+<rect x="-26" y="-48" width="52" height="92" fill="#ffd36b" rx="8"/><rect x="-18" y="-40" width="36" height="76" fill="#fff3c4" rx="6"/>
+<rect x="-30" y="44" width="60" height="10" fill="#3a3a44" />
+</g>
+</svg>

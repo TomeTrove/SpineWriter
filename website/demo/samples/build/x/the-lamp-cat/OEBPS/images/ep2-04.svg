@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Mara is at the tower window, a lantern in her hands.">
+<defs><linearGradient id="h1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a3d55"/><stop offset="1" stop-color="#4d6a86"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="600" fill="url(#h1)"/><rect x="0" y="560" width="800" height="440" fill="#2a5d7c" /><path d="M 20 590 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 652.8571428571429 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 715.7142857142857 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 778.5714285714286 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 841.4285714285714 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 904.2857142857142 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/>
+<polygon points="620,190.4 1320,100 1320,310" fill="#fff3c4" opacity="0.28"/>
+<polygon points="527.6,560 712.4,560 677.288,190.4 562.712,190.4" fill="#f2f2ef" />
+<rect x="562.712" y="186.4" width="114.57600000000001" height="14" fill="#c94a3a" />
+<rect x="573.8" y="232.4" width="92.4" height="12" fill="#c94a3a" />
+<rect x="555.3199999999999" y="140" width="129.36" height="50.4" fill="#fff3c4" />
+<polygon points="546.08,140 693.92,140 620,98" fill="#c94a3a" /><rect x="0" y="600" width="800" height="400" fill="#2a5d7c" /><g transform="translate(480 620) scale(0.9)">
+<rect x="-20" y="120" width="14" height="110" fill="#33364a" /><rect x="6" y="120" width="14" height="110" fill="#33364a" />
+<rect x="-40" y="40" width="80" height="100" fill="#7a4a2a" rx="18"/>
+<rect x="-64" y="52" width="22" height="80" fill="#7a4a2a" rx="11"/><rect x="42" y="52" width="22" height="80" fill="#7a4a2a" rx="11"/>
+<circle cx="0" cy="0" r="40" fill="#f1c9a0" />
+<path d="M -42 -6 q 4 -46 42 -42 q 40 -4 42 42 q -18 -26 -42 -28 q -26 2 -42 28 z" fill="#2b1d14"/>
+<circle cx="-14" cy="10" r="4" fill="#222" /><circle cx="14" cy="10" r="4" fill="#222" />
+<path d="M -10 52 q 10 -8 20 0" stroke="#7a3b2a" stroke-width="3" fill="none"/>
+</g><g transform="translate(340 620) scale(1.2)">
+<circle cx="0" cy="0" r="90" fill="#ffd36b" opacity="0.18"/>
+<rect x="-14" y="-58" width="28" height="10" fill="#3a3a44" />
+<rect x="-26" y="-48" width="52" height="92" fill="#ffd36b" rx="8"/><rect x="-18" y="-40" width="36" height="76" fill="#fff3c4" rx="6"/>
+<rect x="-30" y="44" width="60" height="10" fill="#3a3a44" />
+</g>
+</svg>

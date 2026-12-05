@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="book-id">urn:uuid:5b7d9e1f-2a4c-4e6b-8d0f-3a5c7e9b1d2f</dc:identifier>
+    <dc:title>The Paper Boat</dc:title>
+    <dc:creator>Ada Example</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:description>A girl folds a paper boat, and it sails away down the drain to the sea.</dc:description>
+    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+    <meta name="cover" content="cover-img"/>
+    <meta property="rendition:layout">pre-paginated</meta>
+    <meta property="rendition:spread">none</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="images-page-01-svg" href="images/page-01.svg" media-type="image/svg+xml"/>
+    <item id="images-page-02-svg" href="images/page-02.svg" media-type="image/svg+xml"/>
+    <item id="images-page-03-svg" href="images/page-03.svg" media-type="image/svg+xml"/>
+    <item id="images-page-04-svg" href="images/page-04.svg" media-type="image/svg+xml"/>
+    <item id="images-page-05-svg" href="images/page-05.svg" media-type="image/svg+xml"/>
+    <item id="images-page-06-svg" href="images/page-06.svg" media-type="image/svg+xml"/>
+    <item id="images-page-07-svg" href="images/page-07.svg" media-type="image/svg+xml"/>
+    <item id="images-page-08-svg" href="images/page-08.svg" media-type="image/svg+xml"/>
+    <item id="images-page-09-svg" href="images/page-09.svg" media-type="image/svg+xml"/>
+    <item id="images-page-10-svg" href="images/page-10.svg" media-type="image/svg+xml"/>
+    <item id="p1" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="text/page-01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p3" href="text/page-02.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p4" href="text/page-03.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p5" href="text/page-04.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p6" href="text/page-05.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p7" href="text/page-06.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p8" href="text/page-07.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p9" href="text/page-08.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p10" href="text/page-09.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p11" href="text/page-10.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx" page-progression-direction="rtl">
+    <itemref idref="p1"/>
+    <itemref idref="p2"/>
+    <itemref idref="p3"/>
+    <itemref idref="p4"/>
+    <itemref idref="p5"/>
+    <itemref idref="p6"/>
+    <itemref idref="p7"/>
+    <itemref idref="p8"/>
+    <itemref idref="p9"/>
+    <itemref idref="p10"/>
+    <itemref idref="p11"/>
+  </spine>
+</package>

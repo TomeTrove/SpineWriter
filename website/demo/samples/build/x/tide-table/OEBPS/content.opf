@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="book-id">urn:uuid:2f4a6c8e-1b3d-4f5a-9c7e-0a2b4d6f8a1c</dc:identifier>
+    <dc:title>Tide Table</dc:title>
+    <dc:creator>Ada Example</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:description>Five short poems about the sea, the shore and a lamp kept lit at night.</dc:description>
+    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="p1" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="text/poem-01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p3" href="text/poem-02.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p4" href="text/poem-03.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p5" href="text/poem-04.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p6" href="text/poem-05.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="p1"/>
+    <itemref idref="p2"/>
+    <itemref idref="p3"/>
+    <itemref idref="p4"/>
+    <itemref idref="p5"/>
+    <itemref idref="p6"/>
+  </spine>
+</package>

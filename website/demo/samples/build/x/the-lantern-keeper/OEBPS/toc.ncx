@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:3c9e4f1a-7b2d-4e8a-9f60-2d5c8b1e7a40"/></head>
+  <docTitle><text>The Lantern Keeper</text></docTitle>
+  <navMap>
+    <navPoint id="np-1" playOrder="1"><navLabel><text>The Lighthouse</text></navLabel><content src="text/ch01.xhtml"/></navPoint>
+    <navPoint id="np-2" playOrder="2"><navLabel><text>A Letter from the Harbour</text></navLabel><content src="text/ch02.xhtml"/></navPoint>
+    <navPoint id="np-3" playOrder="3"><navLabel><text>The Reply</text></navLabel><content src="text/ch03.xhtml"/></navPoint>
+    <navPoint id="np-4" playOrder="4"><navLabel><text>The Harbour at Dusk</text></navLabel><content src="text/ch04.xhtml"/></navPoint>
+    <navPoint id="np-5" playOrder="5"><navLabel><text>The Council's Letter</text></navLabel><content src="text/ch05.xhtml"/></navPoint>
+    <navPoint id="np-6" playOrder="6"><navLabel><text>Fog Comes In</text></navLabel><content src="text/ch06.xhtml"/></navPoint>
+    <navPoint id="np-7" playOrder="7"><navLabel><text>The Lamp Room</text></navLabel><content src="text/ch07.xhtml"/></navPoint>
+    <navPoint id="np-8" playOrder="8"><navLabel><text>The Last Lamp</text></navLabel><content src="text/ch08.xhtml"/></navPoint>
+    <navPoint id="np-9" playOrder="9"><navLabel><text>Morning Letters</text></navLabel><content src="text/ch09.xhtml"/></navPoint>
+    <navPoint id="np-10" playOrder="10"><navLabel><text>The Keeper's Hand</text></navLabel><content src="text/ch10.xhtml"/></navPoint>
+  </navMap>
+</ncx>

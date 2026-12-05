@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200" viewBox="0 0 800 1200" role="img" aria-label="Page eight: Nao holds the wet boat up to her grandfather. He is smiling.">
+<defs><pattern id="tone" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="2.5" fill="#222"/></pattern></defs><rect x="0" y="0" width="800" height="1200" fill="#ffffff" />
+<clipPath id="pg8-p0"><rect x="40" y="40" width="720" height="540"/></clipPath>
+<g clip-path="url(#pg8-p0)"><rect x="40" y="40" width="720" height="540" fill="#ffffff"/><rect x="0" y="0" width="720" height="540" fill="#ffffff" /><g transform="translate(360 330) scale(1.3)">
+<polygon points="-100,0 100,0 70,44 -70,44" fill="#b8862f" />
+<polygon points="-80,0 80,0 0,-92" fill="#f4ecd8" />
+<polygon points="0,-92 0,0 80,0" fill="#e7dcc0" />
+</g><circle cx="620" cy="430" r="48" fill="#e8e8e8" stroke="#111" stroke-width="4"/></g>
+<rect x="40" y="40" width="720" height="540" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg8-p1"><rect x="40" y="610" width="340" height="300"/></clipPath>
+<g clip-path="url(#pg8-p1)"><rect x="40" y="610" width="340" height="300" fill="#ffffff"/><rect x="0" y="0" width="340" height="300" fill="#ffffff" /><rect x="30" y="60" width="212.48000000000002" height="98.8" rx="22" fill="#ffffff" stroke="#111" stroke-width="3"/><text x="136.24" y="106" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="28" fill="#111">It is a bit</text><text x="136.24" y="142.4" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="28" fill="#111">soggy.</text></g>
+<rect x="40" y="610" width="340" height="300" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg8-p2"><rect x="420" y="610" width="340" height="300"/></clipPath>
+<g clip-path="url(#pg8-p2)"><rect x="420" y="610" width="340" height="300" fill="#ffffff"/><rect x="0" y="0" width="340" height="300" fill="url(#tone)" /><line x1="290" y1="150" x2="370" y2="150" stroke="#111" stroke-width="4"/><line x1="273.92304845413264" y1="210" x2="343.20508075688775" y2="250" stroke="#111" stroke-width="4"/><line x1="230" y1="253.92304845413264" x2="270" y2="323.2050807568877" stroke="#111" stroke-width="4"/><line x1="170" y1="270" x2="170" y2="350" stroke="#111" stroke-width="4"/><line x1="110.00000000000003" y1="253.92304845413264" x2="70.00000000000004" y2="323.20508075688775" stroke="#111" stroke-width="4"/><line x1="66.07695154586736" y1="210" x2="-3.205080756887753" y2="250" stroke="#111" stroke-width="4"/><line x1="50" y1="150.00000000000003" x2="-30" y2="150.00000000000003" stroke="#111" stroke-width="4"/><line x1="66.07695154586737" y1="89.99999999999999" x2="-3.2050807568877246" y2="49.99999999999997" stroke="#111" stroke-width="4"/><line x1="109.99999999999994" y1="46.07695154586739" x2="69.99999999999991" y2="-23.205080756887696" stroke="#111" stroke-width="4"/><line x1="169.99999999999997" y1="30" x2="169.99999999999997" y2="-50" stroke="#111" stroke-width="4"/><line x1="230" y1="46.076951545867374" x2="270" y2="-23.205080756887725" stroke="#111" stroke-width="4"/><line x1="273.92304845413264" y1="89.99999999999994" x2="343.2050807568877" y2="49.999999999999915" stroke="#111" stroke-width="4"/></g>
+<rect x="420" y="610" width="340" height="300" fill="none" stroke="#111" stroke-width="8"/>
+<clipPath id="pg8-p3"><rect x="40" y="930" width="720" height="230"/></clipPath>
+<g clip-path="url(#pg8-p3)"><rect x="40" y="930" width="720" height="230" fill="#ffffff"/><rect x="0" y="0" width="720" height="230" fill="#ffffff" /><rect x="380" y="40" width="228.16000000000003" height="98.8" rx="22" fill="#ffffff" stroke="#111" stroke-width="3"/><text x="494.08000000000004" y="86" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="28" fill="#111">Then it is a</text><text x="494.08000000000004" y="122.4" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="28" fill="#111">brave boat.</text></g>
+<rect x="40" y="930" width="720" height="230" fill="none" stroke="#111" stroke-width="8"/>
+</svg>

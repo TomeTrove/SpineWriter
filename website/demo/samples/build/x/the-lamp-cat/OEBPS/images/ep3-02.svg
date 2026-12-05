@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="The cat walks along the cliff path, tail up, a little wet.">
+<defs><linearGradient id="c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4c58a"/><stop offset="1" stop-color="#f9e4c4"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1000" fill="url(#c1)"/><rect x="0" y="680" width="800" height="320" fill="#2a5d7c" /><path d="M 20 710 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 755.7142857142857 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 801.4285714285714 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 847.1428571428571 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 892.8571428571429 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 938.5714285714286 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><polygon points="0,680 300,560 800,700 800,1000 0,1000" fill="#6e8a4a" /><g transform="translate(340 760) scale(1.5)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#e1892a" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#e1892a" />
+<polygon points="40,-30 20,-88 4,-40" fill="#e1892a" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#e1892a" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g>
+</svg>

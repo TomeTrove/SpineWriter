@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Pell sits by the stove with a basket of fish.">
+<rect x="0" y="0" width="800" height="1000" fill="#c9a57a" /><g transform="translate(400 540) scale(0.9)">
+<rect x="-20" y="120" width="14" height="110" fill="#33364a" /><rect x="6" y="120" width="14" height="110" fill="#33364a" />
+<rect x="-40" y="40" width="80" height="100" fill="#7a4a2a" rx="18"/>
+<rect x="-64" y="52" width="22" height="80" fill="#7a4a2a" rx="11"/><rect x="42" y="52" width="22" height="80" fill="#7a4a2a" rx="11"/>
+<circle cx="0" cy="0" r="40" fill="#f1c9a0" />
+<path d="M -42 -6 q 4 -46 42 -42 q 40 -4 42 42 q -18 -26 -42 -28 q -26 2 -42 28 z" fill="#2b1d14"/>
+<circle cx="-14" cy="10" r="4" fill="#222" /><circle cx="14" cy="10" r="4" fill="#222" />
+<path d="M -10 44 q 10 10 20 0" stroke="#7a3b2a" stroke-width="3" fill="none"/>
+</g><circle cx="640" cy="760" r="60" fill="#8c6a4f" />
+</svg>

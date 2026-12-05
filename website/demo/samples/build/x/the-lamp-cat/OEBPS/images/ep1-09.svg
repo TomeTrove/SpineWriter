@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="The cat walks down the stair with its tail held high.">
+<rect x="0" y="0" width="800" height="1000" fill="#1c1410" /><g transform="translate(400 260) scale(1)">
+<circle cx="0" cy="0" r="90" fill="#ffd36b" opacity="0.18"/>
+<rect x="-14" y="-58" width="28" height="10" fill="#3a3a44" />
+<rect x="-26" y="-48" width="52" height="92" fill="#ffd36b" rx="8"/><rect x="-18" y="-40" width="36" height="76" fill="#fff3c4" rx="6"/>
+<rect x="-30" y="44" width="60" height="10" fill="#3a3a44" />
+</g><g transform="translate(400 780) scale(1.6)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#e1892a" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#e1892a" />
+<polygon points="40,-30 20,-88 4,-40" fill="#e1892a" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#e1892a" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g>
+</svg>

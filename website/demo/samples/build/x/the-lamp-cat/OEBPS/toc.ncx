@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:8a1f2c3d-4e5b-4a6c-9d7e-1f2a3b4c5d6e"/></head>
+  <docTitle><text>The Lamp Cat</text></docTitle>
+  <navMap>
+    <navPoint id="np-1" playOrder="1"><navLabel><text>Episode 1: The Attic</text></navLabel><content src="text/episode1.xhtml"/></navPoint>
+    <navPoint id="np-2" playOrder="2"><navLabel><text>Episode 2: The Storm</text></navLabel><content src="text/episode2.xhtml"/></navPoint>
+    <navPoint id="np-3" playOrder="3"><navLabel><text>Episode 3: The Return</text></navLabel><content src="text/episode3.xhtml"/></navPoint>
+  </navMap>
+</ncx>

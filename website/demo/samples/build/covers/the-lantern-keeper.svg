@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1800" viewBox="0 0 1200 1800" role="img" aria-label="The Lantern Keeper, a lighthouse on a dark sea">
+<defs><linearGradient id="c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d1b2a"/><stop offset="1" stop-color="#2a4f6e"/></linearGradient></defs>
+<rect x="0" y="0" width="1200" height="1800" fill="url(#c1)"/><circle cx="160" cy="200" r="2" fill="#ffffff" opacity="0.85"/><circle cx="620" cy="130" r="3" fill="#ffffff" opacity="0.85"/><circle cx="980" cy="300" r="2" fill="#ffffff" opacity="0.85"/><circle cx="300" cy="520" r="3" fill="#ffffff" opacity="0.85"/><circle cx="860" cy="620" r="2" fill="#ffffff" opacity="0.85"/>
+<circle cx="900" cy="440" r="171" fill="#fff3c4" opacity="0.18"/><circle cx="900" cy="440" r="90" fill="#fff3c4" /><rect x="0" y="1260" width="1200" height="540" fill="#14334a" /><path d="M 20 1290 q 30 -10 60 0 t 60 0 t 60 0" stroke="#2a5d7c" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 1367.142857142857 q 30 -10 60 0 t 60 0 t 60 0" stroke="#2a5d7c" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 1444.2857142857142 q 30 -10 60 0 t 60 0 t 60 0" stroke="#2a5d7c" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 1521.4285714285713 q 30 -10 60 0 t 60 0 t 60 0" stroke="#2a5d7c" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 1598.5714285714284 q 30 -10 60 0 t 60 0 t 60 0" stroke="#2a5d7c" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 1675.7142857142858 q 30 -10 60 0 t 60 0 t 60 0" stroke="#2a5d7c" stroke-width="4" fill="none" opacity="0.7"/><polygon points="600,591.2 1300,460 1300,670" fill="#fff3c4" opacity="0.28"/>
+<polygon points="432.8,1260 767.2,1260 703.664,591.2 496.336,591.2" fill="#f2f2ef" />
+<rect x="496.336" y="587.2" width="207.32799999999997" height="14" fill="#c94a3a" />
+<rect x="516.4" y="667.2" width="167.2" height="12" fill="#c94a3a" />
+<rect x="482.96000000000004" y="500" width="234.07999999999996" height="91.2" fill="#fff3c4" />
+<polygon points="466.24,500 733.76,500 600,424" fill="#c94a3a" />
+<rect x="0" y="1260" width="1200" height="40" fill="#0a2233" />
+<text x="600" y="1520" text-anchor="middle" font-family="Georgia, serif" font-size="128" fill="#fff3c4">The Lantern</text>
+<text x="600" y="1670" text-anchor="middle" font-family="Georgia, serif" font-size="128" fill="#fff3c4">Keeper</text>
+</svg>

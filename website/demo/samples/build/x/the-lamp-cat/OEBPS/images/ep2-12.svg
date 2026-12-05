@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Title card: the boat is safe, and the storm is passing.">
+<defs><linearGradient id="n1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b1d33"/><stop offset="1" stop-color="#1f3d60"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1000" fill="url(#n1)"/><circle cx="120" cy="120" r="2" fill="#ffffff" opacity="0.85"/><circle cx="640" cy="90" r="3" fill="#ffffff" opacity="0.85"/><circle cx="720" cy="300" r="2" fill="#ffffff" opacity="0.85"/><circle cx="200" cy="360" r="3" fill="#ffffff" opacity="0.85"/><circle cx="520" cy="200" r="2" fill="#ffffff" opacity="0.85"/>
+<circle cx="640" cy="220" r="133" fill="#fff3c4" opacity="0.18"/><circle cx="640" cy="220" r="70" fill="#fff3c4" /><rect x="0" y="780" width="800" height="220" fill="#1c2e3c" /><polygon points="0,780 260,640 520,780" fill="#162634" /><rect x="120" y="120" width="540" height="115.60000000000001" fill="#fff8e1" stroke="#111" stroke-width="2"/><text x="138" y="170" font-family="Georgia, serif" font-size="36" fill="#111">Next time: morning, and a</text><text x="138" y="216.8" font-family="Georgia, serif" font-size="36" fill="#111">letter.</text>
+</svg>

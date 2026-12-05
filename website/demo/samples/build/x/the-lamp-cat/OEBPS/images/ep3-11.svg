@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="The lighthouse lamp comes on, far above the village.">
+<defs><linearGradient id="n1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b1d33"/><stop offset="1" stop-color="#1f3d60"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1000" fill="url(#n1)"/><circle cx="120" cy="120" r="2" fill="#ffffff" opacity="0.85"/><circle cx="640" cy="90" r="3" fill="#ffffff" opacity="0.85"/><circle cx="720" cy="300" r="2" fill="#ffffff" opacity="0.85"/><circle cx="200" cy="360" r="3" fill="#ffffff" opacity="0.85"/><circle cx="520" cy="200" r="2" fill="#ffffff" opacity="0.85"/>
+<circle cx="640" cy="220" r="133" fill="#fff3c4" opacity="0.18"/><circle cx="640" cy="220" r="70" fill="#fff3c4" /><rect x="0" y="780" width="800" height="220" fill="#1c2e3c" /><polygon points="0,780 260,640 520,780" fill="#162634" /><polygon points="620,322.4 1320,220 1320,430" fill="#fff3c4" opacity="0.28"/>
+<polygon points="505.6,780 734.4,780 690.928,322.4 549.072,322.4" fill="#f2f2ef" />
+<rect x="549.072" y="318.4" width="141.856" height="14" fill="#c94a3a" />
+<rect x="562.8" y="374.4" width="114.4" height="12" fill="#c94a3a" />
+<rect x="539.92" y="260" width="160.16" height="62.4" fill="#fff3c4" />
+<polygon points="528.48,260 711.52,260 620,208" fill="#c94a3a" />
+</svg>

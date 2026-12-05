@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="book-id">urn:uuid:8a1f2c3d-4e5b-4a6c-9d7e-1f2a3b4c5d6e</dc:identifier>
+    <dc:title>The Lamp Cat</dc:title>
+    <dc:creator>Ada Example</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:description>A cat finds a lantern in an attic and helps keep a lighthouse lit through a storm.</dc:description>
+    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+    <meta name="cover" content="cover-img"/>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="css" href="style.css" media-type="text/css"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="images-ep1-01-svg" href="images/ep1-01.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-02-svg" href="images/ep1-02.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-03-svg" href="images/ep1-03.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-04-svg" href="images/ep1-04.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-05-svg" href="images/ep1-05.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-06-svg" href="images/ep1-06.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-07-svg" href="images/ep1-07.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-08-svg" href="images/ep1-08.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-09-svg" href="images/ep1-09.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-10-svg" href="images/ep1-10.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-11-svg" href="images/ep1-11.svg" media-type="image/svg+xml"/>
+    <item id="images-ep1-12-svg" href="images/ep1-12.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-01-svg" href="images/ep2-01.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-02-svg" href="images/ep2-02.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-03-svg" href="images/ep2-03.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-04-svg" href="images/ep2-04.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-05-svg" href="images/ep2-05.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-06-svg" href="images/ep2-06.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-07-svg" href="images/ep2-07.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-08-svg" href="images/ep2-08.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-09-svg" href="images/ep2-09.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-10-svg" href="images/ep2-10.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-11-svg" href="images/ep2-11.svg" media-type="image/svg+xml"/>
+    <item id="images-ep2-12-svg" href="images/ep2-12.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-01-svg" href="images/ep3-01.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-02-svg" href="images/ep3-02.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-03-svg" href="images/ep3-03.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-04-svg" href="images/ep3-04.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-05-svg" href="images/ep3-05.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-06-svg" href="images/ep3-06.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-07-svg" href="images/ep3-07.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-08-svg" href="images/ep3-08.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-09-svg" href="images/ep3-09.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-10-svg" href="images/ep3-10.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-11-svg" href="images/ep3-11.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-12-svg" href="images/ep3-12.svg" media-type="image/svg+xml"/>
+    <item id="images-ep3-13-svg" href="images/ep3-13.svg" media-type="image/svg+xml"/>
+    <item id="p1" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="text/episode1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p3" href="text/episode2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p4" href="text/episode3.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="p1"/>
+    <itemref idref="p2"/>
+    <itemref idref="p3"/>
+    <itemref idref="p4"/>
+  </spine>
+</package>

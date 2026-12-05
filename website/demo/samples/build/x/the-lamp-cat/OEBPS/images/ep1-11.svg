@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="The cat sits beside the chair and begins to purr.">
+<rect x="0" y="0" width="800" height="1000" fill="#e9d8bd" /><rect x="0" y="700" width="800" height="300" fill="#b98d63" />
+<rect x="520" y="160" width="200" height="260" fill="#9ccde0" stroke="#5b4630" stroke-width="12"/>
+<rect x="0" y="230" width="240" height="8" fill="#8c6a4f" /><rect x="40" y="430" width="120" height="220" fill="#8c6a4f" rx="6"/><g transform="translate(600 520) scale(0.9)">
+<rect x="-20" y="120" width="14" height="110" fill="#33364a" /><rect x="6" y="120" width="14" height="110" fill="#33364a" />
+<rect x="-40" y="40" width="80" height="100" fill="#2f6f8f" rx="18"/>
+<rect x="-64" y="52" width="22" height="80" fill="#2f6f8f" rx="11"/><rect x="42" y="52" width="22" height="80" fill="#2f6f8f" rx="11"/>
+<circle cx="0" cy="0" r="40" fill="#f1c9a0" />
+<path d="M -42 -6 q 4 -46 42 -42 q 40 -4 42 42 q -18 -26 -42 -28 q -26 2 -42 28 z" fill="#5a3b1e"/>
+<circle cx="-14" cy="10" r="4" fill="#222" /><circle cx="14" cy="10" r="4" fill="#222" />
+<path d="M -10 44 q 10 10 20 0" stroke="#7a3b2a" stroke-width="3" fill="none"/>
+</g><g transform="translate(230 780) scale(1.4)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#e1892a" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#e1892a" />
+<polygon points="40,-30 20,-88 4,-40" fill="#e1892a" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#e1892a" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g><polygon points="80,183 110,183 180,600" fill="#ffffff" stroke="#111" stroke-width="3" stroke-linejoin="round"/><rect x="40" y="120" width="208.00000000000003" height="65" rx="22" fill="#ffffff" stroke="#111" stroke-width="3"/><text x="144" y="168" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="30" fill="#111">Purr purr.</text>
+</svg>

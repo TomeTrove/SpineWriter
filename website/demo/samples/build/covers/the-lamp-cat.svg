@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1800" viewBox="0 0 1200 1800" role="img" aria-label="The Lamp Cat, an orange cat beside two lanterns">
+<rect x="0" y="0" width="1200" height="1800" fill="#fff6e6" /><defs><linearGradient id="c2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#bfe3ff"/><stop offset="1" stop-color="#eaf7ff"/></linearGradient></defs>
+<rect x="0" y="0" width="1200" height="900" fill="url(#c2)"/><g transform="translate(180 220) scale(1.2)" opacity="0.92">
+<circle cx="0" cy="0" r="40" fill="#ffffff" /><circle cx="44" cy="-14" r="52" fill="#ffffff" /><circle cx="96" cy="0" r="40" fill="#ffffff" /><rect x="-40" y="0" width="136" height="40" fill="#ffffff" />
+</g><g transform="translate(780 340) scale(0.9)" opacity="0.92">
+<circle cx="0" cy="0" r="40" fill="#ffffff" /><circle cx="44" cy="-14" r="52" fill="#ffffff" /><circle cx="96" cy="0" r="40" fill="#ffffff" /><rect x="-40" y="0" width="136" height="40" fill="#ffffff" />
+</g>
+<g transform="translate(600 930) scale(2.6)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#e1892a" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#e1892a" />
+<polygon points="40,-30 20,-88 4,-40" fill="#e1892a" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#e1892a" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g><g transform="translate(960 1220) scale(1.6)">
+<circle cx="0" cy="0" r="90" fill="#ffd36b" opacity="0.18"/>
+<rect x="-14" y="-58" width="28" height="10" fill="#3a3a44" />
+<rect x="-26" y="-48" width="52" height="92" fill="#ffd36b" rx="8"/><rect x="-18" y="-40" width="36" height="76" fill="#fff3c4" rx="6"/>
+<rect x="-30" y="44" width="60" height="10" fill="#3a3a44" />
+</g><g transform="translate(240 1300) scale(1.1)">
+<circle cx="0" cy="0" r="90" fill="#ffd36b" opacity="0.18"/>
+<rect x="-14" y="-58" width="28" height="10" fill="#3a3a44" />
+<rect x="-26" y="-48" width="52" height="92" fill="#ffd36b" rx="8"/><rect x="-18" y="-40" width="36" height="76" fill="#fff3c4" rx="6"/>
+<rect x="-30" y="44" width="60" height="10" fill="#3a3a44" />
+</g>
+<rect x="0" y="1480" width="1200" height="320" fill="#7bbf7a" />
+<text x="600" y="140" text-anchor="middle" font-family="Arial, sans-serif" font-size="34" fill="#8a4b00">A webtoon in three episodes</text>
+<text x="600" y="1600" text-anchor="middle" font-family="Arial Black, Arial, sans-serif" font-size="150" fill="#2b2b2b">The Lamp</text>
+<text x="600" y="1750" text-anchor="middle" font-family="Arial Black, Arial, sans-serif" font-size="150" fill="#2b2b2b">Cat</text>
+</svg>

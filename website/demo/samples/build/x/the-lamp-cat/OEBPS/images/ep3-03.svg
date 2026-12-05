@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Tomas waves from the boat shed doorway.">
+<defs><linearGradient id="c1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4c58a"/><stop offset="1" stop-color="#f9e4c4"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1000" fill="url(#c1)"/><rect x="0" y="680" width="800" height="320" fill="#2a5d7c" /><path d="M 20 710 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 755.7142857142857 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 801.4285714285714 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 847.1428571428571 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 20 892.8571428571429 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><path d="M 60 938.5714285714286 q 30 -10 60 0 t 60 0 t 60 0" stroke="#3e7aa0" stroke-width="4" fill="none" opacity="0.7"/><polygon points="0,680 300,560 800,700 800,1000 0,1000" fill="#6e8a4a" /><g transform="translate(560 660) scale(0.9)">
+<rect x="-20" y="120" width="14" height="110" fill="#33364a" /><rect x="6" y="120" width="14" height="110" fill="#33364a" />
+<rect x="-40" y="40" width="80" height="100" fill="#2f6f8f" rx="18"/>
+<rect x="-64" y="52" width="22" height="80" fill="#2f6f8f" rx="11"/><rect x="42" y="52" width="22" height="80" fill="#2f6f8f" rx="11"/>
+<circle cx="0" cy="0" r="40" fill="#f1c9a0" />
+<path d="M -42 -6 q 4 -46 42 -42 q 40 -4 42 42 q -18 -26 -42 -28 q -26 2 -42 28 z" fill="#5a3b1e"/>
+<circle cx="-14" cy="10" r="4" fill="#222" /><circle cx="14" cy="10" r="4" fill="#222" />
+<path d="M -10 44 q 10 10 20 0" stroke="#7a3b2a" stroke-width="3" fill="none"/>
+</g><polygon points="160,203 190,203 480,620" fill="#ffffff" stroke="#111" stroke-width="3" stroke-linejoin="round"/><rect x="120" y="140" width="241.60000000000002" height="65" rx="22" fill="#ffffff" stroke="#111" stroke-width="3"/><text x="240.8" y="188" text-anchor="middle" font-family="Comic Sans MS, Arial, sans-serif" font-size="30" fill="#111">You made it!</text>
+</svg>

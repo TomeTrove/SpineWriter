@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1800" viewBox="0 0 1200 1800" role="img" aria-label="Pip and the Moon, a cat looking up at a big moon">
+<defs><linearGradient id="c4" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f2a7a"/><stop offset="1" stop-color="#ff9ecb"/></linearGradient></defs>
+<rect x="0" y="0" width="1200" height="1800" fill="url(#c4)"/><circle cx="600" cy="620" r="418" fill="#fff3c4" opacity="0.18"/><circle cx="600" cy="620" r="220" fill="#fff3c4" /><circle cx="140" cy="180" r="6" fill="#ffffff" opacity="0.85"/><circle cx="1010" cy="240" r="5" fill="#ffffff" opacity="0.85"/><circle cx="220" cy="980" r="5" fill="#ffffff" opacity="0.85"/><circle cx="960" cy="1000" r="6" fill="#ffffff" opacity="0.85"/><circle cx="600" cy="1400" r="4" fill="#ffffff" opacity="0.85"/>
+<g transform="translate(600 1140) scale(1.8)">
+<ellipse cx="0" cy="0" rx="46" ry="58" fill="#4d4a7e" />
+<polygon points="-40,-30 -20,-88 -4,-40" fill="#4d4a7e" />
+<polygon points="40,-30 20,-88 4,-40" fill="#4d4a7e" />
+<circle cx="-17" cy="-22" r="6" fill="#ffd36b" /><circle cx="17" cy="-22" r="6" fill="#ffd36b" />
+<circle cx="-17" cy="-22" r="2" fill="#111" /><circle cx="17" cy="-22" r="2" fill="#111" />
+<polygon points="0,-8 -5,0 5,0" fill="#e88f8f" />
+<path d="M 44 36 q 30 -10 36 -48" stroke="#4d4a7e" stroke-width="10" fill="none" stroke-linecap="round"/>
+</g><rect x="0" y="1520" width="1200" height="280" fill="#7aa8ff" />
+<text x="600" y="1700" text-anchor="middle" font-family="Georgia, serif" font-size="140" fill="#ffffff">Pip and the Moon</text>
+</svg>

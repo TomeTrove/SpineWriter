@@ -1,0 +1,4 @@
+body { font-family: Arial, sans-serif; margin: 0; }
+h1 { font-size: 1.2em; text-align: center; margin: 1.2em 0; }
+.panel { margin: 0; line-height: 0; }
+.panel img { width: 100%; height: auto; display: block; }

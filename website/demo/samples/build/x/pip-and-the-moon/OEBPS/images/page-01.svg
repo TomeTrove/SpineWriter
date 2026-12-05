@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200" viewBox="0 0 800 1200" role="img" aria-label="Pip lived in a small house at the top of a hill.">
+<defs><linearGradient id="a1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f2a7a"/><stop offset="1" stop-color="#ff9ecb"/></linearGradient></defs>
+<rect x="0" y="0" width="800" height="1200" fill="url(#a1)"/><circle cx="120" cy="160" r="6" fill="#ffffff" opacity="0.85"/><circle cx="660" cy="220" r="5" fill="#ffffff" opacity="0.85"/><circle cx="560" cy="520" r="4" fill="#ffffff" opacity="0.85"/><rect x="260" y="740" width="280" height="260" fill="#4d4a7e" /><polygon points="230,740 400,620 570,740" fill="#3a3766" /><rect x="340" y="820" width="60" height="90" fill="#ffd36b" /><rect x="0" y="1000" width="800" height="200" fill="#6b5a9e" />
+</svg>

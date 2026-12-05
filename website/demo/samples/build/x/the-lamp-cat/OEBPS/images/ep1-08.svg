@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000" viewBox="0 0 800 1000" role="img" aria-label="Through the door, a narrow stair leads down into the dark.">
+<rect x="0" y="0" width="800" height="1000" fill="#1c1410" /><rect x="300" y="0" width="200" height="1000" fill="#3a2a1e" /><polygon points="300,600 500,600 500,1000 300,1000" fill="#2d2118" /><g transform="translate(400 400) scale(1.2)">
+<circle cx="0" cy="0" r="90" fill="#ffd36b" opacity="0.18"/>
+<rect x="-14" y="-58" width="28" height="10" fill="#3a3a44" />
+<rect x="-26" y="-48" width="52" height="92" fill="#ffd36b" rx="8"/><rect x="-18" y="-40" width="36" height="76" fill="#fff3c4" rx="6"/>
+<rect x="-30" y="44" width="60" height="10" fill="#3a3a44" />
+</g>
+</svg>
