@@ -9,7 +9,7 @@ import { WindowFrame } from "./WindowFrame.tsx";
 export function Showcase() {
   const reduce = useReducedMotion();
   return (
-    <div className="flex flex-col gap-20">
+    <div className="flex flex-col gap-14 md:gap-20">
       {SHOWCASE.map((shot, i) => (
         <motion.figure
           key={shot.image}

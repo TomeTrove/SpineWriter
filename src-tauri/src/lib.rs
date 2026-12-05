@@ -1,8 +1,12 @@
 mod chrome;
 mod epub;
+mod export_txt;
 mod external;
 mod identifiers;
+mod import;
+mod open_doc;
 mod lookup;
+mod mobi;
 mod people;
 mod media;
 mod range;
@@ -420,6 +424,9 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
 
     let sep_open = PredefinedMenuItem::separator(app)?;
     let sep_save = PredefinedMenuItem::separator(app)?;
+    let export_mobi_item = MenuItem::with_id(app, "export_mobi", "As MOBI…", true, None::<&str>)?;
+    let export_text_item = MenuItem::with_id(app, "export_txt", "As Text…", true, None::<&str>)?;
+    let export_menu = Submenu::with_items(app, "Export", true, &[&export_mobi_item, &export_text_item])?;
     let format_current = MenuItem::with_id(app, "format", "Format Current", true, None::<&str>)?;
     let format_all = MenuItem::with_id(app, "format_all", "Format All", true, None::<&str>)?;
     let format_menu = Submenu::with_items(app, "Format", true, &[&format_current, &format_all])?;
@@ -438,6 +445,7 @@ fn build_menu(app: &AppHandle, recent: &[PathBuf]) -> tauri::Result<Menu<Wry>> {
             &sep_open,
             &save,
             &save_as,
+            &export_menu,
             &sep_save,
             &sep_quit,
             &quit,
@@ -541,6 +549,68 @@ async fn read_text(name: String, state: State<'_, BookState>) -> Result<String, 
 async fn read_bytes(name: String, app: AppHandle) -> Result<tauri::ipc::Response, String> {
     let bytes = blocking(move || read_working(&app, &name)).await?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Writes the open book as one plain text file. `opf` is the package file's current name. The
+/// caller syncs the working book first, so unsaved edits are included. Resolves with the size in bytes.
+#[tauri::command]
+async fn export_txt(opf: String, dest: String, app: AppHandle) -> Result<usize, String> {
+    blocking(move || {
+        let read = |name: &str| -> Result<String, String> {
+            read_working(&app, name).and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+        };
+        let text = export_txt::export_text(&opf, &read)?;
+        std::fs::write(&dest, text.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(text.len())
+    })
+    .await
+}
+
+/// Writes the open book as a MOBI file, with the same working-copy rule as the text export. Resolves
+/// with what was written and what had to be left out.
+#[tauri::command]
+async fn export_mobi(opf: String, dest: String, app: AppHandle) -> Result<mobi::Summary, String> {
+    blocking(move || {
+        let read_text = |name: &str| -> Result<String, String> {
+            read_working(&app, name).and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+        };
+        let read_bytes = |name: &str| read_working(&app, name);
+        mobi::export(&opf, &read_text, &read_bytes, Path::new(&dest))
+    })
+    .await
+}
+
+/// What opening a document made: the book that is now open, and what the conversion held or left out.
+#[derive(serde::Serialize)]
+struct OpenedDocument {
+    book: epub::BookInfo,
+    summary: import::build::Summary,
+}
+
+/// Converts a Word, OpenDocument, RTF or Kindle file to a new EPUB in the cache folder and opens that
+/// copy. The original file is not changed, and the copy is not added to Open Recent: the user saves it
+/// somewhere of their choosing.
+#[tauri::command]
+async fn open_document(path: String, app: AppHandle, state: State<'_, BookState>) -> Result<OpenedDocument, String> {
+    let src = PathBuf::from(&path);
+    let stem = src.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("Book").to_string();
+    let folder = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("converted").join(uuid::Uuid::new_v4().to_string());
+    let dest = folder.join(format!("{stem}.epub"));
+    let summary = blocking({
+        let dest = dest.clone();
+        move || {
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            open_doc::convert(&src, &dest)
+        }
+    })
+    .await?;
+    let book = blocking({
+        let dest = dest.clone();
+        move || epub::open(&dest)
+    })
+    .await?;
+    set_path(&state, dest)?;
+    Ok(OpenedDocument { book, summary })
 }
 
 /// The save running in the background, if any: its id and cancel flag.
@@ -740,6 +810,9 @@ pub fn run() {
             unpack_cache.clear();
             app.manage(unpack_cache);
 
+            // Books converted from other formats are kept in the cache until the next start, when nothing is open.
+            let _ = std::fs::remove_dir_all(app.path().app_cache_dir()?.join("converted"));
+
             let recent = app.state::<RecentStore>().existing();
             let menu = build_menu(app.handle(), &recent)?;
             app.set_menu(menu)?;
@@ -795,6 +868,9 @@ pub fn run() {
             chrome::chrome_open,
             stash::stash_script_file,
             stash::stash_cover,
+            export_txt,
+            export_mobi,
+            open_document,
             lookup::search_books,
             lookup::lookup_details,
             lookup::fetch_cover

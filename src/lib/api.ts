@@ -278,6 +278,18 @@ export const api = {
   stashCover: (name: string, bytes: Uint8Array) =>
     invoke<string>("stash_cover", bytes, { headers: { "x-file-name": name } }),
 
+  /**
+   * Converts a Word, OpenDocument, RTF or Kindle file to a new EPUB in the cache folder and opens that
+   * copy. The original file is not changed.
+   */
+  openDocument: (path: string) => invoke<OpenedDocument>("open_document", { path }),
+
+  /** Writes the open book as one plain text file. Resolves with the size in bytes. */
+  exportText: (opf: string, dest: string) => invoke<number>("export_txt", { opf, dest }),
+
+  /** Writes the open book as a MOBI file for Kindle. Resolves with what was written and what was left out. */
+  exportMobi: (opf: string, dest: string) => invoke<MobiSummary>("export_mobi", { opf, dest }),
+
   /** Searches Open Library and Google Books. Sources that fail are named in `notes`. */
   searchBooks: (query: string) => invoke<LookupResult>("search_books", { query }),
 
@@ -302,6 +314,20 @@ export const api = {
   /** Ends the browser session: closes its pages, and stops Chrome if the app started it. */
   chromeClose: () => invoke<void>("chrome_close"),
 };
+
+/** A document opened as a new EPUB: the book, and what the conversion held or left out. */
+export interface OpenedDocument {
+  book: BookInfo;
+  summary: { chapters: number; images: number; notes: number; skipped: string[] };
+}
+
+/** What a MOBI export wrote (see `Summary` in src-tauri/src/mobi/mod.rs). */
+export interface MobiSummary {
+  chapters: number;
+  images: number;
+  skipped: string[];
+  bytes: number;
+}
 
 /** A text file outside the book as read: its text (LF endings) and what to restore on save. */
 export interface ExternalText {

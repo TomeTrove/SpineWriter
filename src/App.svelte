@@ -17,7 +17,7 @@
   import { settings } from "./lib/settings.svelte";
   import { formatAllFiles } from "./lib/format/formatBook.ts";
   import { media } from "./lib/media.svelte";
-  import { AUDIO_EXTENSION_LIST, VIDEO_EXTENSION_LIST } from "./lib/util";
+  import { AUDIO_EXTENSION_LIST, CONVERTIBLE_EXTENSIONS, VIDEO_EXTENSION_LIST } from "./lib/util";
   import Toasts from "./lib/Toasts.svelte";
   import Dialog from "./lib/Dialog.svelte";
 
@@ -36,8 +36,9 @@
     const path = await open({
       multiple: false,
       filters: [
-        { name: "Books, audio and video", extensions: ["epub", ...AUDIO_EXTENSION_LIST, ...VIDEO_EXTENSION_LIST] },
+        { name: "Books, documents, audio and video", extensions: ["epub", ...CONVERTIBLE_EXTENSIONS, ...AUDIO_EXTENSION_LIST, ...VIDEO_EXTENSION_LIST] },
         { name: "EPUB", extensions: ["epub"] },
+        { name: "Documents and Kindle books", extensions: CONVERTIBLE_EXTENSIONS },
         { name: "Audio", extensions: AUDIO_EXTENSION_LIST },
         { name: "Video", extensions: VIDEO_EXTENSION_LIST },
         { name: "Text files", extensions: ["txt", "json", "md", "css", "xml", "opf", "ncx", "xhtml", "html", "js", "ts", "yaml", "yml", "svg"] },
@@ -55,6 +56,8 @@
     else if (id === "open") run(openWithDialog);
     else if (id === "save") run(() => store.save());
     else if (id === "save_as") run(() => store.saveAs());
+    else if (id === "export_txt") run(() => store.exportText());
+    else if (id === "export_mobi") run(() => store.exportMobi());
     else if (id === "run_script") ui.setView("scripts");
     else if (id === "format") store.requestFormat();
     else if (id === "format_all") run(() => formatAllFiles());

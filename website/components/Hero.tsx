@@ -42,7 +42,7 @@ export function Hero() {
         />
       </div>
 
-      <div className="mx-auto max-w-6xl px-5 pb-16 pt-20 text-center md:pt-28">
+      <div className="mx-auto max-w-6xl px-5 pb-12 pt-12 text-center sm:pt-16 md:pb-16 md:pt-28">
         <motion.p
           initial={reduce ? false : { opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
@@ -56,7 +56,7 @@ export function Hero() {
           initial={reduce ? false : { opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6, delay: 0.1 }}
-          className="brand-gradient text-6xl font-bold tracking-tight md:text-8xl"
+          className="brand-gradient text-5xl font-bold tracking-tight sm:text-6xl md:text-8xl"
         >
           {SITE.name}
         </motion.h1>
@@ -82,7 +82,7 @@ export function Hero() {
         <motion.div
           ref={frame}
           style={reduce ? undefined : { rotateX, scale, transformPerspective: 1400 }}
-          className="mx-auto mt-16 max-w-5xl"
+          className="mx-auto mt-10 max-w-5xl md:mt-16"
         >
           <WindowFrame>
             <img

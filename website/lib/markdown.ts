@@ -82,6 +82,17 @@ function rehypeBasePath(base: string) {
   };
 }
 
+/** Puts each table in a box that scrolls sideways, so a wide table does not widen a phone's page. */
+function rehypeTableWrap() {
+  return (tree: HastRoot) => {
+    visit(tree, "element", (node: Element, index, parent) => {
+      if (node.tagName !== "table" || !parent || index === undefined) return;
+      const wrapper: Element = { type: "element", tagName: "div", properties: { className: ["table-wrap"] }, children: [node] };
+      parent.children[index] = wrapper;
+    });
+  };
+}
+
 /** The headings with their ids, for the "On this page" list. The anchor link's "#" is left out of the text. */
 function rehypeHeadings(out: Heading[]) {
   return (tree: HastRoot) => {
@@ -122,6 +133,7 @@ export async function renderMarkdown(source: string, base: string = BASE_PATH): 
     .use(rehypeHeadings, headings)
     .use(rehypePrettyCode, { theme: { light: "github-light", dark: "github-dark-dimmed" }, keepBackground: false })
     .use(rehypeBasePath, base)
+    .use(rehypeTableWrap)
     .use(rehypeStringify)
     .process(source);
   return { html: String(file), headings };

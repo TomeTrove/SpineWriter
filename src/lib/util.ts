@@ -59,6 +59,13 @@ export function isEpubPath(path: string): boolean {
   return path.toLowerCase().endsWith(".epub");
 }
 
+/** Word, OpenDocument, RTF and Kindle files: opened as a new EPUB built from them (see open_doc.rs). */
+export const CONVERTIBLE_EXTENSIONS = ["docx", "odt", "rtf", "mobi", "azw", "azw3", "prc"];
+
+export function isConvertiblePath(path: string): boolean {
+  return CONVERTIBLE_EXTENSIONS.includes(extensionOf(path));
+}
+
 export const AUDIO_EXTENSION_LIST = AUDIO_EXTENSIONS;
 export const VIDEO_EXTENSION_LIST = VIDEO_EXTENSIONS;
 

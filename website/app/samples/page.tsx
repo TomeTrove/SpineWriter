@@ -60,7 +60,7 @@ export default function SamplesPage() {
     <>
       <Header />
       <main className="mx-auto max-w-6xl px-5 py-14">
-        <h1 className="text-4xl font-bold tracking-tight">Sample books</h1>
+        <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Sample books</h1>
         <p className="mt-3 max-w-2xl text-lg" style={{ color: "var(--text-muted)" }}>
           Short stories to try the Reader, the editor and scripts. Download one and open it in SpineWriter.
         </p>

@@ -63,7 +63,7 @@ export function SearchDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-24"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-3 pt-16 sm:px-4 sm:pt-24"
       onClick={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
@@ -84,7 +84,7 @@ export function SearchDialog({ onClose }: { onClose: () => void }) {
           className="w-full rounded-md border px-3 py-2 text-base outline-none"
           style={{ background: "var(--bg)", borderColor: "var(--border)", color: "var(--text)" }}
         />
-        <ul id="search-results" role="listbox" className="mt-2 max-h-96 overflow-auto">
+        <ul id="search-results" role="listbox" className="mt-2 max-h-[60vh] overflow-auto">
           {failed && <li className="px-2 py-3 text-sm" style={{ color: "var(--text-muted)" }}>The search index could not be loaded.</li>}
           {!failed && !entries && <li className="px-2 py-3 text-sm" style={{ color: "var(--text-muted)" }}>Loading…</li>}
           {entries && query.trim() !== "" && hits.length === 0 && (

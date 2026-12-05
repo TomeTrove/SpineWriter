@@ -18,7 +18,7 @@ export default async function DownloadPage() {
     <>
       <Header />
       <main className="mx-auto max-w-3xl px-5 py-12">
-        <h1 className="text-4xl font-bold tracking-tight">Download SpineWriter</h1>
+        <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Download SpineWriter</h1>
         <p className="mt-3 mb-8 text-lg" style={{ color: "var(--text-muted)" }}>
           Choose the installer for your system. The list comes from the latest published release on GitHub.
         </p>

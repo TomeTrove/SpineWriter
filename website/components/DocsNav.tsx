@@ -18,7 +18,7 @@ export function DocsNav({ sections, current }: { sections: NavSection[]; current
                   <a
                     href={asset(`/docs/${page.slug}/`)}
                     aria-current={active ? "page" : undefined}
-                    className="block rounded-md px-3 py-1.5 no-underline"
+                    className="block rounded-md px-3 py-2.5 no-underline md:py-1.5"
                     style={{
                       background: active ? "var(--glow)" : "transparent",
                       color: active ? "var(--text)" : "var(--text-muted)",

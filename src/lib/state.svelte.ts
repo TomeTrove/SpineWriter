@@ -2,7 +2,7 @@ import { SvelteSet } from "svelte/reactivity";
 import type { EditorState } from "@codemirror/state";
 import { api, runSave, type BookInfo, type EntryInfo, type Kind, type LayoutEntry } from "./api";
 import { notify } from "./notify.svelte";
-import { baseName, isEditable, isEpubPath, isMediaPath, isReadOnly } from "./util";
+import { baseName, isConvertiblePath, isEditable, isEpubPath, isMediaPath, isReadOnly } from "./util";
 import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
 import { settings } from "./settings.svelte";
@@ -88,8 +88,11 @@ class Store {
 
   /** True when files were added, moved or deleted, or the book has unsaved text. */
   get hasDirty(): boolean {
-    return this.dirty.size > 0 || this.files !== null || this.emptyFolders.length > 0;
+    return this.dirty.size > 0 || this.files !== null || this.emptyFolders.length > 0 || this.unsavedCopy;
   }
+
+  /** True while the open book is a copy made from another file and has not been saved anywhere yet. */
+  unsavedCopy = $state(false);
 
   /** The book's entries as they are now, with pending moves, deletions and additions applied. */
   get entries(): EntryInfo[] {
@@ -179,6 +182,10 @@ class Store {
       reader.addStandalone(path, info.title, this.spineNow.length);
       ui.setView("reader");
       notify.success(`Opened ${info.title}`);
+      return;
+    }
+    if (isConvertiblePath(path)) {
+      await this.openConverted(path);
       return;
     }
     if (!isEpubPath(path)) {
@@ -297,6 +304,25 @@ class Store {
     return true;
   }
 
+  /**
+   * Opens a Word, OpenDocument, RTF or Kindle file as a new EPUB built from it. The copy is open
+   * and unsaved: Save asks where to keep it. The original file is not changed.
+   */
+  async openConverted(path: string): Promise<void> {
+    if (this.blockedBySave()) return;
+    if (!(await this.confirmDiscard())) return;
+    const opened = await api.openDocument(path);
+    this.adopt(opened.book);
+    this.unsavedCopy = true;
+    const { summary } = opened;
+    notify.success(
+      `Opened ${baseName(path)} as a new EPUB: ${summary.chapters} chapter${summary.chapters === 1 ? "" : "s"}, ${summary.images} image${summary.images === 1 ? "" : "s"}. Save it to keep it.`,
+    );
+    if (summary.skipped.length > 0) {
+      notify.warning(`Not carried over: ${summary.skipped.join(", ")}.`);
+    }
+  }
+
   async createNew(): Promise<void> {
     if (this.blockedBySave()) return;
     if (!(await this.confirmDiscard())) return;
@@ -314,6 +340,7 @@ class Store {
     media.unloadFromBook();
     reader.resetSelection();
     this.book = book;
+    this.unsavedCopy = false;
     // External tabs are not part of the book, so they stay open across books.
     this.tabs = this.tabs.filter(isExternalName);
     this.active = null;
@@ -834,7 +861,44 @@ class Store {
       return;
     }
     if (!this.book) return;
+    // A copy made from another file has no place on disk yet, so Save asks where to keep it.
+    if (this.unsavedCopy) {
+      await this.saveAs();
+      return;
+    }
     await this.commit(null);
+  }
+
+  /**
+   * Writes the book as one plain text file, with unsaved edits included. The book itself is not changed.
+   */
+  async exportText(): Promise<void> {
+    if (!this.book) return;
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const stem = baseName(this.book.path).replace(/\.epub$/i, "");
+    const dest = await save({ filters: [{ name: "Text", extensions: ["txt"] }], defaultPath: `${stem}.txt` });
+    if (!dest) return;
+    await this.syncWorking();
+    const bytes = await api.exportText(this.book.opf_path, dest);
+    notify.success(`Exported ${baseName(dest)} (${Math.max(1, Math.round(bytes / 1024))} KB)`);
+  }
+
+  /**
+   * Writes the book as a MOBI file for Kindle, with unsaved edits included. The book itself is not changed.
+   * Anything MOBI cannot hold is shown as a warning.
+   */
+  async exportMobi(): Promise<void> {
+    if (!this.book) return;
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const stem = baseName(this.book.path).replace(/\.epub$/i, "");
+    const dest = await save({ filters: [{ name: "MOBI", extensions: ["mobi"] }], defaultPath: `${stem}.mobi` });
+    if (!dest) return;
+    await this.syncWorking();
+    const summary = await api.exportMobi(this.book.opf_path, dest);
+    notify.success(`Exported ${baseName(dest)}: ${summary.chapters} chapter${summary.chapters === 1 ? "" : "s"}, ${summary.images} image${summary.images === 1 ? "" : "s"}.`);
+    if (summary.skipped.length > 0) {
+      notify.warning(`Not carried over: ${summary.skipped.join(", ")}.`);
+    }
   }
 
   async saveAs(): Promise<void> {
@@ -897,6 +961,7 @@ class Store {
 
       if (outcome.status === "ok" && outcome.book) {
         this.book = outcome.book;
+        this.unsavedCopy = false;
         for (const [n, saved] of snapshot) {
           if (this.states.get(n) === saved) {
             this.dirty.delete(n);

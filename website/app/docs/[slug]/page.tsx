@@ -51,7 +51,7 @@ export default async function DocPage({ params }: { params: Promise<{ slug: stri
           <p className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--teal)" }}>
             {page.section}
           </p>
-          <h1 className="mt-2 text-4xl font-bold tracking-tight">{page.title}</h1>
+          <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">{page.title}</h1>
           {page.description && (
             <p className="mt-3 text-lg" style={{ color: "var(--text-muted)" }}>
               {page.description}

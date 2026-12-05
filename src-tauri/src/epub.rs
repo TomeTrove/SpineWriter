@@ -661,7 +661,7 @@ pub(crate) fn xml_escape(s: &str) -> String {
 }
 
 /// Current UTC time as an ISO 8601 string, for dcterms:modified.
-fn iso_utc_now() -> String {
+pub(crate) fn iso_utc_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

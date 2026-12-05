@@ -9,6 +9,8 @@ export const SITE = {
   /** The public address of the site, without the base path. Used for link previews. */
   origin: process.env.NEXT_PUBLIC_SITE_ORIGIN ?? "https://keeganbruer.github.io",
   repo: "https://github.com/KeeganBruer/SpineWriter",
+  /** The Discord server's invite link: help and talk with other users. */
+  discord: "https://discord.gg/3nnaXKBtwd",
 };
 
 /** The six feature cards on the home page. The icon is a short glyph shown in the card. */

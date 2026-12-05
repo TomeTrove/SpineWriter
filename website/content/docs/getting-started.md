@@ -22,6 +22,7 @@ The [Samples](/samples/) page has free, open source sample books to try: a novel
 - **File > Open…** (Ctrl+O) opens an EPUB. Audio and video files open in the Reader and leave the book as it is.
 - **File > Open Recent** lists the books you used most recently.
 - **File > New EPUB…** (Ctrl+N) creates an empty book at a location you choose.
+- **File > Open…** also opens Word (.docx), OpenDocument (.odt), RTF (.rtf) and Kindle (.mobi, .azw3) files as a new EPUB, and **File > Export** writes the book as text or MOBI. See [Import and export](/docs/import-export/).
 - You can also pass a book on the command line, which is how file association works.
 
 ## The main window

@@ -63,7 +63,7 @@ export function DownloadList() {
       <p className="mb-4 text-sm" style={{ color: "var(--text-muted)" }}>
         Version {release.tag_name}, published {date}.
       </p>
-      <div className="overflow-hidden rounded-xl border" style={{ borderColor: "var(--border)" }}>
+      <div className="overflow-x-auto rounded-xl border" style={{ borderColor: "var(--border)" }}>
         <table className="w-full border-collapse text-sm">
           <thead style={{ background: "var(--bg-soft)" }}>
             <tr>
