@@ -13,6 +13,10 @@ SpineWriter is a desktop app for reading, editing and scripting EPUB books. It i
 
 Download the installer for your system from the [Download](/download) page. Windows, macOS (Apple silicon and Intel) and Linux are supported.
 
+## Try a sample book
+
+The [Samples](/samples/) page has free, open source sample books to try: a novel, poetry, a webtoon, a manga, a picture book and a right-to-left story.
+
 ## Open or create a book
 
 - **File > Open…** (Ctrl+O) opens an EPUB. Audio and video files open in the Reader and leave the book as it is.

@@ -10,6 +10,7 @@ const LINKS = [
   { label: "Docs", href: "/docs/getting-started/" },
   { label: "Scripting", href: "/docs/scripts/" },
   { label: "Download", href: "/download/" },
+  { label: "Samples", href: "/samples/" },
 ];
 
 /** The top bar: the name, the main links, search, the theme switch and GitHub. Sticks to the top. */

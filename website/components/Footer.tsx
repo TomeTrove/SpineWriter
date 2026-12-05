@@ -9,6 +9,7 @@ export function Footer() {
         <nav className="flex gap-5" aria-label="Footer">
           <a href={asset("/docs/getting-started/")}>Docs</a>
           <a href={asset("/download/")}>Download</a>
+          <a href={asset("/samples/")}>Samples</a>
           <a href={SITE.repo} target="_blank" rel="noreferrer">GitHub</a>
         </nav>
       </div>
