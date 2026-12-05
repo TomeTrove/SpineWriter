@@ -1,3 +1,10 @@
+---
+title: "Metadata and cover"
+description: "Edit a book's details and cover, and find it online."
+section: User guide
+order: 3
+---
+
 # Metadata and cover
 
 The Metadata tab shows the book's details. Choose **Edit** in the top right to change them. The form is the same as before: each change is written into the package file as you leave a field. Choose **Done** to go back to the details.

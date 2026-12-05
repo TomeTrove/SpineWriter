@@ -1,3 +1,10 @@
+---
+title: "Scripts"
+description: "Write TypeScript scripts that change a book, dry run them and review the results."
+section: User guide
+order: 6
+---
+
 # Scripts
 
 Scripts are small TypeScript programs that work on the open book: change metadata, tidy text, rename characters, or build a glossary. SpineWriter uses the same API as the epub-scripter command-line tool, so most of its scripts run unchanged.

@@ -1,3 +1,10 @@
+---
+title: "Find & Replace"
+description: "Search every text file and replace across the book."
+section: User guide
+order: 5
+---
+
 # Find & Replace
 
 Find & Replace searches every text file in the book at once, including the edits you have not saved yet. Open it from the rail, or with **File > Find in Book…** (Ctrl+Shift+F).

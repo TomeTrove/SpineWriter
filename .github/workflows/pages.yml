@@ -33,21 +33,37 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
 
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
       - name: Install website dependencies
         working-directory: website
         run: npm ci
 
+      - name: Test the site's code
+        working-directory: website
+        run: npm test
+
+      # The base path ("/<repo>" on GitHub Pages) and the site's origin come from Pages, so the
+      # links are right for whichever account or domain the site is served from.
       - name: Build site
         working-directory: website
+        env:
+          NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          NEXT_PUBLIC_SITE_ORIGIN: ${{ steps.pages.outputs.origin }}
         run: npm run build
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
+      - name: Check the built links
+        working-directory: website
+        env:
+          NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+        run: npm test -- tests/built-links.test.ts
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: website/.vitepress/dist
+          path: website/out
 
   deploy:
     needs: build

@@ -1,8 +1,12 @@
+---
+title: "Download"
+description: "Download SpineWriter for Windows, macOS or Linux."
+---
+
 # Download
 
 Choose the installer for your system. The list comes from the latest published release on GitHub.
 
-<Downloads />
 
 ## Installing
 

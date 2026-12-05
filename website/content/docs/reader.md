@@ -1,3 +1,10 @@
+---
+title: "Reader and audio"
+description: "Read a book, listen to its audio and follow read-aloud."
+section: User guide
+order: 2
+---
+
 # Reader and audio
 
 The Reader shows the book as it reads: one page at a time, with a list on the right.

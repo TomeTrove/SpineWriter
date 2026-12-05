@@ -1,3 +1,10 @@
+---
+title: "Files"
+description: "Browse, edit, move and add the files in a book."
+section: User guide
+order: 4
+---
+
 # Files
 
 The Files tab shows every file in the book, grouped by folder. A dot marks each file in the reading order, and a dot after a name marks a file with unsaved text.

@@ -9,5 +9,6 @@ node_modules
 *.timestamp-*
 
 # Website build output
-website/.vitepress/dist
-website/.vitepress/cache
+website/.next
+website/out
+

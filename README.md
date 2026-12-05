@@ -4,7 +4,7 @@ A fast, code-level EPUB editor (XHTML, CSS, OPF) built with Tauri 2, Svelte 5 an
 
 Website, downloads and user guide: https://keeganbruer.github.io/SpineWriter/
 
-The site's source is in `website/` (VitePress). Build it with `npm ci && npm run build` in that folder.
+The site's source is in `website/` (Next.js, exported as static files). Run it with `npm ci && npm run dev` in that folder, and build it with `npm run build`.
 
 ## Supported formats
 

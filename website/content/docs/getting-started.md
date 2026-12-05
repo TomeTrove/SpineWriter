@@ -1,3 +1,10 @@
+---
+title: "Getting started"
+description: "Install SpineWriter and open your first book."
+section: User guide
+order: 1
+---
+
 # Getting started
 
 SpineWriter is a desktop app for reading, editing and scripting EPUB books. It is built with Tauri, so it starts quickly and uses little memory.
