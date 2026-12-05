@@ -7,11 +7,12 @@ import { media } from "./media.svelte";
 import { ui } from "./ui.svelte";
 import { settings } from "./settings.svelte";
 import { reader } from "./reader.svelte";
-import { addItem, manifestIds, removeItem, setCover, spinePaths } from "./files/opf";
+import { addItem, addItemAfter, manifestIds, removeItem, setCover, spinePaths } from "./files/opf";
 import { hasReferences, referencesTo, rewriteRefs } from "./files/refs";
 import {
   dirOf,
   folderMoves,
+  freeCopyName,
   isChapterPath,
   isInside,
   joinPath,
@@ -38,6 +39,12 @@ export type Origin =
   | { kind: "archive"; name: string }
   | { kind: "text"; spine: boolean }
   | { kind: "disk"; path: string };
+
+/** What Copy in the Files tab holds: the items copied, and the system's file list when it was copied. */
+export interface TreeClipboard {
+  items: { kind: "file" | "folder"; path: string }[];
+  osFiles: string[];
+}
 
 class Store {
   book = $state<BookInfo | null>(null);
@@ -85,6 +92,8 @@ class Store {
   files = $state<Record<string, Origin> | null>(null);
   /** Folders created with no file in them yet. Shown in the tree; cleared on save. */
   emptyFolders = $state<string[]>([]);
+  /** What Copy last put on the tree's clipboard. Paste reads it; opening another book clears it. */
+  treeClipboard = $state<TreeClipboard | null>(null);
 
   /** True when files were added, moved or deleted, or the book has unsaved text. */
   get hasDirty(): boolean {
@@ -341,6 +350,7 @@ class Store {
     reader.resetSelection();
     this.book = book;
     this.unsavedCopy = false;
+    this.treeClipboard = null;
     // External tabs are not part of the book, so they stay open across books.
     this.tabs = this.tabs.filter(isExternalName);
     this.active = null;
@@ -664,6 +674,144 @@ class Store {
     }
     this.emptyFolders = emptyNext;
     return true;
+  }
+
+  private failNull(message: string): null {
+    notify.warning(message);
+    return null;
+  }
+
+  /** Whether a folder exists in the working book: it holds a file, or it is an empty folder. */
+  folderExists(folder: string): boolean {
+    return this.emptyFolders.includes(folder) || Object.keys(this.listing()).some((n) => n.startsWith(`${folder}/`));
+  }
+
+  /**
+   * Copies files inside the book. `copies` maps each source to its new name, which is checked here.
+   * A copy is an unsaved change like any other. Editable text is rewritten so its links follow the
+   * copies, and a copy of a chapter goes into the reading order right after the original. Resolves
+   * with the new names, or null when nothing was copied.
+   */
+  async copyFiles(copies: Map<string, string>): Promise<string[] | null> {
+    if (!this.canChange() || copies.size === 0) return null;
+    const listing = this.listing();
+    const mapping = new Map<string, string>();
+    const seen = new Set<string>();
+    for (const [from, rawTo] of copies) {
+      if (!(from in listing)) return this.failNull(`"${from}" is not in the book.`);
+      if (this.isProtected(from)) return this.failNull(`"${baseName(from)}" cannot be copied.`);
+      const checked = validatePath(rawTo);
+      if (!checked.ok) return this.failNull(checked.error);
+      if (checked.path in listing || seen.has(checked.path)) return this.failNull(`"${checked.path}" already exists.`);
+      seen.add(checked.path);
+      mapping.set(from, checked.path);
+    }
+
+    const opf = this.book!.opf_path;
+    const cm = await import("./cm");
+    const mapTarget = (target: string) => mapping.get(target) ?? null;
+    const reading = new Set(this.spineNow);
+    const next: Record<string, Origin> = { ...listing };
+    const created: { from: string; to: string; spine: boolean }[] = [];
+    const textCopies: { to: string; text: string }[] = [];
+    for (const [from, to] of mapping) {
+      const origin = listing[from];
+      const state = this.states.get(from);
+      const inSpine = reading.has(from);
+      let copied: Origin = origin.kind === "text" ? { kind: "text", spine: inSpine } : { ...origin };
+      if (isEditable(kindFor(from)) && (state !== undefined || hasReferences(from))) {
+        const text = await this.currentText(from);
+        const rewritten = hasReferences(from) ? rewriteRefs(text, { oldPath: from, newPath: to }, mapTarget) : text;
+        if (state !== undefined || rewritten !== text) {
+          copied = { kind: "text", spine: inSpine };
+          textCopies.push({ to, text: rewritten });
+        }
+      }
+      next[to] = copied;
+      created.push({ from, to, spine: inSpine });
+    }
+
+    this.files = next;
+    for (const { to, text } of textCopies) {
+      this.edited(to, await cm.makeState(kindFor(to), text, (s) => this.edited(to, s), isReadOnly(to)));
+    }
+    let opfText = await this.currentText(opf);
+    const ids = manifestIds(opfText);
+    for (const { from, to, spine } of created) {
+      const id = manifestId(to, ids);
+      ids.add(id);
+      opfText = addItemAfter(opfText, opf, { id, path: to, mediaType: mediaTypeFor(to) }, { spine, afterPath: spine ? from : null });
+    }
+    await this.setText(opf, opfText);
+    this.revision++;
+    return created.map((c) => c.to);
+  }
+
+  /**
+   * Copies folders with everything in them. `copies` maps each source folder to its new folder. Files
+   * are copied as in copyFiles; empty folders are copied as empty folders. Resolves with the new file
+   * names, or null when nothing was copied.
+   */
+  async copyFolders(copies: Map<string, string>): Promise<string[] | null> {
+    if (!this.canChange() || copies.size === 0) return null;
+    const names = Object.keys(this.listing());
+    const fileCopies = new Map<string, string>();
+    const emptyCopies: string[] = [];
+    for (const [from, rawTo] of copies) {
+      if (from === "") return this.failNull("The top level cannot be copied.");
+      const checked = validatePath(rawTo);
+      if (!checked.ok) return this.failNull(checked.error);
+      const to = checked.path;
+      if (isInside(to, from)) return this.failNull("A folder cannot be copied into itself.");
+      for (const [name, target] of folderMoves(names, from, to)) fileCopies.set(name, target);
+      for (const empty of this.emptyFolders) {
+        if (!isInside(empty, from)) continue;
+        const rest = empty.slice(from.length).replace(/^\//, "");
+        emptyCopies.push(rest ? joinPath(to, rest) : to);
+      }
+    }
+    const created = fileCopies.size > 0 ? await this.copyFiles(fileCopies) : [];
+    if (created === null) return null;
+    if (emptyCopies.length > 0) this.emptyFolders = [...this.emptyFolders, ...emptyCopies];
+    return created;
+  }
+
+  /**
+   * Adds files that were copied in the system's file manager. `files` pairs each file's place on disk
+   * with its path inside `folder` (folders keep their structure). A name already taken becomes a copy
+   * name instead of failing. Resolves with the new names, or null when nothing was added.
+   */
+  async pasteFromDisk(files: { disk: string; rel: string }[], folder: string): Promise<string[] | null> {
+    if (!this.canChange() || files.length === 0) return null;
+    let dir = "";
+    if (folder.trim() !== "") {
+      const checkedFolder = validatePath(folder);
+      if (!checkedFolder.ok) return this.failNull(checkedFolder.error);
+      dir = checkedFolder.path;
+    }
+    const listing = this.listing();
+    const planned = new Map<string, string>();
+    const taken = { has: (path: string) => path in listing || planned.has(path) };
+    for (const { disk, rel } of files) {
+      const wanted = validatePath(joinPath(dir, rel));
+      if (!wanted.ok) return this.failNull(wanted.error);
+      const path = taken.has(wanted.path) ? freeCopyName(baseName(wanted.path), dirOf(wanted.path), taken) : wanted.path;
+      planned.set(path, disk);
+    }
+    const next = { ...this.ensureFiles() };
+    for (const [path, disk] of planned) next[path] = { kind: "disk", path: disk };
+    this.files = next;
+    const opf = this.book!.opf_path;
+    let opfText = await this.currentText(opf);
+    const ids = manifestIds(opfText);
+    for (const path of planned.keys()) {
+      const id = manifestId(path, ids);
+      ids.add(id);
+      opfText = addItem(opfText, { id, path, mediaType: mediaTypeFor(path), opfPath: opf, spine: false });
+    }
+    await this.setText(opf, opfText);
+    this.revision++;
+    return [...planned.keys()];
   }
 
   /** Forgets empty folders that are one of `folders` or inside one (used when they are deleted). */

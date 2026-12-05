@@ -158,3 +158,27 @@ export function setCover(opf: string, opfPath: string, path: string | null): str
   const meta = `\n${/\n([ \t]*)<\/metadata>/.exec(out)?.[1] ?? "  "}<meta name="cover" content="${id}"/>`;
   return out.replace(/\n([ \t]*)<\/metadata>/, (_m, close: string) => `${meta}\n${close}</metadata>`);
 }
+
+/**
+ * Adds a manifest item. A spine entry goes right after the reading-order entry of `afterPath` (the
+ * original of a copy), or at the end when that file is not in the reading order.
+ */
+export function addItemAfter(
+  opf: string,
+  opfPath: string,
+  item: { id: string; path: string; mediaType: string },
+  options: { spine: boolean; afterPath: string | null },
+): string {
+  let out = addItem(opf, { ...item, opfPath, spine: false });
+  if (!options.spine) return out;
+  const indent = /\n([ \t]+)<item\b/.exec(out)?.[1] ?? "    ";
+  const ref = `\n${indent}<itemref idref="${item.id}"/>`;
+  const originId = options.afterPath ? manifestIdFor(out, opfPath, options.afterPath) : undefined;
+  const original = originId === undefined ? undefined : new RegExp(`<itemref\\b[^>]*\\bidref\\s*=\\s*["']${escapeRegExp(originId)}["'][^>]*/?>`).exec(out)?.[0];
+  if (original !== undefined) return out.replace(original, () => original + ref);
+  return out.replace(/\n([ \t]*)<\/spine>/, (_m, close: string) => `${ref}\n${close}</spine>`);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

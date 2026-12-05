@@ -200,3 +200,36 @@ export function folderMoves(names: string[], from: string, to: string): Map<stri
   }
   return moves;
 }
+
+/** The file name without its extension, and the extension with its dot ("" for a name with none). */
+export function splitName(name: string): { stem: string; ext: string } {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? { stem: name.slice(0, dot), ext: name.slice(dot) } : { stem: name, ext: "" };
+}
+
+/** Anything that can say whether an archive path is taken: a Set, or a predicate wrapped in one. */
+export interface Taken {
+  has(path: string): boolean;
+}
+
+/** A free path in `dir` for a copy of a file called `name`: "a.xhtml" becomes "a-copy.xhtml", then "a-copy-2.xhtml". */
+export function freeCopyName(name: string, dir: string, taken: Taken): string {
+  const { stem, ext } = splitName(name);
+  let candidate = joinPath(dir, `${stem}-copy${ext}`);
+  for (let n = 2; taken.has(candidate); n++) candidate = joinPath(dir, `${stem}-copy-${n}${ext}`);
+  return candidate;
+}
+
+/** Where a pasted file goes: its own name in `dir` when that is free, else a copy name. */
+export function pastedName(path: string, dir: string, taken: Taken): string {
+  const own = joinPath(dir, baseName(path));
+  return taken.has(own) ? freeCopyName(baseName(path), dir, taken) : own;
+}
+
+/** A free folder path for a copy of `folder` inside `parent`: "images" becomes "images-copy", then "images-copy-2". */
+export function freeFolderCopy(folder: string, parent: string, taken: Taken): string {
+  const name = baseName(folder);
+  let candidate = joinPath(parent, `${name}-copy`);
+  for (let n = 2; taken.has(candidate); n++) candidate = joinPath(parent, `${name}-copy-${n}`);
+  return candidate;
+}

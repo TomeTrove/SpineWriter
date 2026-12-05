@@ -1,3 +1,4 @@
+mod clipboard;
 mod chrome;
 mod epub;
 mod export_txt;
@@ -871,6 +872,7 @@ pub fn run() {
             export_txt,
             export_mobi,
             open_document,
+            clipboard::clipboard_files,
             lookup::search_books,
             lookup::lookup_details,
             lookup::fetch_cover

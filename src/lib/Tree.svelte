@@ -1,12 +1,12 @@
 <script lang="ts">
   import { SvelteSet } from "svelte/reactivity";
-  import type { EntryInfo } from "./api";
+  import { api, type ClipboardFile, type EntryInfo } from "./api";
   import { store } from "./state.svelte";
   import { dialogs } from "./dialogs.svelte";
   import { runner } from "./scripts/runner.svelte";
   import { notify } from "./notify.svelte";
   import { baseName } from "./util";
-  import { dirOf, isChapterPath, isInside, joinPath, validatePath } from "./files/paths";
+  import { dirOf, freeCopyName, freeFolderCopy, isChapterPath, isInside, joinPath, pastedName, validatePath } from "./files/paths";
 
   /** A folder in the nested tree: its path, its subfolders, and the files directly inside it. */
   interface TreeNode {
@@ -402,6 +402,141 @@
     if (ok) await store.discardAll();
   }
 
+  // -------------------------------------------------------------- copy and paste
+
+  /** Whether a name is taken in the book: a file, a folder, or one of the names `extra` holds. */
+  function takenPath(extra: Set<string>): { has(path: string): boolean } {
+    const names = new Set(store.entries.map((e) => e.name));
+    return { has: (path: string) => names.has(path) || extra.has(path) || store.folderExists(path) };
+  }
+
+  /** The files on the system clipboard (copied in Explorer or Finder); none when they cannot be read. */
+  async function systemFiles(): Promise<ClipboardFile[]> {
+    try {
+      return await api.clipboardFiles();
+    } catch {
+      return [];
+    }
+  }
+
+  /** Copy: remembers the selection, and the system clipboard's files, so Paste can tell which is newer. */
+  async function copySelected(): Promise<void> {
+    const items = selectedItems();
+    if (items.length === 0) return;
+    if (items.some((i) => i.kind === "folder" && i.path === "")) {
+      notify.warning("The top level cannot be copied.");
+      return;
+    }
+    const osFiles = (await systemFiles()).map((f) => f.path);
+    store.treeClipboard = { items, osFiles };
+    notify.info(`Copied ${items.length === 1 ? baseName(items[0].path) : `${items.length} items`}. Paste into a folder with Ctrl+V.`);
+  }
+
+  /** Paste: the files copied in Explorer if they are newer than the tree's copy, else the tree's copy. */
+  async function pasteHere(): Promise<void> {
+    if (busy() || !hasBook) return;
+    const dir = currentDir();
+    const osFiles = await systemFiles();
+    const clip = store.treeClipboard;
+    const key = (paths: string[]) => [...paths].sort().join("\n");
+    const newerOnSystem = osFiles.length > 0 && (!clip || key(clip.osFiles) !== key(osFiles.map((f) => f.path)));
+    if (newerOnSystem) {
+      await pasteSystemFiles(osFiles, dir);
+      return;
+    }
+    if (!clip || clip.items.length === 0) {
+      notify.info("Nothing to paste. Copy files in the tree or in Explorer first.");
+      return;
+    }
+    const planned = new Set<string>();
+    const taken = takenPath(planned);
+    const fileCopies = new Map<string, string>();
+    const folderCopies = new Map<string, string>();
+    for (const item of clip.items.filter((i) => i.kind === "file")) {
+      const to = pastedName(item.path, dir, taken);
+      planned.add(to);
+      fileCopies.set(item.path, to);
+    }
+    for (const item of clip.items.filter((i) => i.kind === "folder")) {
+      const own = joinPath(dir, baseName(item.path));
+      const to = taken.has(own) ? freeFolderCopy(item.path, dir, taken) : own;
+      planned.add(to);
+      folderCopies.set(item.path, to);
+    }
+    await copyPlanned(fileCopies, folderCopies);
+  }
+
+  /** Duplicate: copies the selection beside itself, under copy names. */
+  async function duplicateSelected(): Promise<void> {
+    if (busy()) return;
+    const items = selectedItems();
+    if (items.length === 0) return;
+    if (items.some((i) => i.kind === "folder" && i.path === "")) {
+      notify.warning("The top level cannot be copied.");
+      return;
+    }
+    const planned = new Set<string>();
+    const taken = takenPath(planned);
+    const fileCopies = new Map<string, string>();
+    const folderCopies = new Map<string, string>();
+    for (const item of items) {
+      if (item.kind === "file") {
+        const to = freeCopyName(baseName(item.path), dirOf(item.path), taken);
+        planned.add(to);
+        fileCopies.set(item.path, to);
+      } else {
+        const to = freeFolderCopy(item.path, dirOf(item.path), taken);
+        planned.add(to);
+        folderCopies.set(item.path, to);
+      }
+    }
+    await copyPlanned(fileCopies, folderCopies);
+  }
+
+  /** Copies the planned files and folders, then selects what was made. Stops at the first refusal. */
+  async function copyPlanned(fileCopies: Map<string, string>, folderCopies: Map<string, string>): Promise<void> {
+    const created: string[] = [];
+    if (fileCopies.size > 0) {
+      const names = await store.copyFiles(fileCopies);
+      if (names === null) return;
+      created.push(...names);
+    }
+    if (folderCopies.size > 0) {
+      const names = await store.copyFolders(folderCopies);
+      if (names === null) return;
+      created.push(...names);
+    }
+    selectCreated(created);
+  }
+
+  /** Pastes files copied in the system's file manager into `dir`. A folder is renamed if its name is taken. */
+  async function pasteSystemFiles(osFiles: ClipboardFile[], dir: string): Promise<void> {
+    const planned = new Set<string>();
+    const taken = takenPath(planned);
+    const newTop = new Map<string, string>();
+    const files = osFiles.map((file) => {
+      const slash = file.relative.indexOf("/");
+      if (slash < 0) return { disk: file.path, rel: file.relative };
+      const top = file.relative.slice(0, slash);
+      if (!newTop.has(top)) {
+        const own = joinPath(dir, top);
+        const name = taken.has(own) ? baseName(freeFolderCopy(top, dir, taken)) : top;
+        planned.add(joinPath(dir, name));
+        newTop.set(top, name);
+      }
+      return { disk: file.path, rel: `${newTop.get(top)}${file.relative.slice(slash)}` };
+    });
+    const names = await store.pasteFromDisk(files, dir);
+    if (names !== null) selectCreated(names);
+  }
+
+  /** Selects the given files (the copies just made) and gives the tree the keyboard again. */
+  function selectCreated(names: string[]): void {
+    clearSelection();
+    for (const name of names) selected.add(name);
+    keepFocus();
+  }
+
   // ------------------------------------------------------------ drag and drop
 
   function startDrag(event: DragEvent, item: Item): void {
@@ -440,6 +575,16 @@
   function onKeydown(event: KeyboardEvent): void {
     // While a row is being renamed, its text box handles the keys.
     if (renaming) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      const key = event.key.toLowerCase();
+      if (key === "c" || key === "v" || key === "d") {
+        event.preventDefault();
+        if (key === "c") void copySelected();
+        else if (key === "v") void pasteHere();
+        else void duplicateSelected();
+        return;
+      }
+    }
     if (event.key === "Delete") {
       event.preventDefault();
       void deleteSelected();
@@ -596,6 +741,15 @@
   <div class="menu" style="left: {menu.x}px; top: {menu.y}px" role="menu">
     <button type="button" role="menuitem" disabled={!canRename} onclick={() => runFromMenu(startRename)}>
       Rename <kbd>F2</kbd>
+    </button>
+    <button type="button" role="menuitem" disabled={!canChangeSelection} onclick={() => runFromMenu(copySelected)}>
+      Copy <kbd>Ctrl C</kbd>
+    </button>
+    <button type="button" role="menuitem" disabled={!hasBook} onclick={() => runFromMenu(pasteHere)}>
+      Paste <kbd>Ctrl V</kbd>
+    </button>
+    <button type="button" role="menuitem" disabled={!canChangeSelection} onclick={() => runFromMenu(duplicateSelected)}>
+      Duplicate <kbd>Ctrl D</kbd>
     </button>
     <button type="button" role="menuitem" disabled={!canChangeSelection} onclick={() => runFromMenu(moveSelected)}>
       Move to…

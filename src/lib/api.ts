@@ -284,6 +284,9 @@ export const api = {
    */
   openDocument: (path: string) => invoke<OpenedDocument>("open_document", { path }),
 
+  /** Files and folders copied in the system's file manager, folders expanded to their files. */
+  clipboardFiles: () => invoke<ClipboardFile[]>("clipboard_files"),
+
   /** Writes the open book as one plain text file. Resolves with the size in bytes. */
   exportText: (opf: string, dest: string) => invoke<number>("export_txt", { opf, dest }),
 
@@ -314,6 +317,12 @@ export const api = {
   /** Ends the browser session: closes its pages, and stops Chrome if the app started it. */
   chromeClose: () => invoke<void>("chrome_close"),
 };
+
+/** A file on the system clipboard: where it is, and its path inside what was copied (see clipboard.rs). */
+export interface ClipboardFile {
+  path: string;
+  relative: string;
+}
 
 /** A document opened as a new EPUB: the book, and what the conversion held or left out. */
 export interface OpenedDocument {

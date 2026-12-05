@@ -1599,6 +1599,26 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_file_is_written_twice_from_the_same_archive_entry() {
+        let dir = temp_dir("layout-copy");
+        let src = sample(&dir);
+        let dest = dir.join("out.epub");
+        let layout = vec![
+            entry("META-INF/container.xml", archive("META-INF/container.xml")),
+            entry("OEBPS/content.opf", archive("OEBPS/content.opf")),
+            entry("OEBPS/text/ch1.xhtml", archive("OEBPS/text/ch1.xhtml")),
+            entry("OEBPS/text/ch1-copy.xhtml", archive("OEBPS/text/ch1.xhtml")),
+            entry("OEBPS/style.css", archive("OEBPS/style.css")),
+        ];
+        let cancel = AtomicBool::new(false);
+        save_with_progress(&src, &dest, &HashMap::new(), Some(&layout), &cancel, &mut |_, _| {}).unwrap();
+
+        assert_eq!(read_text(&dest, "OEBPS/text/ch1.xhtml").unwrap(), CH1);
+        assert_eq!(read_text(&dest, "OEBPS/text/ch1-copy.xhtml").unwrap(), CH1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn layout_delete_add_text_and_disk_file() {
         let dir = temp_dir("layout-add");
         let src = sample(&dir);
