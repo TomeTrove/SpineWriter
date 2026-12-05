@@ -80,9 +80,8 @@ export const SHOWCASE: { image: string; alt: string; caption: string; docs: stri
   {
     image: "scripts.png",
     alt: "A script in the Scripts tab with its log",
-    caption: "Scripts, with the log of a run",
+    caption: "Scripts: an editor with its log",
     docs: "scripts",
-    size: { width: 1142, height: 900 },
   },
 ];
 
