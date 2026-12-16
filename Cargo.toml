@@ -5,7 +5,8 @@ members = ["crates/spine-doc", "crates/spine-epub", "crates/spinewriter"]
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
-license = "MIT"
+license = "GPL-3.0-only"
+repository = "https://github.com/TomeTrove/SpineWriter"
 
 [workspace.dependencies]
 spine-doc = { path = "crates/spine-doc" }

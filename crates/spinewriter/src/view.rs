@@ -11,8 +11,8 @@ use spine_doc::{BlockKind, Mark};
 use crate::explorer::{self, Icon, Node, Row};
 use crate::ui::{self, theme};
 use crate::workspace::{
-    file_name, Cmd, Field, Format, PanelTab, Problem, Rail, SettingsCategory, TabKind, View,
-    Workspace,
+    file_name, Cmd, Field, Format, LICENSE_NAME, PanelTab, Problem, Rail, REPOSITORY,
+    SettingsCategory, TabKind, View, Workspace,
 };
 
 /// Height of the custom titlebar that holds the menu bar.
@@ -390,8 +390,16 @@ impl Workspace {
     }
 
     /// The Settings page that replaces the editor area: the chosen category's details.
-    fn settings_page(&self) -> impl IntoElement {
+    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let category = self.settings_category;
+        let body = match category {
+            SettingsCategory::About => self.about_body(cx).into_any_element(),
+            _ => div()
+                .pt_4()
+                .text_color(rgb(theme::MUTED))
+                .child("Settings for this category are coming soon.")
+                .into_any_element(),
+        };
         div()
             .flex()
             .flex_col()
@@ -412,12 +420,48 @@ impl Workspace {
                     .gap_2()
                     .child(div().text_size(px(20.0)).child(category.label()))
                     .child(div().text_color(rgb(theme::MUTED)).child(category.blurb()))
-                    .child(
-                        div()
-                            .pt_4()
-                            .text_color(rgb(theme::MUTED))
-                            .child("Settings for this category are coming soon."),
-                    ),
+                    .child(body),
+            )
+    }
+
+    /// The About page: what the program is, its version, where it lives and its license.
+    fn about_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let link = 0x3794ff;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_4()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .child(format!("SpineWriter {}", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div().text_color(rgb(theme::TEXT)).child(
+                    "A desktop writer for EPUB books: edit chapters, metadata and contents, \
+                     export and import EPUB 3, and check books with epubcheck.",
+                ),
+            )
+            .child(
+                div()
+                    .id("about-repository")
+                    .text_color(rgb(link))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(REPOSITORY)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(REPOSITORY))),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("License: {LICENSE_NAME}. Copyright (c) 2026 SpineWriter contributors.")),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme::MUTED))
+                    .child("The full license text is in the LICENSE file of the repository."),
             )
     }
 
@@ -630,7 +674,7 @@ impl Workspace {
 
     fn main_area(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rail == Rail::Settings {
-            return self.settings_page().into_any_element();
+            return self.settings_page(cx).into_any_element();
         }
         let mut col = div()
             .flex()
