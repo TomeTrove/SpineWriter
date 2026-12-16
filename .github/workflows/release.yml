@@ -37,7 +37,7 @@ jobs:
       - name: Collect contributors for the About page
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: scripts/contributors.sh contributors.tsv
+        run: bash scripts/contributors.sh contributors.tsv
       - uses: actions/upload-artifact@v4
         with:
           name: contributors
@@ -107,7 +107,7 @@ jobs:
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
-        run: packaging/macos/bundle.sh "$VERSION" "${{ matrix.target }}" dist
+        run: bash packaging/macos/bundle.sh "$VERSION" "${{ matrix.target }}" dist
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -115,7 +115,7 @@ jobs:
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           sudo mv appimagetool /usr/local/bin/appimagetool
-          packaging/linux/package.sh "$VERSION" dist
+          bash packaging/linux/package.sh "$VERSION" dist
           cargo install cargo-deb --locked
           cargo deb -p spinewriter --target ${{ matrix.target }} --no-build --output dist
 
