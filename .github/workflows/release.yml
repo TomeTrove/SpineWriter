@@ -18,15 +18,16 @@ jobs:
       version: ${{ steps.read.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - name: Read the version and check the tag
+      - name: Work out the release version
         id: read
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml" >&2
-            exit 1
+          # A tag such as v0.2.0 sets the version; a manual run uses Cargo.toml's.
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   contributors:
     runs-on: ubuntu-22.04
@@ -88,6 +89,14 @@ jobs:
           sudo apt-get install -y pkg-config libxcb1-dev libx11-xcb-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev
+
+      - name: Set the version in Cargo.toml
+        shell: bash
+        run: |
+          # The workspace version becomes the release version, so the binary, the About
+          # page and every package name match the tag.
+          sed -i -E '0,/^version = ".*"/s//version = "'"$VERSION"'"/' Cargo.toml
+          grep -m1 '^version' Cargo.toml
 
       - name: Build
         run: cargo build --release -p spinewriter --target ${{ matrix.target }}
