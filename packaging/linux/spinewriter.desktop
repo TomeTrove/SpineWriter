@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SpineWriter
+Comment=Write and edit EPUB books
+Exec=spinewriter
+Icon=spinewriter
+Terminal=false
+Categories=Office;Publishing;TextEditor;

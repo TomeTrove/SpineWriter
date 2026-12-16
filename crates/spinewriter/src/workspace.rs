@@ -1402,12 +1402,14 @@ fn epubcheck_jar() -> Option<std::path::PathBuf> {
     from_env.into_iter().chain(beside_exe).find(|p| p.is_file())
 }
 
-/// The menu-bar titles, in order.
 /// Where the project lives on GitHub.
 pub const REPOSITORY: &str = "https://github.com/TomeTrove/SpineWriter";
 /// The license the project is released under (see the LICENSE file).
 pub const LICENSE_NAME: &str = "GNU GPL v3.0";
+/// The license text as shown on GitHub.
+pub const LICENSE_URL: &str = "https://github.com/TomeTrove/SpineWriter?tab=GPL-3.0-1-ov-file";
 
+/// The menu-bar titles, in order.
 pub const MENUS: [&str; 5] = ["File", "Edit", "View", "Book", "Help"];
 
 /// The items of menu `index`: a label (with the shortcut after a tab) and its command.

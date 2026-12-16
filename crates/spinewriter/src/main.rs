@@ -1,6 +1,7 @@
 // Build as a GUI program so no console window opens with the app (debug builds too).
 #![windows_subsystem = "windows"]
 
+mod contributors;
 mod editor;
 mod explorer;
 mod ui;

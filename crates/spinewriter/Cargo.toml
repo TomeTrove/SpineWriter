@@ -12,3 +12,17 @@ unicode-segmentation = "1"
 
 [build-dependencies]
 winresource = "0.1"
+
+# Used by `cargo deb` for the Linux .deb in the release workflow.
+[package.metadata.deb]
+maintainer = "SpineWriter contributors"
+license-file = ["../../LICENSE", "0"]
+section = "editors"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["../../target/x86_64-unknown-linux-gnu/release/spinewriter", "usr/bin/", "755"],
+    ["../../packaging/linux/spinewriter.desktop", "usr/share/applications/", "644"],
+    ["../../assets/dist/icon-512.png", "usr/share/icons/hicolor/512x512/apps/spinewriter.png", "644"],
+    ["../../LICENSE", "usr/share/doc/spinewriter/", "644"],
+]

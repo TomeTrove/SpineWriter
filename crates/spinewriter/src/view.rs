@@ -8,10 +8,11 @@ use gpui::{
 };
 use spine_doc::{BlockKind, Mark};
 
+use crate::contributors;
 use crate::explorer::{self, Icon, Node, Row};
 use crate::ui::{self, theme};
 use crate::workspace::{
-    file_name, Cmd, Field, Format, LICENSE_NAME, PanelTab, Problem, Rail, REPOSITORY,
+    file_name, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, PanelTab, Problem, Rail, REPOSITORY,
     SettingsCategory, TabKind, View, Workspace,
 };
 
@@ -460,9 +461,60 @@ impl Workspace {
             )
             .child(
                 div()
-                    .text_color(rgb(theme::MUTED))
-                    .child("The full license text is in the LICENSE file of the repository."),
+                    .id("about-license")
+                    .text_color(rgb(link))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child("Read the full license")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(LICENSE_URL))),
             )
+            .child(self.contributors_section(cx))
+    }
+
+    /// The people who contributed, each with a link to their GitHub profile.
+    fn contributors_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let link = 0x3794ff;
+        let people = contributors::all();
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_4()
+            .child(div().text_size(px(15.0)).child("Contributors"));
+        if people.is_empty() {
+            return section.child(
+                div()
+                    .text_color(rgb(theme::MUTED))
+                    .child("No contributors listed yet."),
+            );
+        }
+        let mut list = section;
+        for (i, person) in people.into_iter().enumerate() {
+            let url = person.url.clone();
+            let commits = if person.commits == 1 { "commit" } else { "commits" };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("contributor", i))
+                            .text_color(rgb(link))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .child(person.login.clone())
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url))),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!("{} {commits}", person.commits)),
+                    ),
+            );
+        }
+        list
     }
 
     /// A sidebar panel that has no content yet.
