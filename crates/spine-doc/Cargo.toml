@@ -1,0 +1,7 @@
+[package]
+name = "spine-doc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+quick-xml = "0.37"

@@ -1,0 +1,1094 @@
+//! The window's layout: title bar, activity rail, explorer, editor tabs, the
+//! chapter toolbar, the bottom panel, the status bar, and the overlays.
+
+use gpui::{
+    anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, Context,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Window,
+    WindowControlArea,
+};
+use spine_doc::{BlockKind, Mark};
+
+use crate::explorer::{self, Icon, Node, Row};
+use crate::ui::{self, theme};
+use crate::workspace::{
+    file_name, Cmd, Field, Format, PanelTab, Problem, Rail, SettingsCategory, TabKind, View,
+    Workspace,
+};
+
+/// Height of the custom titlebar that holds the menu bar.
+const TITLE_H: f32 = 32.0;
+
+/// The small glyph and its colour that stand for a kind of file in the explorer.
+fn icon_badge(icon: Icon) -> (&'static str, u32) {
+    match icon {
+        Icon::Folder => ("", theme::TEXT),
+        Icon::Xhtml => ("<>", 0xe37933),
+        Icon::Css => ("#", 0x42a5f5),
+        Icon::Image => ("\u{25A3}", 0x89d185),
+        Icon::Font => ("Aa", 0xc586c0),
+        Icon::Opf => ("\u{2699}", 0xe37933),
+        Icon::Ncx | Icon::Text => ("\u{2261}", theme::MUTED),
+        Icon::Xml => ("<>", 0xcca700),
+        Icon::Other => ("\u{00B7}", theme::MUTED),
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_window_title(&self.window_title());
+        let mut root = div()
+            .key_context("Workspace")
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme::APP))
+            .text_color(rgb(theme::TEXT))
+            .text_size(px(13.0))
+            .on_action(cx.listener(|this, _: &crate::workspace::SaveProject, window, cx| {
+                this.run(Cmd::Save, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::OpenProject, window, cx| {
+                this.run(Cmd::Open, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::ImportEpub, window, cx| {
+                this.run(Cmd::OpenEpub, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::CloseMenu, _, cx| {
+                this.menu_bar = None;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::ValidateBook, window, cx| {
+                this.run(Cmd::Validate, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::ExportEpub, window, cx| {
+                this.run(Cmd::Export, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::TogglePanelKey, window, cx| {
+                this.run(Cmd::TogglePanel, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::CloseTabKey, window, cx| {
+                if let Some(i) = this.active {
+                    this.run(Cmd::CloseTab(i), window, cx)
+                }
+            }))
+            .child(self.title_bar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.activity_rail(cx))
+                    .children(self.sidebar.then(|| self.sidebar_view(cx)))
+                    .child(self.main_area(cx)),
+            )
+            .child(self.status_bar(cx));
+
+        if self.menu_bar.is_some() {
+            // Clicks below the titlebar close the open menu; the titles stay live.
+            root = root.child(deferred(
+                div()
+                    .absolute()
+                    .top(px(TITLE_H))
+                    .left(px(0.0))
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.menu_bar = None;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .with_priority(1));
+        }
+
+        if let Some(menu) = &self.menu {
+            let items = menu.items.clone();
+            let position = menu.position;
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .min_w(px(180.0))
+                .py_1()
+                .bg(rgb(theme::MENU))
+                .border_1()
+                .border_color(rgb(theme::MENU_BORDER))
+                .rounded_sm();
+            for (i, (label, cmd)) in items.into_iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(("menu-item", i))
+                        .px_3()
+                        .py_1()
+                        .hover(|s| s.bg(rgb(theme::ACCENT)))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                this.run(cmd.clone(), window, cx)
+                            }),
+                        ),
+                );
+            }
+            root = root.child(deferred(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(anchored().position(position).snap_to_window().child(list)),
+            ));
+        }
+
+        if let Some(prompt) = &self.prompt {
+            let input = prompt.input.clone();
+            root = root.child(deferred(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .occlude()
+                    .bg(rgba(0x00000080))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "enter" => this.confirm_prompt(window, cx),
+                            "escape" => this.cancel_prompt(cx),
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .w(px(440.0))
+                            .p_4()
+                            .bg(rgb(theme::BAR))
+                            .border_1()
+                            .border_color(rgb(theme::MENU_BORDER))
+                            .rounded_sm()
+                            .child(div().text_size(px(15.0)).child(prompt.title))
+                            .child(div().text_color(rgb(theme::MUTED)).child(prompt.hint))
+                            .child(input)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(ui::button("prompt-cancel", "Cancel", false).on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_prompt(cx)),
+                                    ))
+                                    .child(ui::button("prompt-ok", "OK", true).on_click(cx.listener(
+                                        |this, _: &ClickEvent, window, cx| this.confirm_prompt(window, cx),
+                                    ))),
+                            ),
+                    ),
+            ));
+        }
+
+        root
+    }
+}
+
+impl Workspace {
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dirty = if self.dirty { " \u{2022}" } else { "" };
+        let open = self.menu_bar;
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(TITLE_H))
+            .bg(rgb(theme::BAR))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .text_size(px(12.0));
+        for (i, name) in crate::workspace::MENUS.iter().enumerate() {
+            let is_open = open == Some(i);
+            let mut title = div()
+                .id(("menu-title", i))
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .px_3()
+                .cursor_pointer()
+                .bg(rgb(if is_open { theme::SELECTED } else { theme::BAR }))
+                .hover(|s| s.bg(rgb(theme::HOVER)))
+                .child(*name)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.menu_bar = if this.menu_bar == Some(i) { None } else { Some(i) };
+                    cx.notify();
+                }))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    // Once one menu is open, hovering another title switches to it.
+                    if *hovered && this.menu_bar.is_some() && this.menu_bar != Some(i) {
+                        this.menu_bar = Some(i);
+                        cx.notify();
+                    }
+                }));
+            if is_open {
+                title = title.child(self.menu_dropdown(i, cx));
+            }
+            bar = bar.child(title);
+        }
+        let maximized = window.is_maximized();
+        bar.child(
+            div()
+                .id("title-drag")
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(format!("{}{}", self.title(), dirty)),
+        )
+        .child(caption_button("cap-min", "\u{E921}", WindowControlArea::Min, false))
+        .child(caption_button(
+            "cap-max",
+            if maximized { "\u{E923}" } else { "\u{E922}" },
+            WindowControlArea::Max,
+            false,
+        ))
+        .child(caption_button("cap-close", "\u{E8BB}", WindowControlArea::Close, true))
+    }
+
+    /// The dropdown under menu `index`, drawn above the rest of the window.
+    fn menu_dropdown(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .absolute()
+            .top(px(TITLE_H))
+            .left(px(0.0))
+            .min_w(px(230.0))
+            .py_1()
+            .bg(rgb(theme::MENU))
+            .border_1()
+            .border_color(rgb(theme::MENU_BORDER))
+            .rounded_sm()
+            .occlude();
+        for (j, (label, cmd)) in crate::workspace::menu_items_for(index).into_iter().enumerate() {
+            let (name, keys) = label.split_once('\t').unwrap_or((label, ""));
+            list = list.child(
+                div()
+                    .id(("menu-item", index * 100 + j))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .gap_6()
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::ACCENT)))
+                    .child(name)
+                    .child(div().text_color(rgb(theme::MUTED)).child(keys))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        // Keep the click from reaching the menu title, which would reopen the menu.
+                        cx.stop_propagation();
+                        this.menu_bar = None;
+                        this.run(cmd.clone(), window, cx);
+                    })),
+            );
+        }
+        deferred(list).with_priority(2)
+    }
+
+    fn activity_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = |rail: Rail| self.sidebar && self.rail == rail;
+        div()
+            .flex()
+            .flex_col()
+            .w(px(48.0))
+            .h_full()
+            .py_2()
+            .gap_1()
+            .items_center()
+            .bg(rgb(theme::BAR))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(rail_item("rail-files", "\u{E8B7}", "Files", shown(Rail::Files), Rail::Files, cx))
+            .child(rail_item("rail-search", "\u{E721}", "Search", shown(Rail::Search), Rail::Search, cx))
+            .child(rail_item("rail-scripts", "\u{E943}", "Scripts", shown(Rail::Scripts), Rail::Scripts, cx))
+            .child(div().flex_1())
+            .child(rail_item("rail-settings", "\u{E713}", "Settings", shown(Rail::Settings), Rail::Settings, cx))
+    }
+
+    /// The sidebar: the explorer, or the panel the rail selected.
+    fn sidebar_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.rail {
+            Rail::Files => self.explorer_view(cx).into_any_element(),
+            Rail::Settings => self.settings_sidebar(cx),
+            panel => self.stub_sidebar(panel),
+        }
+    }
+
+    /// The Settings sidebar: the list of categories. The chosen one fills the main pane.
+    fn settings_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.settings_category;
+        let mut list = div().flex().flex_col().py_1();
+        for (i, category) in SettingsCategory::ALL.into_iter().enumerate() {
+            let selected = category == current;
+            list = list.child(
+                div()
+                    .id(("settings-category", i))
+                    .h(px(22.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(if selected { theme::SELECTED } else { theme::BAR }))
+                    .hover(|s| s.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .child(category.label())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::SelectSettingsCategory(category), window, cx)
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w(px(240.0))
+            .min_h_0()
+            .h_full()
+            .bg(rgb(theme::BAR))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child("SETTINGS"),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    /// The Settings page that replaces the editor area: the chosen category's details.
+    fn settings_page(&self) -> impl IntoElement {
+        let category = self.settings_category;
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(theme::APP))
+            .child(
+                div()
+                    .id("settings-page")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(48.0))
+                    .py(px(24.0))
+                    .gap_2()
+                    .child(div().text_size(px(20.0)).child(category.label()))
+                    .child(div().text_color(rgb(theme::MUTED)).child(category.blurb()))
+                    .child(
+                        div()
+                            .pt_4()
+                            .text_color(rgb(theme::MUTED))
+                            .child("Settings for this category are coming soon."),
+                    ),
+            )
+    }
+
+    /// A sidebar panel that has no content yet.
+    fn stub_sidebar(&self, panel: Rail) -> AnyElement {
+        let (title, hint) = match panel {
+            Rail::Search => ("SEARCH", "Search the book's text will appear here."),
+            Rail::Scripts => ("SCRIPTS", "Scripts that automate the book will appear here."),
+            _ => ("SETTINGS", "Settings will appear here."),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w(px(240.0))
+            .min_h_0()
+            .h_full()
+            .bg(rgb(theme::BAR))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    fn explorer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = explorer::rows(&self.project, &self.collapsed);
+        let active = self.active.and_then(|i| self.tabs.get(i));
+        let mut list = div().flex().flex_col().py_1();
+        for (i, row) in rows.iter().enumerate() {
+            let selected = match (&row.node, active) {
+                (Node::Chapter(h), Some(TabKind::Chapter { href, .. })) => h == href,
+                (Node::Asset(h), Some(TabKind::File { path, .. })) => format!("OEBPS/{h}") == *path,
+                (Node::Generated(p), Some(TabKind::File { path, .. })) => p == path,
+                (Node::Generated(p), Some(TabKind::Metadata)) => p == "OEBPS/content.opf",
+                _ => false,
+            };
+            list = list.child(self.tree_row(i, row, selected, cx));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w(px(240.0))
+            .min_h_0()
+            .h_full()
+            .bg(rgb(theme::BAR))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child("EXPLORER"),
+            )
+            .child(
+                div()
+                    .id("tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list)
+                    .child(
+                        // Empty space below the rows: right-click offers book-level actions.
+                        div()
+                            .id("tree-background")
+                            .min_h(px(120.0))
+                            .w_full()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    let items = this.menu_items(None);
+                                    this.open_menu(ev.position, items, cx);
+                                }),
+                            ),
+                    ),
+            )
+    }
+
+    fn tree_row(&self, index: usize, row: &Row, selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        // VS Code style: a caret for folders, a small badge for each file's kind.
+        let caret = match (&row.node, row.expanded) {
+            (Node::Folder(_), Some(true)) => "\u{25BE}",
+            (Node::Folder(_), _) => "\u{25B8}",
+            _ => "",
+        };
+        let (badge, badge_color) = icon_badge(row.icon);
+        // What a click does; `None` for files the editor cannot show.
+        let click = match &row.node {
+            Node::Folder(path) => Some(Cmd::ToggleFolder(path.clone())),
+            Node::Chapter(href) => Some(Cmd::OpenChapter(href.clone(), View::Pretty)),
+            Node::Generated(path) => Some(Cmd::OpenFile(path.clone())),
+            Node::Asset(href) if row.icon.is_text() => Some(Cmd::OpenFile(format!("OEBPS/{href}"))),
+            Node::Asset(_) => None,
+        };
+        let color = if click.is_none() { theme::MUTED } else { theme::TEXT };
+        let menu_node = row.node.clone();
+        let indent = 6.0 + 12.0 * row.depth as f32;
+        div()
+            .id(("row", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h(px(22.0))
+            .pl(px(indent))
+            .pr_2()
+            .bg(rgb(if selected { theme::SELECTED } else { theme::BAR }))
+            .hover(|s| s.bg(rgb(theme::HOVER)))
+            .cursor_pointer()
+            .text_color(rgb(color))
+            .child(div().w(px(14.0)).text_size(px(10.0)).child(caret))
+            .child(
+                div()
+                    .w(px(16.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(badge_color))
+                    .child(badge),
+            )
+            .child(div().child(row.label.clone()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if let Some(cmd) = &click {
+                    this.run(cmd.clone(), window, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    // The row handles the click; the empty space below must not reopen the menu.
+                    cx.stop_propagation();
+                    let items = this.menu_items(Some(&menu_node));
+                    this.open_menu(ev.position, items, cx);
+                }),
+            )
+    }
+
+    /// The right-click menu for a row, or for the empty space when `node` is `None`.
+    fn menu_items(&self, node: Option<&Node>) -> Vec<(SharedString, Cmd)> {
+        let item = |label: &str, cmd: Cmd| (SharedString::from(label.to_string()), cmd);
+        match node {
+            None => vec![
+                item("New Chapter", Cmd::NewChapter),
+                item("Import Image\u{2026}", Cmd::ImportImage),
+            ],
+            Some(Node::Folder(path)) => {
+                let expanded = !self.collapsed.contains(path);
+                let mut items = Vec::new();
+                if path == "OEBPS/text" || path.starts_with("OEBPS/text/") {
+                    items.push(item("New Chapter", Cmd::NewChapter));
+                }
+                items.push(item("Import Image\u{2026}", Cmd::ImportImage));
+                items.push(item(
+                    if expanded { "Collapse" } else { "Expand" },
+                    Cmd::ToggleFolder(path.clone()),
+                ));
+                items
+            }
+            Some(Node::Chapter(href)) => {
+                let index = self.project.chapters.iter().position(|c| &c.href == href).unwrap_or(0);
+                let last = self.project.chapters.len().saturating_sub(1);
+                let mut items = vec![
+                    item("Open", Cmd::OpenChapter(href.clone(), View::Pretty)),
+                    item("Open Source", Cmd::OpenChapter(href.clone(), View::Raw)),
+                    item("Rename\u{2026}", Cmd::RenameChapter(href.clone())),
+                    item("Duplicate", Cmd::DuplicateChapter(href.clone())),
+                ];
+                if index > 0 {
+                    items.push(item("Move Up", Cmd::MoveChapter(href.clone(), -1)));
+                }
+                if index < last {
+                    items.push(item("Move Down", Cmd::MoveChapter(href.clone(), 1)));
+                }
+                items.push(item("Delete", Cmd::DeleteChapter(href.clone())));
+                items
+            }
+            Some(Node::Asset(href)) => {
+                let mut items = Vec::new();
+                if explorer::icon_for(href).is_text() {
+                    items.push(item("Open", Cmd::OpenFile(format!("OEBPS/{href}"))));
+                }
+                if is_image(href) && self.project.cover.as_deref() != Some(href.as_str()) {
+                    items.push(item("Set as Cover", Cmd::SetCover(href.clone())));
+                }
+                items.push(item("Delete", Cmd::DeleteAsset(href.clone())));
+                items
+            }
+            Some(Node::Generated(path)) => {
+                let mut items = vec![item("Open", Cmd::OpenFile(path.clone()))];
+                if path == "OEBPS/content.opf" {
+                    items.push(item("Open Metadata Editor", Cmd::OpenMetadata));
+                }
+                items
+            }
+        }
+    }
+
+    fn main_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.rail == Rail::Settings {
+            return self.settings_page().into_any_element();
+        }
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(theme::APP))
+            .child(self.tab_strip(cx))
+            .child(self.editor_area(cx));
+        if self.panel_visible() {
+            col = col.child(self.bottom_panel(cx));
+        }
+        col.into_any_element()
+    }
+
+    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut strip = div()
+            .flex()
+            .flex_row()
+            .h(px(34.0))
+            .min_w_0()
+            .overflow_x_hidden()
+            .bg(rgb(theme::BAR))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let label = match tab {
+                TabKind::Chapter { href, .. } => file_name(href).trim_end_matches(".xhtml").to_string(),
+                TabKind::File { path, .. } => file_name(path).to_string(),
+                TabKind::Metadata => "Metadata".to_string(),
+            };
+            let active = self.active == Some(i);
+            strip = strip.child(
+                div()
+                    .id(("tab", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h_full()
+                    .bg(rgb(if active { theme::APP } else { theme::TAB }))
+                    .border_r_1()
+                    .border_color(rgb(theme::BORDER))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.run(Cmd::ActivateTab(i), window, cx)
+                        }),
+                    )
+                    .child(label)
+                    .child(
+                        div()
+                            .id(("tab-close", i))
+                            .px_1()
+                            .rounded_sm()
+                            .hover(|s| s.bg(rgb(theme::BUTTON_HOVER)))
+                            .child("\u{00D7}")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.run(Cmd::CloseTab(i), window, cx)
+                                }),
+                            ),
+                    ),
+            );
+        }
+        strip
+    }
+
+    fn editor_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.active.and_then(|i| self.tabs.get(i));
+        match tab {
+            None => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(theme::MUTED))
+                .child("Open a chapter from the explorer, or Book > Book Metadata for the book's details.")
+                .into_any_element(),
+            Some(TabKind::Metadata) => self.metadata_view(cx).into_any_element(),
+            Some(TabKind::File { path, raw, .. }) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(theme::BAR))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme::MUTED))
+                        .child(path.clone()),
+                )
+                .child(raw.clone())
+                .into_any_element(),
+            Some(TabKind::Chapter {
+                pretty,
+                raw,
+                view,
+                raw_error,
+                ..
+            }) => {
+                let mut toolbar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(theme::BAR))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER));
+                if *view == View::Pretty {
+                    for (id, label, format) in format_buttons() {
+                        toolbar = toolbar.child(ui::button(id, label, false).on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.run(Cmd::Format(format), window, cx)
+                            },
+                        )));
+                    }
+                } else {
+                    toolbar = toolbar.child(
+                        div()
+                            .px_2()
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::MUTED))
+                            .child("XHTML source"),
+                    );
+                }
+                toolbar = toolbar.child(div().flex_1()).child(
+                    // Top-right switch between the page and the source.
+                    if *view == View::Pretty {
+                        ui::button("to-raw", "</> Source", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.run(Cmd::SetView(View::Raw), window, cx),
+                        ))
+                    } else {
+                        ui::button("to-pretty", "Pretty", true).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.run(Cmd::SetView(View::Pretty), window, cx),
+                        ))
+                    },
+                );
+
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(toolbar);
+                if let Some(err) = raw_error {
+                    col = col.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x5a1d1d))
+                            .text_color(rgb(theme::ERROR))
+                            .child(format!("Cannot show this as a page: {err}")),
+                    );
+                }
+                let content = match view {
+                    View::Pretty => pretty.clone().into_any_element(),
+                    View::Raw => raw.clone().into_any_element(),
+                };
+                col.child(content).into_any_element()
+            }
+        }
+    }
+
+    fn metadata_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = div()
+            .id("metadata")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(48.0))
+            .py(px(24.0))
+            .gap_1()
+            .child(div().text_size(px(18.0)).pb_2().child("Book metadata"))
+            .child(
+                div()
+                    .text_color(rgb(theme::MUTED))
+                    .pb_3()
+                    .child("Click a value to change it. Changes are saved with the book."),
+            );
+        for (i, field) in Field::ALL.iter().copied().enumerate() {
+            let value = field.get(&self.project.metadata);
+            let shown = if value.is_empty() { "(not set)".to_string() } else { value.clone() };
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        div()
+                            .w(px(140.0))
+                            .text_color(rgb(theme::MUTED))
+                            .child(field.label()),
+                    )
+                    .child(
+                        div()
+                            .id(("meta", i))
+                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::HOVER)))
+                            .text_color(rgb(if value.is_empty() { theme::MUTED } else { theme::TEXT }))
+                            .child(shown)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run(Cmd::EditField(field), window, cx)
+                            })),
+                    ),
+            );
+        }
+        let cover = self.project.cover.clone().unwrap_or_else(|| "(none)".into());
+        body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .py_1()
+                .child(div().w(px(140.0)).text_color(rgb(theme::MUTED)).child("Cover"))
+                .child(div().px_2().child(cover)),
+        )
+        .child(
+            div()
+                .pt_3()
+                .text_color(rgb(theme::MUTED))
+                .child("To set a cover, right-click an image in the explorer and choose Set as Cover."),
+        )
+    }
+
+    fn bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let problems = self.problems.len();
+        let tab = |id: &'static str, label: String, tab: PanelTab, active: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .text_color(rgb(if active { theme::TEXT } else { theme::MUTED }))
+                .border_b_1()
+                .border_color(rgb(if active { theme::ACCENT } else { theme::BAR }))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.run(Cmd::PanelTab(tab), window, cx)
+                }))
+        };
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(28.0))
+            .px_2()
+            .bg(rgb(theme::BAR))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(tab(
+                "panel-problems",
+                format!("PROBLEMS {problems}"),
+                PanelTab::Problems,
+                self.panel_tab == PanelTab::Problems,
+            ))
+            .child(tab(
+                "panel-output",
+                "OUTPUT".into(),
+                PanelTab::Output,
+                self.panel_tab == PanelTab::Output,
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("panel-close")
+                    .px_2()
+                    .cursor_pointer()
+                    .child("\u{00D7}")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::TogglePanel, window, cx)
+                    })),
+            );
+
+        let mut body = div()
+            .id("panel-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .py_1()
+            .font_family("Consolas");
+        match self.panel_tab {
+            PanelTab::Problems => {
+                if self.problems.is_empty() {
+                    body = body.child(div().text_color(rgb(theme::MUTED)).child("No problems."));
+                }
+                for (index, Problem { error, message, target, .. }) in self.problems.iter().enumerate() {
+                    let row = div()
+                        .id(SharedString::from(format!("problem-{index}")))
+                        .text_color(rgb(if *error { theme::ERROR } else { theme::WARNING }))
+                        .child(format!("{} {message}", if *error { "error:" } else { "warning:" }));
+                    body = body.child(if target.is_some() {
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::BAR)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run(Cmd::GoToProblem(index), window, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        row.into_any_element()
+                    });
+                }
+            }
+            PanelTab::Output => {
+                if self.output.is_empty() {
+                    body = body.child(div().text_color(rgb(theme::MUTED)).child("No output yet."));
+                }
+                for line in &self.output {
+                    body = body.child(div().child(line.clone()));
+                }
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .h(px(180.0))
+            .bg(rgb(theme::APP))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(header)
+            .child(body)
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (chapters, chars) = self.stats(cx);
+        let left: SharedString = match &self.message {
+            Some(message) => message.clone(),
+            None => format!(
+                "{chapters} chapters \u{00B7} {chars} characters{}",
+                if self.dirty { " \u{00B7} unsaved changes" } else { "" }
+            )
+            .into(),
+        };
+        let view = if self.rail == Rail::Settings {
+            "Settings"
+        } else {
+            match self.active.and_then(|i| self.tabs.get(i)) {
+                Some(TabKind::Chapter { view: View::Pretty, .. }) => "Pretty",
+                Some(TabKind::Chapter { view: View::Raw, .. }) => "XHTML source",
+                Some(TabKind::Metadata) => "Metadata",
+                Some(TabKind::File { .. }) => "Source",
+                None => "",
+            }
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(22.0))
+            .px_3()
+            .bg(rgb(theme::ACCENT))
+            .text_color(white())
+            .text_size(px(12.0))
+            .child(left)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .child(format!("{}", view))
+                    .child(format!("Problems: {}", self.problems.len())),
+            )
+    }
+}
+
+/// A window caption button (minimize, maximize/restore, close). The platform
+/// handles the click through its control area, so no click handler is needed.
+fn caption_button(id: &'static str, glyph: &str, area: WindowControlArea, danger: bool) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(46.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(10.0))
+        .window_control_area(area)
+        .hover(move |s| s.bg(rgb(if danger { 0xe81123 } else { theme::HOVER })))
+        .child(glyph.to_string())
+}
+
+/// One icon of the activity rail. Clicking selects its panel; the tooltip names it.
+fn rail_item(
+    id: &'static str,
+    glyph: &'static str,
+    tooltip: &'static str,
+    active: bool,
+    rail: Rail,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(40.0))
+        .h(px(40.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(18.0))
+        .border_l_2()
+        .border_color(rgb(if active { theme::ACCENT } else { theme::BAR }))
+        .text_color(rgb(if active { theme::TEXT } else { theme::MUTED }))
+        .cursor_pointer()
+        .hover(|s| s.text_color(rgb(theme::TEXT)))
+        .tooltip(ui::tooltip(tooltip))
+        .child(glyph)
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.run(Cmd::SelectRail(rail), window, cx)
+        }))
+}
+
+fn format_buttons() -> [(&'static str, &'static str, Format); 14] {
+    [
+        ("undo", "Undo", Format::Undo),
+        ("redo", "Redo", Format::Redo),
+        ("bold", "B", Format::Mark(Mark::Bold)),
+        ("italic", "I", Format::Mark(Mark::Italic)),
+        ("underline", "U", Format::Mark(Mark::Underline)),
+        ("code", "</>", Format::Mark(Mark::Code)),
+        ("paragraph", "P", Format::Kind(BlockKind::Paragraph)),
+        ("h1", "H1", Format::Toggle(BlockKind::Heading(1))),
+        ("h2", "H2", Format::Toggle(BlockKind::Heading(2))),
+        ("h3", "H3", Format::Toggle(BlockKind::Heading(3))),
+        ("bullets", "\u{2022} List", Format::Toggle(BlockKind::ListItem { ordered: false })),
+        ("numbers", "1. List", Format::Toggle(BlockKind::ListItem { ordered: true })),
+        ("quote", "Quote", Format::Toggle(BlockKind::Quote)),
+        ("image", "Image", Format::Image),
+    ]
+}
+
+fn is_image(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}

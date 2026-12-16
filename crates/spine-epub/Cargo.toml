@@ -1,0 +1,13 @@
+[package]
+name = "spine-epub"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+spine-doc.workspace = true
+quick-xml = "0.37"
+uuid = { version = "1", features = ["v4"] }
+zip = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+encoding_rs = "0.8"

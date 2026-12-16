@@ -1,0 +1,756 @@
+//! Packages a [`Project`] as an EPUB 3 file (with an EPUB 2 NCX for older readers).
+
+use crate::project::{Asset, Chapter, Project, TocEntry};
+use crate::EpubError;
+use quick_xml::escape::escape;
+use spine_doc::{to_xhtml, Block};
+use std::fs::File;
+use std::io::{BufWriter, Seek, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+const XHTML: &str = "application/xhtml+xml";
+const NCX: &str = "application/x-dtbncx+xml";
+/// Files the package generates at the root of `OEBPS/`; books may not use these names.
+pub(crate) const RESERVED: [&str; 3] = ["content.opf", "nav.xhtml", "toc.ncx"];
+const CONTAINER_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">\n\
+<rootfiles>\n\
+<rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/>\n\
+</rootfiles>\n\
+</container>\n";
+
+/// Writes the project to `path` atomically (via a temporary file).
+pub fn export_epub(project: &Project, path: &Path) -> Result<(), EpubError> {
+    let tmp = path.with_extension("epub.tmp");
+    let mut out = write_epub(project, BufWriter::new(File::create(&tmp)?))?;
+    out.flush()?;
+    drop(out);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Writes the project as an EPUB into any seekable writer and returns it.
+pub fn write_epub<W: Write + Seek>(project: &Project, out: W) -> Result<W, EpubError> {
+    check(project).map_err(EpubError::Invalid)?;
+
+    let identifier = project
+        .metadata
+        .identifier
+        .clone()
+        .unwrap_or_else(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+    let modified = format_utc(now_secs());
+
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut zip = ZipWriter::new(out);
+
+    // The spec requires `mimetype` to be the first entry and stored uncompressed.
+    zip.start_file("mimetype", stored)?;
+    zip.write_all(b"application/epub+zip")?;
+
+    zip.start_file("META-INF/container.xml", deflated)?;
+    zip.write_all(CONTAINER_XML.as_bytes())?;
+
+    for (path, text) in package_documents(project, &identifier, &modified) {
+        zip.start_file(format!("OEBPS/{path}"), deflated)?;
+        zip.write_all(text.as_bytes())?;
+    }
+    for asset in &project.assets {
+        zip.start_file(format!("OEBPS/{}", asset.href), deflated)?;
+        zip.write_all(&asset.data)?;
+    }
+    Ok(zip.finish()?)
+}
+
+/// Identifier shown in generated text while the book has none; the real one is
+/// assigned at export. Importing text that still has it keeps the book without one.
+pub(crate) const PENDING_ID: &str = "urn:uuid:assigned-at-export";
+
+/// The text export would write for a generated file, given by its zip path
+/// (e.g. `OEBPS/content.opf`). `None` for files the book does not generate.
+pub fn package_file(project: &Project, path: &str) -> Option<String> {
+    match path {
+        "mimetype" => Some("application/epub+zip".into()),
+        "META-INF/container.xml" => Some(CONTAINER_XML.into()),
+        _ => {
+            let name = path.strip_prefix("OEBPS/")?;
+            if !RESERVED.contains(&name) {
+                return None;
+            }
+            let identifier = project
+                .metadata
+                .identifier
+                .clone()
+                .unwrap_or_else(|| PENDING_ID.to_string());
+            let modified = format_utc(now_secs());
+            package_documents(project, &identifier, &modified)
+                .into_iter()
+                .find(|(p, _)| p == name)
+                .map(|(_, text)| text)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Package documents
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Item {
+    id: String,
+    href: String,
+    media_type: String,
+    /// Space-separated manifest `properties`, if any.
+    properties: Option<String>,
+    /// Spine only: `false` writes `linear="no"`.
+    linear: bool,
+}
+
+impl Item {
+    fn has_property(&self, name: &str) -> bool {
+        self.properties
+            .as_deref()
+            .is_some_and(|p| p.split(' ').any(|x| x == name))
+    }
+}
+
+/// `(path relative to OEBPS, contents)` for every generated XML document.
+fn package_documents(project: &Project, identifier: &str, modified: &str) -> Vec<(String, String)> {
+    let rendered: Vec<String> = project
+        .chapters
+        .iter()
+        .map(|c| chapter_xhtml(project, c))
+        .collect();
+
+    let chapter_items: Vec<Item> = project
+        .chapters
+        .iter()
+        .zip(&rendered)
+        .enumerate()
+        .map(|(i, (c, xhtml))| Item {
+            id: format!("chapter-{}", i + 1),
+            href: c.href.clone(),
+            media_type: XHTML.into(),
+            properties: properties_of(xhtml),
+            linear: c.linear,
+        })
+        .collect();
+
+    let cover = project.cover.as_deref();
+    let asset_items: Vec<Item> = project
+        .assets
+        .iter()
+        .enumerate()
+        .map(|(i, a)| Item {
+            id: format!("asset-{}", i + 1),
+            href: a.href.clone(),
+            media_type: asset_media_type(a),
+            properties: (cover == Some(a.href.as_str())).then(|| "cover-image".to_string()),
+            linear: true,
+        })
+        .collect();
+
+    let mut manifest = vec![
+        Item {
+            id: "nav".into(),
+            href: "nav.xhtml".into(),
+            media_type: XHTML.into(),
+            properties: Some("nav".into()),
+            linear: true,
+        },
+        Item {
+            id: "ncx".into(),
+            href: "toc.ncx".into(),
+            media_type: NCX.into(),
+            properties: None,
+            linear: true,
+        },
+    ];
+    manifest.extend(chapter_items.iter().cloned());
+    manifest.extend(asset_items);
+
+    let mut docs = vec![
+        (
+            "content.opf".to_string(),
+            content_opf(project, identifier, modified, &manifest, &chapter_items),
+        ),
+        ("nav.xhtml".to_string(), nav_xhtml(project)),
+        ("toc.ncx".to_string(), toc_ncx(project, identifier)),
+    ];
+    for (chapter, xhtml) in project.chapters.iter().zip(rendered) {
+        docs.push((chapter.href.clone(), xhtml));
+    }
+    docs
+}
+
+/// The table of contents to publish: the book's own, or one entry per chapter.
+fn toc_entries(project: &Project) -> Vec<TocEntry> {
+    if !project.toc.is_empty() {
+        return project.toc.clone();
+    }
+    project
+        .chapters
+        .iter()
+        .enumerate()
+        .map(|(i, c)| TocEntry {
+            label: chapter_title(c, i),
+            href: c.href.clone(),
+            children: Vec::new(),
+        })
+        .collect()
+}
+
+/// Manifest properties a chapter needs, found by scanning its markup.
+fn properties_of(xhtml: &str) -> Option<String> {
+    let mut props = Vec::new();
+    if xhtml.contains("<script") {
+        props.push("scripted");
+    }
+    if xhtml.contains("<svg") {
+        props.push("svg");
+    }
+    if xhtml.contains("<math") {
+        props.push("mathml");
+    }
+    if xhtml.contains("src=\"http") || xhtml.contains("src='http") || has_remote_link(xhtml) {
+        props.push("remote-resources");
+    }
+    (!props.is_empty()).then(|| props.join(" "))
+}
+
+/// A `<link>` whose `href` is remote (stylesheets, not hyperlinks).
+fn has_remote_link(xhtml: &str) -> bool {
+    xhtml
+        .match_indices("<link")
+        .any(|(i, _)| {
+            let tag = &xhtml[i..];
+            let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+            tag.contains("href=\"http") || tag.contains("href='http")
+        })
+}
+
+fn asset_media_type(asset: &Asset) -> String {
+    asset
+        .media_type
+        .clone()
+        .unwrap_or_else(|| media_type(&asset.href).to_string())
+}
+
+fn content_opf(
+    project: &Project,
+    identifier: &str,
+    modified: &str,
+    manifest: &[Item],
+    spine: &[Item],
+) -> String {
+    let m = &project.metadata;
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    s.push_str(&format!(
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\" xml:lang=\"{}\">\n",
+        esc(&m.language)
+    ));
+    s.push_str("<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n");
+    s.push_str(&format!(
+        "<dc:identifier id=\"book-id\">{}</dc:identifier>\n",
+        esc(identifier)
+    ));
+    s.push_str(&format!("<dc:title>{}</dc:title>\n", esc(&m.title)));
+    s.push_str(&format!("<dc:language>{}</dc:language>\n", esc(&m.language)));
+    for author in &m.authors {
+        s.push_str(&format!("<dc:creator>{}</dc:creator>\n", esc(author)));
+    }
+    for subject in &m.subjects {
+        s.push_str(&format!("<dc:subject>{}</dc:subject>\n", esc(subject)));
+    }
+    if let Some(publisher) = &m.publisher {
+        s.push_str(&format!("<dc:publisher>{}</dc:publisher>\n", esc(publisher)));
+    }
+    if let Some(date) = &m.date {
+        s.push_str(&format!("<dc:date>{}</dc:date>\n", esc(date)));
+    }
+    if let Some(description) = &m.description {
+        s.push_str(&format!(
+            "<dc:description>{}</dc:description>\n",
+            esc(description)
+        ));
+    }
+    if let Some(rights) = &m.rights {
+        s.push_str(&format!("<dc:rights>{}</dc:rights>\n", esc(rights)));
+    }
+    for (name, text) in &m.extra {
+        s.push_str(&format!("<{name}>{}</{name}>\n", esc(text)));
+    }
+    s.push_str(&format!(
+        "<meta property=\"dcterms:modified\">{modified}</meta>\n"
+    ));
+    if let Some(cover) = manifest.iter().find(|i| i.has_property("cover-image")) {
+        // EPUB 2 style cover pointer, still read by some older readers.
+        s.push_str(&format!("<meta name=\"cover\" content=\"{}\"/>\n", cover.id));
+    }
+    s.push_str("</metadata>\n<manifest>\n");
+    for item in manifest {
+        let props = match &item.properties {
+            Some(p) => format!(" properties=\"{p}\""),
+            None => String::new(),
+        };
+        s.push_str(&format!(
+            "<item id=\"{}\" href=\"{}\" media-type=\"{}\"{props}/>\n",
+            item.id,
+            esc(&item.href),
+            item.media_type
+        ));
+    }
+    s.push_str("</manifest>\n<spine toc=\"ncx\">\n");
+    for item in spine {
+        let linear = if item.linear { "" } else { " linear=\"no\"" };
+        s.push_str(&format!("<itemref idref=\"{}\"{linear}/>\n", item.id));
+    }
+    s.push_str("</spine>\n</package>\n");
+    s
+}
+
+fn nav_xhtml(project: &Project) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n\
+<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang}\">\n\
+<head>\n<meta charset=\"utf-8\"/>\n<title>Contents</title>\n</head>\n\
+<body>\n<nav epub:type=\"toc\" id=\"toc\">\n<h1>Contents</h1>\n{list}</nav>\n</body>\n</html>\n",
+        lang = esc(&project.metadata.language),
+        list = nav_list(&toc_entries(project)),
+    )
+}
+
+/// A nested `<ol>` for the entries, or nothing when there are none.
+fn nav_list(entries: &[TocEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("<ol>\n");
+    for entry in entries {
+        s.push_str(&format!(
+            "<li><a href=\"{}\">{}</a>{}</li>\n",
+            esc(&entry.href),
+            esc(&entry.label),
+            nav_list(&entry.children)
+        ));
+    }
+    s.push_str("</ol>\n");
+    s
+}
+
+fn toc_ncx(project: &Project, identifier: &str) -> String {
+    let entries = toc_entries(project);
+    let mut points = String::new();
+    let mut order = 0;
+    ncx_points(&entries, &mut order, &mut points);
+    let depth = toc_depth(&entries);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
+<head>\n<meta name=\"dtb:uid\" content=\"{uid}\"/>\n<meta name=\"dtb:depth\" content=\"{depth}\"/>\n\
+<meta name=\"dtb:totalPageCount\" content=\"0\"/>\n<meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n</head>\n\
+<docTitle><text>{title}</text></docTitle>\n<navMap>\n{points}</navMap>\n</ncx>\n",
+        uid = esc(identifier),
+        title = esc(&project.metadata.title),
+    )
+}
+
+fn ncx_points(entries: &[TocEntry], order: &mut usize, out: &mut String) {
+    for entry in entries {
+        *order += 1;
+        let n = *order;
+        out.push_str(&format!(
+            "<navPoint id=\"navpoint-{n}\" playOrder=\"{n}\">\n<navLabel><text>{}</text></navLabel>\n<content src=\"{}\"/>\n",
+            esc(&entry.label),
+            esc(&entry.href)
+        ));
+        ncx_points(&entry.children, order, out);
+        out.push_str("</navPoint>\n");
+    }
+}
+
+fn toc_depth(entries: &[TocEntry]) -> usize {
+    entries
+        .iter()
+        .map(|e| 1 + toc_depth(&e.children))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The chapter's XHTML, with stylesheet links for the book's stylesheets added
+/// to its `<head>` (those the chapter already links to are not repeated).
+fn chapter_xhtml(project: &Project, chapter: &Chapter) -> String {
+    let own: Vec<&str> = chapter
+        .document
+        .stylesheets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let links: String = project
+        .stylesheets
+        .iter()
+        .map(|css| relative_href(&chapter.href, css))
+        .filter(|href| !own.contains(&href.as_str()))
+        .map(|href| {
+            format!(
+                "<link rel=\"stylesheet\" type=\"text/css\" href=\"{}\"/>\n",
+                esc(&href)
+            )
+        })
+        .collect();
+    let xhtml = to_xhtml(&chapter.document);
+    if links.is_empty() {
+        xhtml
+    } else {
+        xhtml.replacen("</head>", &format!("{links}</head>"), 1)
+    }
+}
+
+/// Path to `target` (relative to `OEBPS/`) as seen from the file `from`.
+fn relative_href(from: &str, target: &str) -> String {
+    format!("{}{target}", "../".repeat(from.matches('/').count()))
+}
+
+/// Navigation label: the first heading, else the title, else a numbered fallback.
+fn chapter_title(chapter: &Chapter, index: usize) -> String {
+    let heading = chapter.document.blocks.iter().find_map(|b| match b {
+        Block::Heading { runs, .. } => Some(runs.iter().map(|r| r.text.as_str()).collect::<String>()),
+        _ => None,
+    });
+    heading
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| non_empty(chapter.document.title.trim()))
+        .unwrap_or_else(|| format!("Chapter {}", index + 1))
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn esc(s: &str) -> String {
+    escape(s).into_owned()
+}
+
+fn media_type(href: &str) -> &'static str {
+    let ext = href
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "xhtml" | "html" => XHTML,
+        "css" => "text/css",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "otf" => "font/otf",
+        "ttf" => "font/ttf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+fn check(p: &Project) -> Result<(), String> {
+    if p.metadata.title.trim().is_empty() {
+        return Err("the book needs a title".into());
+    }
+    if p.metadata.language.trim().is_empty() {
+        return Err("the book needs a language".into());
+    }
+    if p.chapters.is_empty() {
+        return Err("the book has no chapters".into());
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let hrefs = p
+        .chapters
+        .iter()
+        .map(|c| c.href.as_str())
+        .chain(p.assets.iter().map(|a| a.href.as_str()));
+    for href in hrefs {
+        check_href(href)?;
+        if RESERVED.contains(&href) || !seen.insert(href) {
+            return Err(format!("duplicate or reserved file name: {href}"));
+        }
+    }
+    for chapter in &p.chapters {
+        if !chapter.href.ends_with(".xhtml") {
+            return Err(format!("chapter files must end in .xhtml: {}", chapter.href));
+        }
+    }
+    if let Some(cover) = &p.cover {
+        if !p.assets.iter().any(|a| &a.href == cover) {
+            return Err(format!("cover image is not in the book: {cover}"));
+        }
+        if !media_type(cover).starts_with("image/") {
+            return Err(format!("cover must be an image: {cover}"));
+        }
+    }
+    for css in &p.stylesheets {
+        if !p.assets.iter().any(|a| &a.href == css) {
+            return Err(format!("stylesheet is not in the book: {css}"));
+        }
+    }
+    check_toc(&p.toc, p)?;
+    for (name, _) in &p.metadata.extra {
+        let local = name.strip_prefix("dc:").unwrap_or("");
+        if local.is_empty() || !local.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!("unsupported metadata element: {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// Every table-of-contents entry must point at a chapter in the book.
+fn check_toc(entries: &[TocEntry], p: &Project) -> Result<(), String> {
+    for entry in entries {
+        let file = entry.href.split('#').next().unwrap_or("");
+        if !p.chapters.iter().any(|c| c.href == file) {
+            return Err(format!("contents entry points outside the chapters: {}", entry.href));
+        }
+        check_toc(&entry.children, p)?;
+    }
+    Ok(())
+}
+
+pub fn check_href(href: &str) -> Result<(), String> {
+    const FORBIDDEN: &str = " ?#%\\\"<>";
+    let bad = href.is_empty()
+        || href.starts_with('/')
+        || href.chars().any(|c| FORBIDDEN.contains(c))
+        || href
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..");
+    if bad {
+        Err(format!(
+            "invalid file path {href:?}: use relative paths without spaces or special characters"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats Unix seconds as `YYYY-MM-DDThh:mm:ssZ`.
+fn format_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 to (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Asset, Metadata};
+    use spine_doc::{Document, Run};
+    use std::io::{Cursor, Read};
+
+    fn chapter(href: &str, heading: &str) -> Chapter {
+        Chapter::new(
+            href,
+            Document {
+                title: String::new(),
+                blocks: vec![
+                    Block::Heading {
+                        level: 1,
+                        runs: vec![Run::plain(heading)],
+                        attrs: Vec::new(),
+                    },
+                    Block::para(vec![Run::plain("Body text.")]),
+                ],
+                ..Default::default()
+            },
+        )
+    }
+
+    fn project() -> Project {
+        Project {
+            metadata: Metadata {
+                title: "Sample & Co".into(),
+                authors: vec!["A. Writer".into()],
+                identifier: Some("urn:uuid:1234".into()),
+                ..Default::default()
+            },
+            chapters: vec![
+                chapter("text/chapter-1.xhtml", "One"),
+                chapter("text/chapter-2.xhtml", "Two"),
+            ],
+            assets: vec![
+                Asset::new(
+                    "images/cover.svg",
+                    b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
+                ),
+                Asset::new("styles/book.css", b"p { margin: 0; }".to_vec()),
+            ],
+            cover: Some("images/cover.svg".into()),
+            stylesheets: vec!["styles/book.css".into()],
+            toc: Vec::new(),
+        }
+    }
+
+    fn read_entry(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> String {
+        let mut s = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn package_has_required_structure() {
+        let bytes = write_epub(&project(), Cursor::new(Vec::new()))
+            .unwrap()
+            .into_inner();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+
+        let first = zip.by_index(0).unwrap();
+        assert_eq!(first.name(), "mimetype");
+        assert_eq!(first.compression(), CompressionMethod::Stored);
+        drop(first);
+        assert_eq!(read_entry(&mut zip, "mimetype"), "application/epub+zip");
+
+        for name in [
+            "META-INF/container.xml",
+            "OEBPS/content.opf",
+            "OEBPS/nav.xhtml",
+            "OEBPS/toc.ncx",
+            "OEBPS/text/chapter-1.xhtml",
+            "OEBPS/text/chapter-2.xhtml",
+            "OEBPS/images/cover.svg",
+            "OEBPS/styles/book.css",
+        ] {
+            assert!(zip.by_name(name).is_ok(), "missing {name}");
+        }
+
+        let opf = read_entry(&mut zip, "OEBPS/content.opf");
+        assert!(opf.contains("<dc:title>Sample &amp; Co</dc:title>"));
+        assert!(opf.contains("<dc:identifier id=\"book-id\">urn:uuid:1234</dc:identifier>"));
+        assert!(opf.contains("properties=\"cover-image\""));
+        assert!(opf.contains("properties=\"nav\""));
+        assert_eq!(opf.matches("<itemref ").count(), 2);
+        assert!(opf.contains("<meta property=\"dcterms:modified\">"));
+
+        let chapter = read_entry(&mut zip, "OEBPS/text/chapter-1.xhtml");
+        assert!(chapter.contains("<link rel=\"stylesheet\" type=\"text/css\" href=\"../styles/book.css\"/>"));
+    }
+
+    #[test]
+    fn rejects_invalid_projects() {
+        let mut no_chapters = project();
+        no_chapters.chapters.clear();
+        assert!(write_epub(&no_chapters, Cursor::new(Vec::new())).is_err());
+
+        let mut bad_href = project();
+        bad_href.assets[0].href = "images/my cover.svg".into();
+        assert!(write_epub(&bad_href, Cursor::new(Vec::new())).is_err());
+
+        let mut reserved = project();
+        reserved.assets[0].href = "toc.ncx".into();
+        assert!(write_epub(&reserved, Cursor::new(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn publishes_toc_linear_flags_and_properties() {
+        let mut p = project();
+        p.metadata.rights = Some("Public domain".into());
+        p.metadata.subjects = vec!["Essays".into()];
+        p.metadata.extra = vec![("dc:source".into(), "Print".into())];
+        p.chapters[1].linear = false;
+        p.chapters[0]
+            .document
+            .blocks
+            .push(Block::Raw("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into()));
+        p.assets.push(Asset {
+            media_type: Some("font/ttf".into()),
+            ..Asset::new("fonts/body.bin", vec![0, 1])
+        });
+        p.toc = vec![TocEntry {
+            label: "Part".into(),
+            href: "text/chapter-1.xhtml".into(),
+            children: vec![TocEntry {
+                label: "Two".into(),
+                href: "text/chapter-2.xhtml#x".into(),
+                children: vec![],
+            }],
+        }];
+        let bytes = write_epub(&p, Cursor::new(Vec::new())).unwrap().into_inner();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+
+        let opf = read_entry(&mut zip, "OEBPS/content.opf");
+        assert!(opf.contains("<dc:rights>Public domain</dc:rights>"));
+        assert!(opf.contains("<dc:subject>Essays</dc:subject>"));
+        assert!(opf.contains("<dc:source>Print</dc:source>"));
+        assert!(opf.contains("<itemref idref=\"chapter-2\" linear=\"no\"/>"));
+        assert!(opf.contains("<itemref idref=\"chapter-1\"/>"));
+        assert!(opf.contains("id=\"chapter-1\" href=\"text/chapter-1.xhtml\" media-type=\"application/xhtml+xml\" properties=\"svg\""));
+        assert!(opf.contains("media-type=\"font/ttf\""));
+
+        let nav = read_entry(&mut zip, "OEBPS/nav.xhtml");
+        assert!(nav.contains(
+            "<a href=\"text/chapter-1.xhtml\">Part</a><ol>\n<li><a href=\"text/chapter-2.xhtml#x\">Two</a></li>"
+        ));
+        assert!(!nav.contains("Chapter 2"));
+
+        let ncx = read_entry(&mut zip, "OEBPS/toc.ncx");
+        assert!(ncx.contains("dtb:depth\" content=\"2\""));
+        assert!(ncx.contains("playOrder=\"2\""));
+    }
+
+    #[test]
+    fn rejects_toc_entries_outside_the_chapters() {
+        let mut p = project();
+        p.toc = vec![TocEntry {
+            label: "Image".into(),
+            href: "images/cover.svg".into(),
+            children: vec![],
+        }];
+        assert!(write_epub(&p, Cursor::new(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn formats_utc_timestamps() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+}

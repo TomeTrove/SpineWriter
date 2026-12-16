@@ -1,0 +1,11 @@
+[package]
+name = "spinewriter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+spine-doc.workspace = true
+spine-epub.workspace = true
+gpui = "0.2"
+rfd = "0.15"
+unicode-segmentation = "1"

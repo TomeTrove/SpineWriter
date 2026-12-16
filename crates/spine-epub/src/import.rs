@@ -1,0 +1,1570 @@
+//! Reads an EPUB 2 or EPUB 3 file into a [`Project`] in the EPUB 3 model.
+//!
+//! Spine items become chapters, every other file becomes an asset, and the
+//! book's own contents (EPUB 3 `nav` or EPUB 2 NCX, nested) becomes the project's
+//! table of contents. File names the exporter cannot write are renamed and every
+//! reference to them is updated. Anything that cannot be carried over is listed
+//! in the [`ImportReport`] rather than dropped silently.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, Reader};
+use spine_doc::{from_xhtml, Block, Document};
+
+use crate::export::{PENDING_ID, RESERVED};
+use crate::project::{Asset, Chapter, Metadata, Project, TocEntry};
+use crate::EpubError;
+
+const OPF_NS: &str = "http://www.idpf.org/2007/opf";
+const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
+const NCX_MEDIA: &str = "application/x-dtbncx+xml";
+const XHTML_MEDIA: &str = "application/xhtml+xml";
+
+/// What an import did, for the user to read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportReport {
+    /// The OPF version the file declared, e.g. `2.0` or `3.0`.
+    pub source_version: String,
+    /// Conversions made, for information.
+    pub notes: Vec<String>,
+    /// Content that was changed, dropped or may need attention.
+    pub warnings: Vec<String>,
+}
+
+/// Imports the EPUB at `path`.
+pub fn import_epub(path: &Path) -> Result<(Project, ImportReport), EpubError> {
+    import_epub_bytes(&std::fs::read(path)?)
+}
+
+/// Imports an EPUB held in memory.
+pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Project, ImportReport), EpubError> {
+    let files = read_archive(bytes)?;
+    let mut report = ImportReport::default();
+
+    let opf_path = find_opf(&files)?;
+    let opf = parse_opf(&text_of(&files, &opf_path, &mut report)?)?;
+    report.source_version = if opf.version.is_empty() {
+        "unknown".into()
+    } else {
+        opf.version.clone()
+    };
+    let opf_dir = dir_of(&opf_path);
+
+    // 1. Manifest, resolved to archive paths.
+    let mut items: Vec<Resolved> = Vec::new();
+    for item in &opf.manifest {
+        let Some(path) = normalize(&opf_dir, &percent_decode(&item.href)) else {
+            report
+                .warnings
+                .push(format!("{} points outside the book and was skipped", item.href));
+            continue;
+        };
+        if !files.contains_key(&path) {
+            report.warnings.push(format!(
+                "{} is listed in the manifest but missing from the file",
+                item.href
+            ));
+            continue;
+        }
+        items.push(Resolved {
+            id: item.id.clone(),
+            path,
+            media_type: item.media_type.clone(),
+            properties: item.properties.clone(),
+            overlay: item.overlay,
+        });
+    }
+    let by_id: HashMap<&str, &Resolved> = items.iter().map(|i| (i.id.as_str(), i)).collect();
+
+    // Contents and cover are consumed, not kept as files.
+    let nav = items.iter().find(|i| has_prop(&i.properties, "nav"));
+    let ncx = items
+        .iter()
+        .find(|i| i.media_type == NCX_MEDIA || Some(i.id.as_str()) == opf.spine_toc.as_deref());
+    let mut consumed: HashSet<String> = HashSet::new();
+    consumed.extend(nav.map(|i| i.path.clone()));
+    consumed.extend(ncx.map(|i| i.path.clone()));
+
+    let cover_zip = items
+        .iter()
+        .find(|i| has_prop(&i.properties, "cover-image"))
+        .or_else(|| {
+            opf.cover_meta
+                .as_deref()
+                .and_then(|id| by_id.get(id).copied())
+        })
+        .map(|i| i.path.clone())
+        .or_else(|| {
+            opf.guide_cover
+                .as_deref()
+                .and_then(|h| normalize(&opf_dir, &percent_decode(split_fragment(h).0)))
+        });
+
+    // 2. Spine: XHTML items are chapters; others stay files outside the reading order.
+    let mut chapter_entries: Vec<(String, bool)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idref, linear) in &opf.spine {
+        let Some(item) = by_id.get(idref.as_str()) else {
+            report
+                .warnings
+                .push(format!("spine item {idref} is not in the manifest"));
+            continue;
+        };
+        if consumed.contains(&item.path) || !seen.insert(item.path.clone()) {
+            continue;
+        }
+        if is_xhtml(&item.media_type) {
+            chapter_entries.push((item.path.clone(), *linear));
+        } else {
+            report.warnings.push(format!(
+                "{} is not XHTML, so it is kept as a file outside the reading order",
+                item.path
+            ));
+        }
+    }
+    let chapter_set: HashSet<String> = chapter_entries.iter().map(|(p, _)| p.clone()).collect();
+
+    let mut asset_entries: Vec<(String, String)> = Vec::new();
+    for item in &items {
+        if chapter_set.contains(&item.path) || consumed.contains(&item.path) {
+            continue;
+        }
+        if seen.insert(item.path.clone()) {
+            asset_entries.push((item.path.clone(), item.media_type.clone()));
+        }
+    }
+
+    // 3. Re-root: the OPF folder, widened only if some file lies outside it.
+    let mut root = opf_dir.clone();
+    for path in chapter_entries
+        .iter()
+        .map(|(p, _)| p)
+        .chain(asset_entries.iter().map(|(p, _)| p))
+    {
+        if !is_under(path, &root) {
+            root = common_dir(&root, &dir_of(path));
+        }
+    }
+
+    // 4. Final names: keep names the writer accepts, rename the rest uniquely.
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut final_of: HashMap<String, String> = HashMap::new();
+    let mut pending: Vec<(String, String, String, bool)> = Vec::new();
+    let all: Vec<(String, bool)> = chapter_entries
+        .iter()
+        .map(|(p, _)| (p.clone(), true))
+        .chain(asset_entries.iter().map(|(p, _)| (p.clone(), false)))
+        .collect();
+    for (zip, is_chapter) in &all {
+        let original = strip_root(zip, &root);
+        let desired = sanitize(&original, *is_chapter);
+        if desired == original && !is_taken(&desired, &taken) {
+            taken.insert(desired.clone());
+            final_of.insert(zip.clone(), desired);
+        } else {
+            pending.push((zip.clone(), original, desired, *is_chapter));
+        }
+    }
+    let mut renamed: Vec<String> = Vec::new();
+    for (zip, original, desired, _) in pending {
+        let final_name = unique_name(&desired, &taken);
+        taken.insert(final_name.clone());
+        if final_name != original {
+            renamed.push(format!("{original} → {final_name}"));
+        }
+        final_of.insert(zip, final_name);
+    }
+    if !renamed.is_empty() {
+        report.notes.push(format!(
+            "Renamed {} file(s) to names the writer accepts: {}",
+            renamed.len(),
+            renamed.join(", ")
+        ));
+    }
+
+    // 5. Chapters, with every reference rewritten to the final names.
+    let mut chapters = Vec::with_capacity(chapter_entries.len());
+    for (zip, linear) in &chapter_entries {
+        let href = final_of[zip].clone();
+        let xml = text_of(&files, zip, &mut report)?;
+        let mut doc = match from_xhtml(&xml) {
+            Ok(doc) => doc,
+            Err(err) => {
+                report.warnings.push(format!(
+                    "{href} is not well-formed XHTML ({}); its body is kept as one raw block",
+                    err.0
+                ));
+                Document {
+                    blocks: vec![Block::Raw(body_of(&xml))],
+                    ..Default::default()
+                }
+            }
+        };
+        rewrite_document(&mut doc, &final_of, zip, &href);
+        chapters.push(Chapter {
+            href,
+            document: doc,
+            linear: *linear,
+        });
+    }
+
+    // 6. Other files. Stylesheets and markup have their references rewritten.
+    let mut assets = Vec::with_capacity(asset_entries.len());
+    for (zip, media) in &asset_entries {
+        let href = final_of[zip].clone();
+        let bytes = files[zip].clone();
+        let data = if media == "text/css" {
+            rewrite_bytes(bytes, |t| rewrite_css(t, &|r| fix_ref(&final_of, zip, &href, r)))
+        } else if is_markup(media) {
+            rewrite_bytes(bytes, |t| rewrite_attrs(t, &|r| fix_ref(&final_of, zip, &href, r)))
+        } else {
+            bytes
+        };
+        assets.push(Asset {
+            href,
+            data,
+            media_type: normalize_media(media),
+        });
+    }
+
+    // 7. Cover: must be one of the image files.
+    let cover = match &cover_zip {
+        None => None,
+        Some(zip) => match asset_entries.iter().find(|(p, _)| p == zip) {
+            Some((_, media)) if media.starts_with("image/") => final_of.get(zip).cloned(),
+            _ => {
+                report.warnings.push(format!(
+                    "the cover {} is not an image in the book; no cover was set",
+                    strip_root(zip, &root)
+                ));
+                None
+            }
+        },
+    };
+
+    // 8. Contents: nav (EPUB 3) or NCX (EPUB 2), nested.
+    let chapter_final: HashMap<String, String> = chapter_entries
+        .iter()
+        .map(|(p, _)| (p.clone(), final_of[p].clone()))
+        .collect();
+    let mut dropped = 0;
+    let toc = match (nav, ncx) {
+        (Some(nav), _) => {
+            let raw = parse_nav(&text_of(&files, &nav.path, &mut report)?);
+            convert_toc(raw, &dir_of(&nav.path), &chapter_final, &mut dropped)
+        }
+        (None, Some(ncx)) => {
+            report.notes.push("Contents read from the EPUB 2 NCX".into());
+            let raw = parse_ncx(&text_of(&files, &ncx.path, &mut report)?);
+            convert_toc(raw, &dir_of(&ncx.path), &chapter_final, &mut dropped)
+        }
+        _ => Vec::new(),
+    };
+    if dropped > 0 {
+        report.warnings.push(format!(
+            "{dropped} contents entr{} pointed at files that are not chapters and were dropped",
+            if dropped == 1 { "y" } else { "ies" }
+        ));
+    }
+    if toc.is_empty() {
+        report
+            .notes
+            .push("No contents were found; the contents will be generated from headings".into());
+    }
+
+    // 9. Metadata.
+    let mut warnings_meta = Vec::new();
+    let title = match opf.title.clone() {
+        Some(title) => title,
+        None => {
+            warnings_meta.push("the book has no title; it was set to Untitled".to_string());
+            "Untitled".into()
+        }
+    };
+    let language = match opf.language.clone() {
+        Some(language) => language,
+        None => {
+            warnings_meta.push("the book has no language; it was set to en".to_string());
+            "en".into()
+        }
+    };
+    let identifier = opf
+        .identifiers
+        .iter()
+        .find(|(id, _)| *id == opf.unique_id)
+        .or(opf.identifiers.first())
+        .map(|(_, text)| text.clone());
+    report.warnings.extend(warnings_meta);
+
+    let metadata = Metadata {
+        title,
+        authors: opf.authors,
+        language,
+        identifier,
+        publisher: opf.publisher,
+        description: opf.description,
+        date: opf.date,
+        rights: opf.rights,
+        subjects: opf.subjects,
+        extra: opf.extra,
+    };
+
+    // 10. Notes and warnings about what the report must say.
+    if opf.version.starts_with('2') {
+        report.notes.push(format!(
+            "Upgraded from EPUB {}: contents rebuilt as an EPUB 3 nav; an NCX is still written for older readers",
+            opf.version
+        ));
+    }
+    report.notes.push(format!(
+        "{} chapter(s) and {} other file(s) imported",
+        chapters.len(),
+        assets.len()
+    ));
+    if opf.guide_other > 0 {
+        report.notes.push(format!(
+            "The EPUB 2 guide was dropped ({} entr{} other than the cover)",
+            opf.guide_other,
+            if opf.guide_other == 1 { "y" } else { "ies" }
+        ));
+    }
+    if !opf.dropped.is_empty() {
+        report.warnings.push(format!(
+            "metadata not modelled and dropped: {}",
+            opf.dropped.join(", ")
+        ));
+    }
+    if opf.fixed_layout {
+        report.warnings.push(
+            "this is a fixed-layout book: page layout settings are kept as files but not edited"
+                .into(),
+        );
+    }
+    if items.iter().any(|i| i.overlay) {
+        report.warnings.push(
+            "media overlays (read-aloud timing) are kept as files but are not linked to the text"
+                .into(),
+        );
+    }
+
+    let project = Project {
+        metadata,
+        chapters,
+        assets,
+        cover,
+        stylesheets: Vec::new(),
+        toc,
+    };
+    Ok((project, report))
+}
+
+// ---------------------------------------------------------------------------
+// Archive and package
+// ---------------------------------------------------------------------------
+
+struct Resolved {
+    id: String,
+    /// Path inside the archive.
+    path: String,
+    media_type: String,
+    properties: String,
+    overlay: bool,
+}
+
+fn read_archive(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, EpubError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let mut files = HashMap::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut data)?;
+        files.insert(name, data);
+    }
+    Ok(files)
+}
+
+/// The package document: the `container.xml` rootfile, else the first `.opf`.
+fn find_opf(files: &HashMap<String, Vec<u8>>) -> Result<String, EpubError> {
+    if let Some(container) = files.get("META-INF/container.xml") {
+        let xml = String::from_utf8_lossy(container);
+        let mut reader = Reader::from_str(&xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "rootfile") => {
+                    if let Some(path) = attr(&e, "full-path")
+                        .and_then(|p| normalize("", &percent_decode(&p)))
+                    {
+                        if files.contains_key(&path) {
+                            return Ok(path);
+                        }
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+    }
+    let mut opfs: Vec<&String> = files
+        .keys()
+        .filter(|k| k.to_ascii_lowercase().ends_with(".opf"))
+        .collect();
+    opfs.sort();
+    opfs.first()
+        .map(|p| (*p).clone())
+        .ok_or_else(|| EpubError::Invalid("the file has no package document (.opf)".into()))
+}
+
+#[derive(Default)]
+struct Opf {
+    version: String,
+    unique_id: String,
+    identifiers: Vec<(String, String)>,
+    title: Option<String>,
+    authors: Vec<String>,
+    language: Option<String>,
+    publisher: Option<String>,
+    date: Option<String>,
+    description: Option<String>,
+    rights: Option<String>,
+    subjects: Vec<String>,
+    extra: Vec<(String, String)>,
+    dropped: Vec<String>,
+    fixed_layout: bool,
+    manifest: Vec<ManifestItem>,
+    spine: Vec<(String, bool)>,
+    spine_toc: Option<String>,
+    cover_meta: Option<String>,
+    guide_cover: Option<String>,
+    guide_other: usize,
+}
+
+struct ManifestItem {
+    id: String,
+    href: String,
+    media_type: String,
+    properties: String,
+    overlay: bool,
+}
+
+/// A metadata element whose text is still being read.
+enum Capture {
+    Dc { name: String, id: String },
+    Meta(String),
+}
+
+fn parse_opf(xml: &str) -> Result<Opf, EpubError> {
+    let mut opf = Opf::default();
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_metadata = false;
+    let mut capture: Option<(Capture, String, String)> = None;
+    loop {
+        let (ns, event) = reader
+            .read_resolved_event()
+            .map_err(|e| EpubError::Invalid(format!("package document is not well-formed: {e}")))?;
+        match event {
+            Event::Eof => break,
+            Event::Start(e) => open(&e, &ns, &mut opf, &mut in_metadata, &mut capture, true),
+            Event::Empty(e) => open(&e, &ns, &mut opf, &mut in_metadata, &mut capture, false),
+            Event::Text(t) => {
+                if let (Some((_, _, buf)), Ok(text)) = (capture.as_mut(), t.unescape()) {
+                    buf.push_str(&text);
+                }
+            }
+            Event::End(e) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if capture.as_ref().is_some_and(|(_, elem, _)| *elem == name) {
+                    if let Some((kind, _, text)) = capture.take() {
+                        finish(kind, text.trim(), &mut opf);
+                    }
+                }
+                if name == "metadata" {
+                    in_metadata = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(opf)
+}
+
+fn open(
+    e: &BytesStart,
+    ns: &ResolveResult,
+    opf: &mut Opf,
+    in_metadata: &mut bool,
+    capture: &mut Option<(Capture, String, String)>,
+    start: bool,
+) {
+    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+    if ns_is(ns, DC_NS) {
+        if *in_metadata && start {
+            let id = attr(e, "id").unwrap_or_default();
+            *capture = Some((
+                Capture::Dc {
+                    name: local.clone(),
+                    id,
+                },
+                local,
+                String::new(),
+            ));
+        }
+        return;
+    }
+    // Some files leave the OPF namespace unbound; accept those too.
+    if !(ns_is(ns, OPF_NS) || matches!(ns, ResolveResult::Unbound)) {
+        return;
+    }
+    match local.as_str() {
+        "package" => {
+            opf.version = attr(e, "version").unwrap_or_default();
+            opf.unique_id = attr(e, "unique-identifier").unwrap_or_default();
+        }
+        "metadata" if start => *in_metadata = true,
+        "meta" if *in_metadata => {
+            if let Some(name) = attr(e, "name") {
+                if name == "cover" {
+                    opf.cover_meta = attr(e, "content");
+                }
+            } else if let Some(prop) = attr(e, "property") {
+                if start {
+                    *capture = Some((Capture::Meta(prop), local, String::new()));
+                } else {
+                    finish(Capture::Meta(prop), "", opf);
+                }
+            }
+        }
+        "item" => opf.manifest.push(ManifestItem {
+            id: attr(e, "id").unwrap_or_default(),
+            href: attr(e, "href").unwrap_or_default(),
+            media_type: attr(e, "media-type").unwrap_or_default(),
+            properties: attr(e, "properties").unwrap_or_default(),
+            overlay: attr(e, "media-overlay").is_some(),
+        }),
+        "itemref" => opf.spine.push((
+            attr(e, "idref").unwrap_or_default(),
+            attr(e, "linear").as_deref() != Some("no"),
+        )),
+        "spine" => opf.spine_toc = attr(e, "toc"),
+        "reference" => {
+            if attr(e, "type").as_deref() == Some("cover") {
+                opf.guide_cover = attr(e, "href");
+            } else {
+                opf.guide_other += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn finish(kind: Capture, text: &str, opf: &mut Opf) {
+    match kind {
+        Capture::Dc { name, id } => {
+            if text.is_empty() {
+                return;
+            }
+            let text = text.to_string();
+            match name.as_str() {
+                "title" => set_first(&mut opf.title, text),
+                "creator" => opf.authors.push(text),
+                "language" => set_first(&mut opf.language, text),
+                "identifier" => opf.identifiers.push((id, text)),
+                "publisher" => set_first(&mut opf.publisher, text),
+                "date" => set_first(&mut opf.date, text),
+                "description" => set_first(&mut opf.description, text),
+                "rights" => set_first(&mut opf.rights, text),
+                "subject" => opf.subjects.push(text),
+                other => {
+                    if other.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                        opf.extra.push((format!("dc:{other}"), text));
+                    } else {
+                        opf.dropped.push(format!("dc:{other}"));
+                    }
+                }
+            }
+        }
+        Capture::Meta(prop) => {
+            if prop == "rendition:layout" {
+                opf.fixed_layout |= text == "pre-paginated";
+            } else if prop != "dcterms:modified" {
+                opf.dropped.push(prop);
+            }
+        }
+    }
+}
+
+fn set_first(slot: &mut Option<String>, text: String) {
+    if slot.is_none() {
+        *slot = Some(text);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contents
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RawToc {
+    label: String,
+    href: String,
+    children: Vec<RawToc>,
+}
+
+/// EPUB 3 `<nav epub:type="toc">`, nested `<ol>`/`<li>`/`<a>`.
+fn parse_nav(xml: &str) -> Vec<RawToc> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut root = Vec::new();
+    let mut stack: Vec<RawToc> = Vec::new();
+    let mut in_toc = false;
+    let mut label: Option<String> = None;
+    loop {
+        let Ok(event) = reader.read_event() else { break };
+        match &event {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => {
+                let start = matches!(event, Event::Start(_));
+                match e.local_name().as_ref() {
+                    b"nav" if start => {
+                        in_toc = attr(e, "epub:type")
+                            .is_some_and(|t| t.split_whitespace().any(|x| x == "toc"));
+                    }
+                    b"li" if in_toc && start => stack.push(RawToc::default()),
+                    b"a" if in_toc && start => {
+                        if let Some(top) = stack.last_mut() {
+                            top.href = attr(e, "href").unwrap_or_default();
+                        }
+                        label = Some(String::new());
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(t) => {
+                if let (Some(buf), Ok(text)) = (label.as_mut(), t.unescape()) {
+                    buf.push_str(&text);
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                b"a" => {
+                    if let Some(text) = label.take() {
+                        if let Some(top) = stack.last_mut() {
+                            top.label = collapse(&text);
+                        }
+                    }
+                }
+                b"li" if in_toc => {
+                    if let Some(done) = stack.pop() {
+                        attach(&mut stack, &mut root, done);
+                    }
+                }
+                b"nav" => in_toc = false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    root
+}
+
+/// EPUB 2 NCX: nested `navPoint`s with `navLabel/text` and `content/@src`.
+fn parse_ncx(xml: &str) -> Vec<RawToc> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut root = Vec::new();
+    let mut stack: Vec<RawToc> = Vec::new();
+    let mut text: Option<String> = None;
+    loop {
+        let Ok(event) = reader.read_event() else { break };
+        match &event {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"navPoint" if matches!(event, Event::Start(_)) => stack.push(RawToc::default()),
+                b"content" => {
+                    if let Some(top) = stack.last_mut() {
+                        top.href = attr(e, "src").unwrap_or_default();
+                    }
+                }
+                b"text" if matches!(event, Event::Start(_)) => text = Some(String::new()),
+                _ => {}
+            },
+            Event::Text(t) => {
+                if let (Some(buf), Ok(s)) = (text.as_mut(), t.unescape()) {
+                    buf.push_str(&s);
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                b"text" => {
+                    if let Some(s) = text.take() {
+                        if let Some(top) = stack.last_mut() {
+                            if top.label.is_empty() {
+                                top.label = collapse(&s);
+                            }
+                        }
+                    }
+                }
+                b"navPoint" => {
+                    if let Some(done) = stack.pop() {
+                        attach(&mut stack, &mut root, done);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    root
+}
+
+fn attach(stack: &mut [RawToc], root: &mut Vec<RawToc>, done: RawToc) {
+    match stack.last_mut() {
+        Some(parent) => parent.children.push(done),
+        None => root.push(done),
+    }
+}
+
+/// Maps raw contents entries onto chapters. Entries that point at anything else
+/// are dropped, keeping their children, and counted in `dropped`.
+fn convert_toc(
+    entries: Vec<RawToc>,
+    base: &str,
+    chapters: &HashMap<String, String>,
+    dropped: &mut usize,
+) -> Vec<TocEntry> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let children = convert_toc(entry.children, base, chapters, dropped);
+        match resolve_toc_href(&entry.href, base, chapters) {
+            Some(href) => {
+                let label = if entry.label.is_empty() {
+                    href.clone()
+                } else {
+                    entry.label
+                };
+                out.push(TocEntry {
+                    label,
+                    href,
+                    children,
+                });
+            }
+            None => {
+                if !entry.href.is_empty() {
+                    *dropped += 1;
+                }
+                out.extend(children);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_toc_href(href: &str, base: &str, chapters: &HashMap<String, String>) -> Option<String> {
+    if href.is_empty() {
+        return None;
+    }
+    let (path, fragment) = split_fragment(href);
+    let zip = normalize(base, &percent_decode(path))?;
+    let proj = chapters.get(&zip)?;
+    Some(format!("{proj}{fragment}"))
+}
+
+// ---------------------------------------------------------------------------
+// Names and references
+// ---------------------------------------------------------------------------
+
+/// Rewrites a reference in a file to the final name of its target, when the
+/// target is part of the book. Other references are returned unchanged.
+fn fix_ref(
+    final_of: &HashMap<String, String>,
+    from_zip: &str,
+    from_proj: &str,
+    reference: &str,
+) -> String {
+    if reference.is_empty() || reference.starts_with('#') || is_external(reference) {
+        return reference.to_string();
+    }
+    let (path, fragment) = split_fragment(reference);
+    let Some(target_zip) = normalize(&dir_of(from_zip), &percent_decode(path)) else {
+        return reference.to_string();
+    };
+    match final_of.get(&target_zip) {
+        Some(target) => format!("{}{fragment}", relative_path(&dir_of(from_proj), target)),
+        None => reference.to_string(),
+    }
+}
+
+fn rewrite_document(
+    doc: &mut Document,
+    final_of: &HashMap<String, String>,
+    from_zip: &str,
+    from_proj: &str,
+) {
+    let fix = |r: &str| fix_ref(final_of, from_zip, from_proj, r);
+    for css in &mut doc.stylesheets {
+        *css = fix(css.as_str());
+    }
+    for block in &mut doc.blocks {
+        match block {
+            Block::Image { src, .. } => *src = fix(src.as_str()),
+            Block::Paragraph { runs, .. }
+            | Block::Heading { runs, .. }
+            | Block::Quote { runs, .. }
+            | Block::ListItem { runs, .. } => {
+                for run in runs {
+                    if let Some(link) = run.marks.link.as_mut() {
+                        *link = fix(link.as_str());
+                    }
+                }
+            }
+            Block::Raw(xml) => *xml = rewrite_attrs(xml, &fix),
+            _ => {}
+        }
+    }
+}
+
+/// Rewrites `href`, `src`, `data`, `poster` and `xlink:href` values.
+fn rewrite_attrs(xml: &str, f: &impl Fn(&str) -> String) -> String {
+    const ATTRS: [&str; 5] = ["href", "src", "data", "poster", "xlink:href"];
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\'')
+        {
+            let quote = bytes[i + 1];
+            let mut s = i;
+            while s > 0
+                && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b':' | b'-' | b'_'))
+            {
+                s -= 1;
+            }
+            if ATTRS.contains(&&xml[s..i]) {
+                if let Some(len) = bytes[i + 2..].iter().position(|&b| b == quote) {
+                    let start = i + 2;
+                    let end = start + len;
+                    out.push_str(&xml[last..start]);
+                    out.push_str(&f(&xml[start..end]));
+                    last = end;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&xml[last..]);
+    out
+}
+
+/// Rewrites `url(...)` and `@import "..."` in a stylesheet.
+fn rewrite_css(css: &str, f: &impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("url(") {
+        out.push_str(&rest[..i + 4]);
+        rest = &rest[i + 4..];
+        let end = rest.find(')').unwrap_or(rest.len());
+        let inner = rest[..end].trim();
+        let (quote, value) = match inner.chars().next() {
+            Some(q @ ('"' | '\'')) if inner.len() >= 2 && inner.ends_with(q) => {
+                (&inner[..1], &inner[1..inner.len() - 1])
+            }
+            _ => ("", inner),
+        };
+        if value.starts_with("data:") {
+            out.push_str(&rest[..end]);
+        } else {
+            out.push_str(quote);
+            out.push_str(&f(value));
+            out.push_str(quote);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+
+    let mut rewritten = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("@import") {
+        rewritten.push_str(&rest[..i + 7]);
+        rest = &rest[i + 7..];
+        let trimmed = rest.trim_start();
+        let gap = rest.len() - trimmed.len();
+        rewritten.push_str(&rest[..gap]);
+        rest = trimmed;
+        if let Some(q @ ('"' | '\'')) = rest.chars().next() {
+            if let Some(len) = rest[1..].find(q) {
+                rewritten.push(q);
+                rewritten.push_str(&f(&rest[1..1 + len]));
+                rewritten.push(q);
+                rest = &rest[len + 2..];
+            }
+        }
+    }
+    rewritten.push_str(rest);
+    rewritten
+}
+
+/// Applies a text rewrite to a file, keeping the original bytes when nothing changed.
+fn rewrite_bytes(bytes: Vec<u8>, f: impl Fn(&str) -> String) -> Vec<u8> {
+    let text = decode_text(&bytes).0;
+    let rewritten = f(&text);
+    if rewritten == text {
+        bytes
+    } else {
+        rewritten.into_bytes()
+    }
+}
+
+/// The body of a document, used when its markup cannot be read as XHTML.
+fn body_of(xml: &str) -> String {
+    let Some(start) = xml.find("<body") else {
+        return String::new();
+    };
+    let Some(open_end) = xml[start..].find('>') else {
+        return String::new();
+    };
+    let inner = start + open_end + 1;
+    let end = xml[inner..].rfind("</body>").map_or(xml.len(), |e| inner + e);
+    xml[inner..end].to_string()
+}
+
+/// A file name the writer accepts: no spaces or reserved characters; chapters
+/// end in `.xhtml`.
+fn sanitize(path: &str, chapter: bool) -> String {
+    let mut parts: Vec<String> = path
+        .split('/')
+        .map(|seg| {
+            seg.chars()
+                .map(|c| {
+                    if c.is_control() || " ?#%\\\"<>".contains(c) {
+                        '-'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    if let Some(last) = parts.last_mut() {
+        if chapter {
+            let stem = match last.rfind('.') {
+                Some(i) if matches!(last[i..].to_ascii_lowercase().as_str(), ".xhtml" | ".html" | ".htm") => {
+                    last[..i].to_string()
+                }
+                _ => last.clone(),
+            };
+            *last = format!("{stem}.xhtml");
+        }
+        if last.is_empty() {
+            *last = "file".into();
+        }
+    }
+    parts.join("/")
+}
+
+fn is_taken(name: &str, taken: &HashSet<String>) -> bool {
+    taken.contains(name) || (!name.contains('/') && RESERVED.contains(&name))
+}
+
+/// `name` if free, else `stem-2.ext`, `stem-3.ext`, ...
+fn unique_name(name: &str, taken: &HashSet<String>) -> String {
+    if !is_taken(name, taken) {
+        return name.to_string();
+    }
+    let file_start = name.rfind('/').map_or(0, |s| s + 1);
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > file_start => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|n| format!("{stem}-{n}{ext}"))
+        .find(|candidate| !is_taken(candidate, taken))
+        .expect("an unused name exists")
+}
+
+// ---------------------------------------------------------------------------
+// Paths and text
+// ---------------------------------------------------------------------------
+
+/// Resolves `href` against `base_dir` (both archive-relative, `/`-separated).
+fn normalize(base_dir: &str, href: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in href.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn dir_of(path: &str) -> String {
+    path.rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default()
+}
+
+fn is_under(path: &str, root: &str) -> bool {
+    root.is_empty() || path.starts_with(&format!("{root}/"))
+}
+
+fn common_dir(a: &str, b: &str) -> String {
+    a.split('/')
+        .filter(|s| !s.is_empty())
+        .zip(b.split('/').filter(|s| !s.is_empty()))
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn strip_root(path: &str, root: &str) -> String {
+    if root.is_empty() {
+        path.to_string()
+    } else {
+        path[root.len() + 1..].to_string()
+    }
+}
+
+/// `target` as seen from the folder `from_dir`.
+fn relative_path(from_dir: &str, target: &str) -> String {
+    let from: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut out = "../".repeat(from.len() - common);
+    out.push_str(&to[common..].join("/"));
+    out
+}
+
+fn split_fragment(href: &str) -> (&str, &str) {
+    match href.find('#') {
+        Some(i) => (&href[..i], &href[i..]),
+        None => (href, ""),
+    }
+}
+
+fn is_external(reference: &str) -> bool {
+    match reference.find(':') {
+        Some(i) if i > 0 => {
+            reference[..i]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && !reference[..i].contains('/')
+        }
+        _ => false,
+    }
+}
+
+fn is_xhtml(media: &str) -> bool {
+    media == XHTML_MEDIA || media == "text/html"
+}
+
+fn is_markup(media: &str) -> bool {
+    is_xhtml(media) || media == "image/svg+xml"
+}
+
+/// Legacy and vendor media types, mapped to the ones EPUB 3 uses.
+fn normalize_media(media: &str) -> Option<String> {
+    let mapped = match media {
+        "" | "application/octet-stream" => return None,
+        "application/x-font-ttf" | "application/x-font-truetype" => "font/ttf",
+        "application/vnd.ms-opentype" | "application/x-font-opentype" => "font/otf",
+        "application/font-woff" => "font/woff",
+        other => other,
+    };
+    Some(mapped.to_string())
+}
+
+fn has_prop(properties: &str, name: &str) -> bool {
+    properties.split_whitespace().any(|p| p == name)
+}
+
+fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Decodes an archive file, reporting a conversion when it was not UTF-8.
+fn text_of(
+    files: &HashMap<String, Vec<u8>>,
+    path: &str,
+    report: &mut ImportReport,
+) -> Result<String, EpubError> {
+    let bytes = files
+        .get(path)
+        .ok_or_else(|| EpubError::Invalid(format!("missing file {path}")))?;
+    let (text, converted) = decode_text(bytes);
+    if let Some(encoding) = converted {
+        report
+            .notes
+            .push(format!("{path} was converted from {encoding} to UTF-8"));
+    }
+    Ok(text)
+}
+
+/// Text from bytes. Returns the encoding name when it was not UTF-8.
+fn decode_text(bytes: &[u8]) -> (String, Option<&'static str>) {
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, _, _) = encoding.decode(bytes);
+        let converted = (encoding != encoding_rs::UTF_8).then(|| encoding.name());
+        return (text.into_owned(), converted);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_string(), None);
+    }
+    // Legacy 8-bit text: use the declared encoding, else Windows-1252 (what old books usually are).
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).into_owned();
+    let declared = ["encoding=", "charset="].iter().find_map(|key| {
+        let at = head.find(key)? + key.len();
+        let rest = head[at..].trim_start_matches(['"', '\'', ' ']);
+        let end = rest.find(['"', '\'', ' ', '>', ';', '/'])?;
+        encoding_rs::Encoding::for_label(rest[..end].as_bytes())
+    });
+    let encoding = declared.unwrap_or(encoding_rs::WINDOWS_1252);
+    let (text, _, _) = encoding.decode(bytes);
+    (text.into_owned(), Some(encoding.name()))
+}
+
+fn attr(e: &BytesStart, name: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name.as_bytes())
+        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+}
+
+fn local_is(e: &BytesStart, name: &str) -> bool {
+    e.local_name().as_ref() == name.as_bytes()
+}
+
+fn ns_is(ns: &ResolveResult, uri: &str) -> bool {
+    matches!(ns, ResolveResult::Bound(n) if n.as_ref() == uri.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Editing generated files
+// ---------------------------------------------------------------------------
+
+/// Applies edited text of a generated file (zip path, e.g. `OEBPS/content.opf`)
+/// to `project`. The project is changed only when the whole text is accepted.
+///
+/// Parts of the package the model does not hold (EPUB 3 `meta` properties,
+/// manifest entries for files that are not in the book) are not carried over;
+/// the next export writes the package again from the model.
+pub fn apply_package_file(project: &mut Project, path: &str, text: &str) -> Result<(), EpubError> {
+    match path {
+        "mimetype" => {
+            if text.trim() != "application/epub+zip" {
+                return Err(EpubError::Invalid(
+                    "mimetype must be exactly application/epub+zip".into(),
+                ));
+            }
+            Ok(())
+        }
+        "META-INF/container.xml" => {
+            check_xml(text, "container.xml")?;
+            if text.contains("full-path=\"OEBPS/content.opf\"") {
+                Ok(())
+            } else {
+                Err(EpubError::Invalid(
+                    "container.xml must point its rootfile at OEBPS/content.opf".into(),
+                ))
+            }
+        }
+        "OEBPS/content.opf" => {
+            let opf = parse_opf(text)?;
+            apply_opf(project, opf)
+        }
+        "OEBPS/nav.xhtml" => {
+            check_xml(text, "nav.xhtml")?;
+            project.toc = toc_from_book(project, parse_nav(text));
+            Ok(())
+        }
+        "OEBPS/toc.ncx" => {
+            check_xml(text, "toc.ncx")?;
+            project.toc = toc_from_book(project, parse_ncx(text));
+            Ok(())
+        }
+        other => Err(EpubError::Invalid(format!("{other} is not a generated file"))),
+    }
+}
+
+fn check_xml(text: &str, what: &str) -> Result<(), EpubError> {
+    let mut reader = Reader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => {
+                return Err(EpubError::Invalid(format!("{what} is not well-formed: {e}")));
+            }
+        }
+    }
+}
+
+/// Maps contents entries onto the book's chapters, dropping entries that point elsewhere.
+fn toc_from_book(project: &Project, raw: Vec<RawToc>) -> Vec<TocEntry> {
+    let chapters: HashMap<String, String> = project
+        .chapters
+        .iter()
+        .map(|c| (c.href.clone(), c.href.clone()))
+        .collect();
+    let mut dropped = 0;
+    convert_toc(raw, "", &chapters, &mut dropped)
+}
+
+/// Copies the package's metadata, cover and spine (order and `linear`) into `project`.
+fn apply_opf(project: &mut Project, opf: Opf) -> Result<(), EpubError> {
+    let title = opf.title.clone().unwrap_or_default();
+    if title.is_empty() {
+        return Err(EpubError::Invalid("dc:title is missing or empty".into()));
+    }
+    let identifier = opf
+        .identifiers
+        .iter()
+        .find(|(id, _)| *id == opf.unique_id)
+        .or_else(|| opf.identifiers.first())
+        .map(|(_, text)| text.clone())
+        .filter(|text| text.as_str() != PENDING_ID);
+
+    let m = &mut project.metadata;
+    m.title = title;
+    m.language = opf.language.clone().unwrap_or_else(|| m.language.clone());
+    m.authors = opf.authors.clone();
+    m.identifier = identifier;
+    m.publisher = opf.publisher.clone();
+    m.date = opf.date.clone();
+    m.description = opf.description.clone();
+    m.rights = opf.rights.clone();
+    m.subjects = opf.subjects.clone();
+    m.extra = opf.extra.clone();
+
+    let cover = opf
+        .manifest
+        .iter()
+        .find(|item| item.properties.split(' ').any(|p| p == "cover-image"))
+        .map(|item| item.href.clone());
+    project.cover = cover.filter(|href| project.assets.iter().any(|a| &a.href == href));
+
+    let href_of: HashMap<&str, &str> = opf
+        .manifest
+        .iter()
+        .map(|item| (item.id.as_str(), item.href.as_str()))
+        .collect();
+    let mut chapters = std::mem::take(&mut project.chapters);
+    let mut reordered = Vec::with_capacity(chapters.len());
+    for (idref, linear) in &opf.spine {
+        let Some(href) = href_of.get(idref.as_str()) else {
+            continue;
+        };
+        if let Some(at) = chapters.iter().position(|c| c.href == *href) {
+            let mut chapter = chapters.remove(at);
+            chapter.linear = *linear;
+            reordered.push(chapter);
+        }
+    }
+    // Chapters left out of the spine keep their place after the spine.
+    reordered.append(&mut chapters);
+    project.chapters = reordered;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::write_epub;
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn make_epub(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    const CONTAINER_OEBPS: &str = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+
+    const EPUB2_OPF: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+<dc:title>Old &amp; New</dc:title>
+<dc:creator opf:role="aut" opf:file-as="Writer, A.">A. Writer</dc:creator>
+<dc:language>en-GB</dc:language>
+<dc:identifier id="BookId" opf:scheme="UUID">urn:uuid:abc-123</dc:identifier>
+<dc:subject>History</dc:subject>
+<dc:rights>Public domain</dc:rights>
+<dc:source>Original print</dc:source>
+<meta name="cover" content="cover-img"/>
+</metadata>
+<manifest>
+<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="cover-img" href="images/cover%20art.jpg" media-type="image/jpeg"/>
+<item id="css" href="styles/site.css" media-type="text/css"/>
+<item id="ch1" href="text/chapter%201.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch2" href="text/chapter2.html" media-type="application/xhtml+xml"/>
+<item id="font" href="fonts/body.ttf" media-type="application/x-font-ttf"/>
+</manifest>
+<spine toc="ncx">
+<itemref idref="ch1"/>
+<itemref idref="ch2" linear="no"/>
+</spine>
+<guide><reference type="cover" title="Cover" href="text/chapter%201.xhtml"/><reference type="text" title="Start" href="text/chapter%201.xhtml"/></guide>
+</package>"#;
+
+    const EPUB2_NCX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<head><meta name="dtb:uid" content="BookId"/></head>
+<docTitle><text>Old &amp; New</text></docTitle>
+<navMap>
+<navPoint id="p1" playOrder="1"><navLabel><text>Part One</text></navLabel><content src="text/chapter%201.xhtml#start"/>
+<navPoint id="p2" playOrder="2"><navLabel><text>Notes</text></navLabel><content src="text/chapter2.html"/></navPoint>
+</navPoint>
+</navMap>
+</ncx>"#;
+
+    const CHAPTER_1: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title>
+<link rel="stylesheet" type="text/css" href="../styles/site.css"/></head>
+<body><h1 class="title" id="start">One &amp; Two&nbsp;Plus</h1>
+<p class="lead">Hello&mdash;world <img src="../images/cover%20art.jpg" alt="Cover"/></p>
+<p><a href="chapter2.html">Next</a></p></body></html>"#;
+
+    const CHAPTER_2: &str = r#"<html><head><title>Notes</title></head><body><p>Note with &copy; and <br>break</p></body></html>"#;
+
+    fn epub2() -> Vec<u8> {
+        make_epub(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER_OEBPS.as_bytes()),
+            ("OEBPS/content.opf", EPUB2_OPF.as_bytes()),
+            ("OEBPS/toc.ncx", EPUB2_NCX.as_bytes()),
+            ("OEBPS/images/cover art.jpg", b"\xff\xd8jpeg"),
+            (
+                "OEBPS/styles/site.css",
+                b".x { background: url(../images/cover%20art.jpg); }",
+            ),
+            ("OEBPS/text/chapter 1.xhtml", CHAPTER_1.as_bytes()),
+            ("OEBPS/text/chapter2.html", CHAPTER_2.as_bytes()),
+            ("OEBPS/fonts/body.ttf", b"\x00\x01\x00\x00font"),
+        ])
+    }
+
+    const EPUB3_OPF: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid" xml:lang="fr">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="uid">urn:isbn:123</dc:identifier>
+<dc:title>Trois</dc:title>
+<dc:language>fr</dc:language>
+<meta property="dcterms:modified">2020-01-01T00:00:00Z</meta>
+<meta property="rendition:layout">reflowable</meta>
+</metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml"/>
+<item id="logo" href="../shared/logo.png" media-type="image/png"/>
+</manifest>
+<spine><itemref idref="c1"/></spine>
+</package>"#;
+
+    const EPUB3_NAV: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+<nav epub:type="toc"><ol>
+<li><a href="text/c1.xhtml">Intro</a>
+<ol><li><a href="text/c1.xhtml#sec">Sub</a></li></ol></li>
+</ol></nav>
+<nav epub:type="landmarks"><ol><li><a epub:type="cover" href="text/c1.xhtml">Start</a></li></ol></nav>
+</body></html>"#;
+
+    const EPUB3_CHAPTER: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><title>C1</title></head>
+<body><section epub:type="chapter" class="intro"><h1>Intro</h1>
+<p>Text <span class="smallcaps">caps</span></p>
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle r="5"/></svg>
+<script>alert(1)</script>
+<img src="../../shared/logo.png" alt="logo"/>
+</section></body></html>"#;
+
+    fn epub3() -> Vec<u8> {
+        make_epub(&[
+            ("mimetype", b"application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            ("EPUB/package.opf", EPUB3_OPF.as_bytes()),
+            ("EPUB/nav.xhtml", EPUB3_NAV.as_bytes()),
+            ("EPUB/text/c1.xhtml", EPUB3_CHAPTER.as_bytes()),
+            ("shared/logo.png", b"\x89PNG"),
+        ])
+    }
+
+    #[test]
+    fn imports_epub2_and_upgrades_it() {
+        let (project, report) = import_epub_bytes(&epub2()).unwrap();
+        assert_eq!(report.source_version, "2.0");
+
+        let m = &project.metadata;
+        assert_eq!(m.title, "Old & New");
+        assert_eq!(m.authors, ["A. Writer"]);
+        assert_eq!(m.language, "en-GB");
+        assert_eq!(m.identifier.as_deref(), Some("urn:uuid:abc-123"));
+        assert_eq!(m.subjects, ["History"]);
+        assert_eq!(m.rights.as_deref(), Some("Public domain"));
+        assert_eq!(m.extra, [("dc:source".to_string(), "Original print".to_string())]);
+
+        let hrefs: Vec<&str> = project.chapters.iter().map(|c| c.href.as_str()).collect();
+        assert_eq!(hrefs, ["text/chapter-1.xhtml", "text/chapter2.xhtml"]);
+        assert!(!project.chapters[1].linear);
+        assert_eq!(project.cover.as_deref(), Some("images/cover-art.jpg"));
+
+        let asset_hrefs: Vec<&str> = project.assets.iter().map(|a| a.href.as_str()).collect();
+        assert_eq!(
+            asset_hrefs,
+            ["images/cover-art.jpg", "styles/site.css", "fonts/body.ttf"]
+        );
+        assert_eq!(project.assets[2].media_type.as_deref(), Some("font/ttf"));
+
+        assert_eq!(
+            project.toc,
+            [TocEntry {
+                label: "Part One".into(),
+                href: "text/chapter-1.xhtml#start".into(),
+                children: vec![TocEntry {
+                    label: "Notes".into(),
+                    href: "text/chapter2.xhtml".into(),
+                    children: vec![],
+                }],
+            }]
+        );
+
+        let css = project.assets.iter().find(|a| a.href == "styles/site.css").unwrap();
+        assert!(String::from_utf8_lossy(&css.data).contains("url(../images/cover-art.jpg)"));
+
+        let chapter = &project.chapters[0].document;
+        assert_eq!(chapter.stylesheets, ["../styles/site.css"]);
+        assert_eq!(chapter.title, "One");
+        let texts: Vec<String> = chapter
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading { runs, .. } | Block::Paragraph { runs, .. } => {
+                    Some(runs.iter().map(|r| r.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(texts[0].starts_with("One & Two"));
+        // The image sits inside a paragraph, which the model keeps as raw markup.
+        let dump = format!("{:?}", chapter.blocks);
+        assert!(dump.contains("../images/cover-art.jpg") && !dump.contains("cover%20art"));
+        let link = chapter
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { runs, .. } => runs.iter().find_map(|r| r.marks.link.clone()),
+                _ => None,
+            })
+            .next();
+        assert_eq!(link.as_deref(), Some("chapter2.xhtml"));
+
+        assert!(report.notes.iter().any(|n| n.contains("Renamed")));
+        assert!(report.notes.iter().any(|n| n.contains("Upgraded from EPUB 2.0")));
+    }
+
+    #[test]
+    fn epub2_survives_export_and_import_unchanged() {
+        let (first, _) = import_epub_bytes(&epub2()).unwrap();
+        let bytes = write_epub(&first, Cursor::new(Vec::new())).unwrap().into_inner();
+        let (second, _) = import_epub_bytes(&bytes).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn imports_epub3_with_nav_and_reroots_the_book() {
+        let (project, report) = import_epub_bytes(&epub3()).unwrap();
+        assert_eq!(report.source_version, "3.0");
+        assert_eq!(project.metadata.title, "Trois");
+        assert_eq!(project.metadata.language, "fr");
+
+        // The OPF folder is EPUB/, but the image lives outside it, so the book is rooted at the archive top.
+        assert_eq!(project.chapters[0].href, "EPUB/text/c1.xhtml");
+        let assets: Vec<&str> = project.assets.iter().map(|a| a.href.as_str()).collect();
+        assert_eq!(assets, ["shared/logo.png"]);
+        assert!(project.chapters[0].document.blocks.iter().any(|b| matches!(
+            b,
+            Block::Image { src, .. } if src == "../../shared/logo.png"
+        )));
+
+        assert_eq!(
+            project.toc,
+            [TocEntry {
+                label: "Intro".into(),
+                href: "EPUB/text/c1.xhtml".into(),
+                children: vec![TocEntry {
+                    label: "Sub".into(),
+                    href: "EPUB/text/c1.xhtml#sec".into(),
+                    children: vec![],
+                }],
+            }]
+        );
+        assert!(!report.notes.iter().any(|n| n.contains("NCX")));
+    }
+
+    #[test]
+    fn exported_epub3_marks_scripted_and_svg_chapters() {
+        let (project, _) = import_epub_bytes(&epub3()).unwrap();
+        let bytes = write_epub(&project, Cursor::new(Vec::new())).unwrap().into_inner();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut opf = String::new();
+        zip.by_name("OEBPS/content.opf").unwrap().read_to_string(&mut opf).unwrap();
+        assert!(opf.contains("id=\"chapter-1\" href=\"EPUB/text/c1.xhtml\""));
+        assert!(opf.contains("properties=\"scripted svg\""));
+    }
+
+    #[test]
+    fn rejects_files_without_a_package() {
+        assert!(import_epub_bytes(b"not a zip").is_err());
+        assert!(import_epub_bytes(&make_epub(&[("a.txt", b"x")])).is_err());
+    }
+
+}
