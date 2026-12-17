@@ -883,9 +883,11 @@ impl Workspace {
             .border_1()
             .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::TAB))
-            // Enter sends. The text box does not use Enter, so the key reaches this listener.
+            // Shift+Enter sends; plain Enter does nothing. The text box does not use Enter,
+            // so the key reaches this listener.
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key.as_str() == "enter" {
+                let mods = &ev.keystroke.modifiers;
+                if ev.keystroke.key.as_str() == "enter" && mods.shift && !mods.control && !mods.alt && !mods.platform {
                     this.run(Cmd::ChatSend, window, cx);
                 }
             }))
