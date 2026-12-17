@@ -5,6 +5,9 @@
 //! imported from another tool keeps its styling hooks. Anything the model cannot
 //! represent exactly is kept as [`Block::Raw`] markup, so importing never loses data.
 
+use std::fmt;
+use std::sync::Arc;
+
 /// Element attributes in document order. Names keep their XML spelling (`xml:lang`).
 pub type Attrs = Vec<(String, String)>;
 
@@ -41,6 +44,46 @@ pub struct Document {
     /// `href`s of `<link rel="stylesheet">` elements in the chapter's `<head>`.
     pub stylesheets: Vec<String>,
     pub blocks: Vec<Block>,
+    /// The text this chapter was read from (empty for a new chapter). The writer uses it to
+    /// write back the parts that have not changed; see [`Source`].
+    pub source: Source,
+}
+
+/// The XHTML a chapter was read from, in pieces, so that parts the editor did not change are
+/// written back as they were: indentation, line breaks and comments included.
+///
+/// Each piece pairs the writer's text for one unit of the document with the original text of
+/// that unit. A piece is used only while its unit still has the same text. Equality ignores
+/// the source: it is a cache, not content.
+#[derive(Clone, Default)]
+pub struct Source(pub Arc<Vec<SourcePiece>>);
+
+/// One unit of a chapter as it was read.
+#[derive(Debug, PartialEq)]
+pub struct SourcePiece {
+    /// What the writer produces for this unit.
+    pub canon: String,
+    /// The unit's original text, with the whitespace that preceded it.
+    pub orig: String,
+}
+
+impl Source {
+    /// The first piece at or after `from` whose writer text is `canon`.
+    pub fn find(&self, canon: &str, from: usize) -> Option<usize> {
+        (from..self.0.len()).find(|&j| self.0[j].canon == canon)
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Source({} pieces)", self.0.len())
+    }
 }
 
 /// Block-level content. Text-bearing blocks hold [`Run`]s; the others are atomic.

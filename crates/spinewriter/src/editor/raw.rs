@@ -140,6 +140,21 @@ impl RawEditor {
         cx.notify();
     }
 
+    /// Replaces the whole text as one edit. It can be undone, and it marks the tab
+    /// changed. The caret stays on the same line when the line still exists.
+    pub fn replace_all(&mut self, text: String, cx: &mut Context<Self>) {
+        if text == self.text {
+            return;
+        }
+        let line = self.text[..self.head].matches('\n').count();
+        let line_start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+        let caret = line_start.min(text.len());
+        let end = self.text.len();
+        self.replace(0..end, &text, cx);
+        self.anchor = caret;
+        self.head = caret;
+    }
+
     fn line_count(&self) -> usize {
         self.text.split('\n').count()
     }

@@ -6,11 +6,12 @@
 //! found in real books: HTML entities such as `&nbsp;` and void elements written
 //! without a slash (`<br>`) are accepted.
 
-use crate::model::{attr, normalize_runs, Attrs, Block, Document, Marks, Run, ANCHOR_CHAR};
+use crate::model::{attr, normalize_runs, Attrs, Block, Document, Marks, Run, Source, SourcePiece, ANCHOR_CHAR};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,27 +29,54 @@ impl std::error::Error for ParseError {}
 // Writing
 // ---------------------------------------------------------------------------
 
-/// Serialises a document as a complete XHTML chapter file.
+/// Serialises a document as a complete XHTML chapter file. Text the chapter was read from
+/// is written back as it was, except where the document has changed; see [`Source`].
 pub fn to_xhtml(doc: &Document) -> String {
     let mut out = String::new();
-    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n");
-    out.push_str("<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"");
-    out.push_str(&attrs_str(&doc.html_attrs));
-    out.push_str(">\n<head>\n<meta charset=\"utf-8\"/>\n<title>");
-    out.push_str(&escape(doc.title.as_str()));
-    out.push_str("</title>\n");
-    for href in &doc.stylesheets {
-        out.push_str(&format!(
-            "<link rel=\"stylesheet\" type=\"text/css\" href=\"{}\"/>\n",
-            escape(href.as_str())
-        ));
+    let mut cursor = 0;
+    for (i, canon) in unit_canons(doc).iter().enumerate() {
+        match doc.source.find(canon, cursor) {
+            Some(j) => {
+                out.push_str(&doc.source.0[j].orig);
+                cursor = j + 1;
+            }
+            None => {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str(canon);
+            }
+        }
     }
-    out.push_str("</head>\n<body");
-    out.push_str(&attrs_str(&doc.body_attrs));
-    out.push_str(">\n");
-    write_blocks(&mut out, &doc.blocks);
-    out.push_str("</body>\n</html>\n");
     out
+}
+
+/// The closing tags of a chapter, written after its last block.
+const TAIL: &str = "</body>\n</html>\n";
+
+/// The units of a document in order: the head, each block with any list or quote tags
+/// around it, and the tail. Each unit is written on its own line, except the head.
+fn unit_canons(doc: &Document) -> Vec<String> {
+    let mut units = vec![head_canon(doc)];
+    let mut group = Group::None;
+    for block in &doc.blocks {
+        let wanted = group_of(block);
+        if wanted != group {
+            if group != Group::None {
+                units.push(close_group_str(group).to_string());
+            }
+            if wanted != Group::None {
+                units.push(open_group_str(wanted).to_string());
+            }
+            group = wanted;
+        }
+        units.push(block_canon(block));
+    }
+    if group != Group::None {
+        units.push(close_group_str(group).to_string());
+    }
+    units.push(TAIL.to_string());
+    units
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -66,84 +94,78 @@ fn group_of(block: &Block) -> Group {
     }
 }
 
-fn open_group(out: &mut String, group: Group) {
+fn open_group_str(group: Group) -> &'static str {
     match group {
-        Group::None => {}
-        Group::List(true) => out.push_str("<ol>\n"),
-        Group::List(false) => out.push_str("<ul>\n"),
-        Group::Quote => out.push_str("<blockquote>\n"),
+        Group::None => "",
+        Group::List(true) => "<ol>",
+        Group::List(false) => "<ul>",
+        Group::Quote => "<blockquote>",
     }
 }
 
-fn close_group(out: &mut String, group: Group) {
+fn close_group_str(group: Group) -> &'static str {
     match group {
-        Group::None => {}
-        Group::List(true) => out.push_str("</ol>\n"),
-        Group::List(false) => out.push_str("</ul>\n"),
-        Group::Quote => out.push_str("</blockquote>\n"),
+        Group::None => "",
+        Group::List(true) => "</ol>",
+        Group::List(false) => "</ul>",
+        Group::Quote => "</blockquote>",
     }
 }
 
-fn write_blocks(out: &mut String, blocks: &[Block]) {
-    let mut group = Group::None;
-    for block in blocks {
-        let wanted = group_of(block);
-        if wanted != group {
-            close_group(out, group);
-            open_group(out, wanted);
-            group = wanted;
-        }
-        match block {
-            Block::Paragraph { runs, attrs } => {
-                out.push_str(&format!("<p{}>", attrs_str(attrs)));
-                write_runs(out, runs);
-                out.push_str("</p>\n");
-            }
-            Block::Quote { runs, attrs } => {
-                out.push_str(&format!("<p{}>", attrs_str(attrs)));
-                write_runs(out, runs);
-                out.push_str("</p>\n");
-            }
-            Block::Heading { level, runs, attrs } => {
-                let l = (*level).clamp(1, 6);
-                out.push_str(&format!("<h{l}{}>", attrs_str(attrs)));
-                write_runs(out, runs);
-                out.push_str(&format!("</h{l}>\n"));
-            }
-            Block::ListItem { runs, attrs, .. } => {
-                out.push_str(&format!("<li{}>", attrs_str(attrs)));
-                write_runs(out, runs);
-                out.push_str("</li>\n");
-            }
-            Block::Cell { header, runs, attrs } => {
-                let tag = if *header { "th" } else { "td" };
-                out.push_str(&format!("<{tag}{}>", attrs_str(attrs)));
-                write_runs(out, runs);
-                out.push_str(&format!("</{tag}>\n"));
-            }
-            Block::Image { src, alt, attrs } => {
-                out.push_str(&format!(
-                    "<img src=\"{}\" alt=\"{}\"{}/>\n",
-                    escape(src.as_str()),
-                    escape(alt.as_str()),
-                    attrs_str(attrs)
-                ));
-            }
-            Block::HorizontalRule => out.push_str("<hr/>\n"),
-            Block::CodeBlock(code) => {
-                out.push_str(&format!("<pre><code>{}</code></pre>\n", escape(code.as_str())));
-            }
-            Block::GroupStart { tag, attrs } => {
-                out.push_str(&format!("<{tag}{}>\n", attrs_str(attrs)));
-            }
-            Block::GroupEnd { tag } => out.push_str(&format!("</{tag}>\n")),
-            Block::Raw(xml) => {
-                out.push_str(xml);
-                out.push('\n');
-            }
-        }
+/// The head of the chapter: everything before the first block, ending at `<body>`.
+fn head_canon(doc: &Document) -> String {
+    let mut head = String::new();
+    head.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n");
+    head.push_str("<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"");
+    head.push_str(&attrs_str(&doc.html_attrs));
+    head.push_str(">\n<head>\n<meta charset=\"utf-8\"/>\n<title>");
+    head.push_str(&escape(doc.title.as_str()));
+    head.push_str("</title>\n");
+    for href in &doc.stylesheets {
+        head.push_str(&format!(
+            "<link rel=\"stylesheet\" type=\"text/css\" href=\"{}\"/>\n",
+            escape(href.as_str())
+        ));
     }
-    close_group(out, group);
+    head.push_str("</head>\n<body");
+    head.push_str(&attrs_str(&doc.body_attrs));
+    head.push('>');
+    head
+}
+
+/// The text of one block, without the newline that the writer puts after it.
+fn block_canon(block: &Block) -> String {
+    match block {
+        Block::Paragraph { runs, attrs } | Block::Quote { runs, attrs } => {
+            format!("<p{}>{}</p>", attrs_str(attrs), runs_str(runs))
+        }
+        Block::Heading { level, runs, attrs } => {
+            let l = (*level).clamp(1, 6);
+            format!("<h{l}{}>{}</h{l}>", attrs_str(attrs), runs_str(runs))
+        }
+        Block::ListItem { runs, attrs, .. } => format!("<li{}>{}</li>", attrs_str(attrs), runs_str(runs)),
+        Block::Cell { header, runs, attrs } => {
+            let tag = if *header { "th" } else { "td" };
+            format!("<{tag}{}>{}</{tag}>", attrs_str(attrs), runs_str(runs))
+        }
+        Block::Image { src, alt, attrs } => format!(
+            "<img src=\"{}\" alt=\"{}\"{}/>",
+            escape(src.as_str()),
+            escape(alt.as_str()),
+            attrs_str(attrs)
+        ),
+        Block::HorizontalRule => "<hr/>".to_string(),
+        Block::CodeBlock(code) => format!("<pre><code>{}</code></pre>", escape(code.as_str())),
+        Block::GroupStart { tag, attrs } => format!("<{tag}{}>", attrs_str(attrs)),
+        Block::GroupEnd { tag } => format!("</{tag}>"),
+        Block::Raw(xml) => xml.clone(),
+    }
+}
+
+fn runs_str(runs: &[Run]) -> String {
+    let mut out = String::new();
+    write_runs(&mut out, runs);
+    out
 }
 
 fn write_runs(out: &mut String, runs: &[Run]) {
@@ -215,7 +237,7 @@ fn write_runs(out: &mut String, runs: &[Run]) {
 
 /// Parses an XHTML chapter into a [`Document`].
 pub fn from_xhtml(xml: &str) -> Result<Document, ParseError> {
-    let toks = tokenize(xml)?;
+    let (toks, spans) = tokenize(xml)?;
 
     let title = toks
         .windows(2)
@@ -262,19 +284,35 @@ pub fn from_xhtml(xml: &str) -> Result<Document, ParseError> {
         })
         .collect();
 
+    let head_end = spans[body].1;
+    let recording = (fix_entities(xml).as_ref() == xml && well_formed(xml)).then(|| Recording {
+        src: xml.to_string(),
+        head_end,
+        spans,
+        cursor: head_end,
+        pieces: Vec::new(),
+    });
     let mut parser = Parser {
         toks,
         pos: body + 1,
         lossy: false,
+        after_space: false,
+        rec: recording,
     };
     let blocks = parser.blocks_until("body")?;
-    Ok(Document {
+    let rec = parser.rec.take();
+    let mut doc = Document {
         title,
         html_attrs,
         body_attrs,
         stylesheets,
         blocks,
-    })
+        source: Source::default(),
+    };
+    if let Some(rec) = rec {
+        doc.source = rec.finish(&doc);
+    }
+    Ok(doc)
 }
 
 type RawAttrs = Vec<(String, String)>;
@@ -316,14 +354,21 @@ fn attrs_of(e: &BytesStart<'_>) -> Result<RawAttrs, ParseError> {
     Ok(attrs)
 }
 
-fn tokenize(xml: &str) -> Result<Vec<Tok>, ParseError> {
+/// Splits the chapter into tokens, with the byte range each token covers in `xml`.
+fn tokenize(xml: &str) -> Result<(Vec<Tok>, Vec<(usize, usize)>), ParseError> {
     let xml = fix_entities(xml);
     let mut reader = Reader::from_str(&xml);
     // Real books often close elements sloppily; the structure is recovered below.
     reader.config_mut().check_end_names = false;
     let mut toks = Vec::new();
+    let mut spans = Vec::new();
+    // Events cover the input in order, so each one starts where the previous one ended.
+    let mut start = 0usize;
     loop {
         let event = reader.read_event().map_err(err)?;
+        let end = reader.buffer_position() as usize;
+        let span = (start, end);
+        start = end;
         let tok = match event {
             Event::Eof => break,
             Event::Start(e) => {
@@ -340,6 +385,7 @@ fn tokenize(xml: &str) -> Result<Vec<Tok>, ParseError> {
                 let attrs = attrs_of(&e)?;
                 if EXPANDED.contains(&name.as_str()) {
                     toks.push(Tok::Open(name.clone(), attrs));
+                    spans.push(span);
                     Tok::Close(name)
                 } else {
                     Tok::Empty(name, attrs)
@@ -351,8 +397,54 @@ fn tokenize(xml: &str) -> Result<Vec<Tok>, ParseError> {
             _ => continue, // declarations, comments, processing instructions
         };
         toks.push(tok);
+        spans.push(span);
     }
-    Ok(toks)
+    Ok((toks, spans))
+}
+
+/// Whether `text` holds only whitespace and comments, which can be kept as they are.
+fn is_filler(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(after) = rest.strip_prefix("<!--") else {
+            return false;
+        };
+        let Some(end) = after.find("-->") else {
+            return false;
+        };
+        rest = &after[end + 3..];
+    }
+}
+
+/// Whether the chapter is strictly well formed and has no void tag written without a slash.
+/// Only such a chapter has its text kept as source.
+fn well_formed(xml: &str) -> bool {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Err(_) => return false,
+            Ok(Event::Eof) => return depth == 0,
+            Ok(Event::Start(e)) => {
+                if VOID.contains(&name_of(e.name().as_ref()).as_str()) {
+                    return false;
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Ok(_) => {}
+        }
+    }
 }
 
 /// Rewrites HTML named entities (`&nbsp;`, `&mdash;`, ...) as numeric references,
@@ -434,9 +526,71 @@ struct Parser {
     /// Set when the element being parsed contains something the model cannot
     /// represent; the enclosing block is then kept as `Raw` instead.
     lossy: bool,
+    /// Whether the last character of inline text was whitespace (or the block start).
+    after_space: bool,
+    /// The source being noted, for a well-formed chapter. See [`Recording`].
+    rec: Option<Recording>,
+}
+
+/// What the parser notes while it reads a well-formed chapter, so the chapter's text can be
+/// kept as [`Source`]. Units are noted in source order.
+struct Recording {
+    src: String,
+    /// Where the `<body>` tag ends: everything before it is the head.
+    head_end: usize,
+    /// The byte range of each token in `src`.
+    spans: Vec<(usize, usize)>,
+    /// Source text up to here has been noted.
+    cursor: usize,
+    pieces: Vec<SourcePiece>,
+}
+
+impl Recording {
+    fn finish(self, doc: &Document) -> Source {
+        let mut pieces = Vec::with_capacity(self.pieces.len() + 2);
+        pieces.push(SourcePiece {
+            canon: head_canon(doc),
+            orig: self.src[..self.head_end].to_string(),
+        });
+        pieces.extend(self.pieces);
+        // The tail is kept only if nothing but whitespace, comments and the closing tags is left.
+        let rest = self.src.get(self.cursor..).unwrap_or("");
+        let closing = rest.replace("</body>", "").replace("</html>", "");
+        let orig = if is_filler(&closing) { rest.to_string() } else { TAIL.to_string() };
+        pieces.push(SourcePiece {
+            canon: TAIL.to_string(),
+            orig,
+        });
+        Source(Arc::new(pieces))
+    }
 }
 
 impl Parser {
+    /// Notes that tokens `first..=last` were read as one unit whose writer text is `canon`.
+    /// The source before the unit is kept with it when it holds only whitespace and comments;
+    /// other text, such as tags the model does not keep, is left out.
+    fn record(&mut self, first: usize, last: usize, canon: String) {
+        let Some(rec) = self.rec.as_mut() else {
+            return;
+        };
+        let (Some(&(start, _)), Some(&(_, end))) = (rec.spans.get(first), rec.spans.get(last)) else {
+            return;
+        };
+        let (Some(gap), Some(text)) = (rec.src.get(rec.cursor..start), rec.src.get(start..end)) else {
+            return;
+        };
+        let orig = if is_filler(gap) { format!("{gap}{text}") } else { text.to_string() };
+        rec.pieces.push(SourcePiece { canon, orig });
+        rec.cursor = end;
+    }
+
+    /// Notes that `block`, which starts at token `at` and ends at the token just read, was read
+    /// as it stands.
+    fn record_block(&mut self, at: usize, block: &Block) {
+        let close = self.pos - 1;
+        self.record(at, close, block_canon(block));
+    }
+
     fn next(&mut self) -> Option<Tok> {
         let tok = self.toks.get(self.pos).cloned();
         self.pos += 1;
@@ -452,7 +606,8 @@ impl Parser {
                 Tok::Close(name) if name == stop => return Ok(out),
                 Tok::Close(_) => {}
                 Tok::Text(t) => {
-                    let t = t.trim();
+                    // Text outside any block is shown as a paragraph; it is not kept as source.
+                    let t = t.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
                     if !t.is_empty() {
                         out.push(Block::Paragraph {
                             runs: vec![Run::plain(t)],
@@ -460,21 +615,28 @@ impl Parser {
                         });
                     }
                 }
-                Tok::Empty(name, attrs) => match name.as_str() {
-                    "br" if attrs.is_empty() => {}
-                    "hr" if attrs.is_empty() => out.push(Block::HorizontalRule),
-                    "img" if attr(&attrs, "src").is_some() => {
-                        let src = attr(&attrs, "src").unwrap_or_default().to_string();
-                        let alt = attr(&attrs, "alt").unwrap_or_default().to_string();
-                        let rest = attrs
-                            .iter()
-                            .filter(|(k, _)| k != "src" && k != "alt")
-                            .cloned()
-                            .collect();
-                        out.push(Block::Image { src, alt, attrs: rest });
+                Tok::Empty(name, attrs) => {
+                    let at = self.pos - 1;
+                    let block = match name.as_str() {
+                        "br" if attrs.is_empty() => None,
+                        "hr" if attrs.is_empty() => Some(Block::HorizontalRule),
+                        "img" if attr(&attrs, "src").is_some() => {
+                            let src = attr(&attrs, "src").unwrap_or_default().to_string();
+                            let alt = attr(&attrs, "alt").unwrap_or_default().to_string();
+                            let rest = attrs
+                                .iter()
+                                .filter(|(k, _)| k != "src" && k != "alt")
+                                .cloned()
+                                .collect();
+                            Some(Block::Image { src, alt, attrs: rest })
+                        }
+                        _ => Some(Block::Raw(empty_tag(&name, &attrs))),
+                    };
+                    if let Some(block) = block {
+                        self.record_block(at, &block);
+                        out.push(block);
                     }
-                    _ => out.push(Block::Raw(empty_tag(&name, &attrs))),
-                },
+                }
                 Tok::Open(name, attrs) => {
                     let blocks = self.block_element(&name, &attrs)?;
                     out.extend(blocks);
@@ -492,31 +654,46 @@ impl Parser {
     fn block_element(&mut self, name: &str, attrs: &RawAttrs) -> Result<Vec<Block>, ParseError> {
         let start = self.pos;
         let outer = std::mem::replace(&mut self.lossy, false);
+        let saved = self.rec.as_ref().map(|r| (r.pieces.len(), r.cursor));
         let structured = self.structured_block(name, attrs)?;
         let lossy = std::mem::replace(&mut self.lossy, outer);
         match structured {
             Some(blocks) if !lossy => Ok(blocks),
             _ => {
+                // Kept as raw markup instead: forget what was noted for its parts.
+                if let (Some(rec), Some((count, cursor))) = (self.rec.as_mut(), saved) {
+                    rec.pieces.truncate(count);
+                    rec.cursor = cursor;
+                }
                 self.pos = start;
-                Ok(vec![Block::Raw(self.raw_element(name, attrs)?)])
+                let block = Block::Raw(self.raw_element(name, attrs)?);
+                self.record_block(start - 1, &block);
+                Ok(vec![block])
             }
         }
     }
 
     /// Returns `None` (consuming nothing) for elements the model does not know.
     fn structured_block(&mut self, name: &str, attrs: &RawAttrs) -> Result<Option<Vec<Block>>, ParseError> {
+        let open = self.pos - 1;
         let blocks = match name {
-            "p" => vec![Block::Paragraph {
-                runs: self.inline_until("p", Marks::default())?,
-                attrs: attrs.clone(),
-            }],
+            "p" => {
+                let block = Block::Paragraph {
+                    runs: self.inline_until("p", Marks::default())?,
+                    attrs: attrs.clone(),
+                };
+                self.record_block(open, &block);
+                vec![block]
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = name.as_bytes()[1] - b'0';
-                vec![Block::Heading {
+                let block = Block::Heading {
                     level,
                     runs: self.inline_until(name, Marks::default())?,
                     attrs: attrs.clone(),
-                }]
+                };
+                self.record_block(open, &block);
+                vec![block]
             }
             "blockquote" if attrs.is_empty() => self.quote()?,
             "blockquote" => self.group(name, attrs)?,
@@ -524,7 +701,11 @@ impl Parser {
             "div" if attrs.is_empty() => self.blocks_until("div")?,
             "div" | "section" | "article" | "aside" | "figure" => self.group(name, attrs)?,
             "ul" | "ol" if attrs.is_empty() => self.list(name)?,
-            "pre" if attrs.is_empty() => vec![self.code_block()?],
+            "pre" if attrs.is_empty() => {
+                let block = self.code_block()?;
+                self.record_block(open, &block);
+                vec![block]
+            }
             "table" => self.table(attrs)?,
             _ => return Ok(None),
         };
@@ -533,27 +714,42 @@ impl Parser {
 
     /// A container whose content stays editable: `<tag attrs>` blocks `</tag>`.
     fn group(&mut self, tag: &str, attrs: &RawAttrs) -> Result<Vec<Block>, ParseError> {
-        let inner = self.blocks_until(tag)?;
-        let mut out = Vec::with_capacity(inner.len() + 2);
-        out.push(Block::GroupStart {
+        let open = self.pos - 1;
+        let start = Block::GroupStart {
             tag: tag.to_string(),
             attrs: attrs.clone(),
-        });
+        };
+        self.record_block(open, &start);
+        let inner = self.blocks_until(tag)?;
+        let close = self.pos - 1;
+        let end = Block::GroupEnd { tag: tag.to_string() };
+        self.record_block(close, &end);
+        let mut out = Vec::with_capacity(inner.len() + 2);
+        out.push(start);
         out.extend(inner);
-        out.push(Block::GroupEnd { tag: tag.to_string() });
+        out.push(end);
         Ok(out)
     }
 
     fn quote(&mut self) -> Result<Vec<Block>, ParseError> {
+        let open = self.pos - 1;
+        self.record(open, open, "<blockquote>".to_string());
         let mut out = Vec::new();
         loop {
             match self.next().ok_or_else(|| unclosed("blockquote"))? {
-                Tok::Close(n) if n == "blockquote" => break,
+                Tok::Close(n) if n == "blockquote" => {
+                    let close = self.pos - 1;
+                    self.record(close, close, "</blockquote>".to_string());
+                    break;
+                }
                 Tok::Open(n, a) if n == "p" => {
-                    out.push(Block::Quote {
+                    let at = self.pos - 1;
+                    let block = Block::Quote {
                         runs: self.inline_until("p", Marks::default())?,
                         attrs: a,
-                    });
+                    };
+                    self.record_block(at, &block);
+                    out.push(block);
                 }
                 Tok::Text(t) if t.trim().is_empty() => {}
                 _ => self.lossy = true,
@@ -566,18 +762,29 @@ impl Parser {
     }
 
     fn list(&mut self, tag: &str) -> Result<Vec<Block>, ParseError> {
+        let open = self.pos - 1;
+        let open_text = if tag == "ol" { "<ol>" } else { "<ul>" };
+        self.record(open, open, open_text.to_string());
         let mut out = Vec::new();
         loop {
             match self.next().ok_or_else(|| unclosed(tag))? {
                 Tok::Open(n, a) if n == "li" => {
+                    let at = self.pos - 1;
                     let runs = self.inline_until("li", Marks::default())?;
-                    out.push(Block::ListItem {
+                    let block = Block::ListItem {
                         ordered: tag == "ol",
                         runs,
                         attrs: a,
-                    });
+                    };
+                    self.record_block(at, &block);
+                    out.push(block);
                 }
-                Tok::Close(n) if n == tag => break,
+                Tok::Close(n) if n == tag => {
+                    let close = self.pos - 1;
+                    let close_text = if tag == "ol" { "</ol>" } else { "</ul>" };
+                    self.record(close, close, close_text.to_string());
+                    break;
+                }
                 Tok::Text(t) if t.trim().is_empty() => {}
                 _ => self.lossy = true,
             }
@@ -592,26 +799,46 @@ impl Parser {
     /// sections of rows, and each row holds cells. Captions, column groups, row spans,
     /// and anything else a cell cannot hold make the whole table lossy (kept as raw).
     fn table(&mut self, attrs: &RawAttrs) -> Result<Vec<Block>, ParseError> {
-        let mut out = vec![Block::GroupStart {
+        let open = self.pos - 1;
+        let start = Block::GroupStart {
             tag: "table".into(),
             attrs: attrs.clone(),
-        }];
+        };
+        self.record_block(open, &start);
+        let mut out = vec![start];
         let mut cells = 0usize;
         loop {
             match self.next().ok_or_else(|| unclosed("table"))? {
-                Tok::Close(n) if n == "table" => break,
+                Tok::Close(n) if n == "table" => {
+                    let close = self.pos - 1;
+                    let end = Block::GroupEnd { tag: "table".into() };
+                    self.record_block(close, &end);
+                    out.push(end);
+                    break;
+                }
                 Tok::Text(t) if t.trim().is_empty() => {}
                 Tok::Open(n, a) if a.is_empty() && matches!(n.as_str(), "thead" | "tbody" | "tfoot") => {
-                    out.push(Block::GroupStart { tag: n.clone(), attrs: Vec::new() });
+                    let section = self.pos - 1;
+                    let start = Block::GroupStart {
+                        tag: n.clone(),
+                        attrs: Vec::new(),
+                    };
+                    self.record_block(section, &start);
+                    out.push(start);
                     loop {
                         match self.next().ok_or_else(|| unclosed(&n))? {
-                            Tok::Close(end) if end == n => break,
+                            Tok::Close(closing) if closing == n => {
+                                let close = self.pos - 1;
+                                let end = Block::GroupEnd { tag: n.clone() };
+                                self.record_block(close, &end);
+                                out.push(end);
+                                break;
+                            }
                             Tok::Text(t) if t.trim().is_empty() => {}
                             Tok::Open(r, ra) if r == "tr" => self.row(&ra, &mut out, &mut cells)?,
                             _ => self.lossy = true,
                         }
                     }
-                    out.push(Block::GroupEnd { tag: n });
                 }
                 Tok::Open(n, ra) if n == "tr" => self.row(&ra, &mut out, &mut cells)?,
                 _ => self.lossy = true,
@@ -620,36 +847,46 @@ impl Parser {
         if cells == 0 {
             self.lossy = true; // an empty table would vanish on export
         }
-        out.push(Block::GroupEnd { tag: "table".into() });
         Ok(out)
     }
 
     /// One row: its cells, up to `</tr>`. A row span makes the table lossy.
     fn row(&mut self, attrs: &RawAttrs, out: &mut Vec<Block>, cells: &mut usize) -> Result<(), ParseError> {
-        out.push(Block::GroupStart {
+        let open = self.pos - 1;
+        let start = Block::GroupStart {
             tag: "tr".into(),
             attrs: attrs.clone(),
-        });
+        };
+        self.record_block(open, &start);
+        out.push(start);
         loop {
             match self.next().ok_or_else(|| unclosed("tr"))? {
-                Tok::Close(n) if n == "tr" => break,
+                Tok::Close(n) if n == "tr" => {
+                    let close = self.pos - 1;
+                    let end = Block::GroupEnd { tag: "tr".into() };
+                    self.record_block(close, &end);
+                    out.push(end);
+                    break;
+                }
                 Tok::Text(t) if t.trim().is_empty() => {}
                 Tok::Open(n, a) if n == "td" || n == "th" => {
                     if a.iter().any(|(k, _)| k == "rowspan") {
                         self.lossy = true;
                     }
+                    let at = self.pos - 1;
                     let runs = self.inline_until(&n, Marks::default())?;
-                    out.push(Block::Cell {
+                    let cell = Block::Cell {
                         header: n == "th",
                         runs,
                         attrs: a,
-                    });
+                    };
+                    self.record_block(at, &cell);
+                    out.push(cell);
                     *cells += 1;
                 }
                 _ => self.lossy = true,
             }
         }
-        out.push(Block::GroupEnd { tag: "tr".into() });
         Ok(())
     }
 
@@ -667,20 +904,61 @@ impl Parser {
         Ok(Block::CodeBlock(code))
     }
 
-    /// Parses inline content up to and including `</stop>`.
+    /// Parses the inline content of a block up to and including `</stop>`. Source
+    /// formatting is collapsed the way a browser shows it: runs of whitespace become
+    /// one space, and leading or trailing spaces of the block are dropped. Only a
+    /// `<br>` produces a line break in the model.
     fn inline_until(&mut self, stop: &str, marks: Marks) -> Result<Vec<Run>, ParseError> {
+        self.after_space = true;
+        let mut runs = self.inline_content(stop, marks)?;
+        if let Some(last) = runs.last_mut() {
+            if last.text.ends_with(' ') {
+                last.text.pop();
+            }
+        }
+        runs.retain(|r| !r.text.is_empty());
+        Ok(runs)
+    }
+
+    /// Appends `text` with whitespace collapsed; see [`Parser::inline_until`].
+    fn collapse(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c.is_ascii_whitespace() {
+                if !self.after_space {
+                    out.push(' ');
+                    self.after_space = true;
+                }
+            } else {
+                out.push(c);
+                self.after_space = false;
+            }
+        }
+        out
+    }
+
+    /// The recursive part of [`Parser::inline_until`], used for nested elements too.
+    fn inline_content(&mut self, stop: &str, marks: Marks) -> Result<Vec<Run>, ParseError> {
         let mut runs = Vec::new();
         loop {
             match self.next().ok_or_else(|| unclosed(stop))? {
-                Tok::Text(t) => runs.push(Run::with_marks(t, marks.clone())),
-                Tok::Empty(n, _) if n == "br" => runs.push(Run::with_marks("\n", marks.clone())),
+                Tok::Text(t) => {
+                    let text = self.collapse(&t);
+                    if !text.is_empty() {
+                        runs.push(Run::with_marks(text, marks.clone()));
+                    }
+                }
+                Tok::Empty(n, _) if n == "br" => {
+                    runs.push(Run::with_marks("\n", marks.clone()));
+                    self.after_space = true;
+                }
                 Tok::Empty(..) => self.lossy = true,
                 Tok::Open(n, a) => {
                     let (child, known) = apply_mark(marks.clone(), &n, &a);
                     if !known {
                         self.lossy = true;
                     }
-                    let inner = self.inline_until(&n, child.clone())?;
+                    let inner = self.inline_content(&n, child.clone())?;
                     if n == "a" && inner.is_empty() {
                         if child.anchor.is_some() {
                             runs.push(Run::with_marks(ANCHOR_CHAR.to_string(), child));
@@ -803,6 +1081,14 @@ fn empty_tag(name: &str, attrs: &RawAttrs) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The document without the text it was read from, so tests see the writer's own output.
+    fn without_source(doc: &Document) -> Document {
+        Document {
+            source: Source::default(),
+            ..doc.clone()
+        }
+    }
 
     fn italic(text: &str) -> Run {
         Run::with_marks(
@@ -1036,7 +1322,7 @@ mod tests {
         assert_eq!(doc.blocks[0], para(vec![]));
         assert!(matches!(&doc.blocks[1], Block::Heading { level: 2, runs, .. } if runs.is_empty()));
         assert!(matches!(&doc.blocks[2], Block::ListItem { runs, .. } if runs.is_empty()));
-        let out = to_xhtml(&doc);
+        let out = to_xhtml(&without_source(&doc));
         assert!(out.contains("<p></p>"));
         assert!(!out.contains("<p/>"));
         assert_eq!(from_xhtml(&out).unwrap(), doc);
@@ -1057,7 +1343,7 @@ mod tests {
         let anchored = runs.iter().find(|r| r.text == "this").unwrap();
         assert_eq!(attr(anchored.marks.anchor.as_ref().unwrap(), "class"), Some("x"));
         assert_eq!(runs.iter().find(|r| r.text == "that").unwrap().marks.link.as_deref(), Some("a.html"));
-        let out = to_xhtml(&doc);
+        let out = to_xhtml(&without_source(&doc));
         assert!(out.contains("<a id=\"p5\"></a>"));
         assert!(out.contains("<a id=\"n1\" class=\"x\">this</a>"));
         assert!(!out.contains(ANCHOR_CHAR));
@@ -1076,7 +1362,7 @@ mod tests {
         let cells = doc.blocks.iter().filter(|b| matches!(b, Block::Cell { .. })).count();
         assert_eq!(cells, 5);
         assert!(!doc.blocks.iter().any(|b| matches!(b, Block::Raw(_))));
-        let out = to_xhtml(&doc);
+        let out = to_xhtml(&without_source(&doc));
         assert!(out.contains("<table class=\"grid\">"));
         assert!(out.contains("<th colspan=\"2\">B</th>"));
         assert!(out.contains("<td></td>"));
@@ -1096,5 +1382,82 @@ mod tests {
             assert!(matches!(doc.blocks[0], Block::Raw(_)), "{table}");
             assert_eq!(from_xhtml(&to_xhtml(&doc)).unwrap(), doc, "{table}");
         }
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    const HEAD: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\">\n<head>\n<meta charset=\"utf-8\"/>\n<title>T</title>\n</head>\n<body>";
+
+    fn chapter(body: &str) -> String {
+        format!("{HEAD}{body}\n</body>\n</html>\n")
+    }
+
+    const BODY: &str = "\n<h1>Chapter</h1>\n<!-- a note -->\n<p class='lead'>Intro &amp; more</p>\n<ul>\n    <li>One</li>\n    <li><a href=\"x.xhtml\">Two</a></li>\n</ul>\n<blockquote>\n<p>Quoted</p>\n</blockquote>\n<table>\n<thead>\n<tr><th>A</th><th>B</th></tr>\n</thead>\n<tbody>\n<tr><td colspan=\"2\">C</td></tr>\n</tbody>\n</table>\n<pre><code>x &lt; y</code></pre>\n<hr/>";
+
+    #[test]
+    fn an_unchanged_chapter_is_written_back_exactly() {
+        let src = chapter(BODY);
+        let doc = from_xhtml(&src).unwrap();
+        assert_eq!(to_xhtml(&doc), src);
+    }
+
+    #[test]
+    fn formatting_around_a_list_item_is_not_read_as_a_line_break() {
+        let src = chapter("\n<ul>\n<li>\n        <a href=\"x\">Turkey</a>\n</li>\n</ul>");
+        let doc = from_xhtml(&src).unwrap();
+        let Block::ListItem { runs, .. } = &doc.blocks[0] else {
+            panic!("expected a list item, got {:?}", doc.blocks[0]);
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "Turkey");
+        assert_eq!(to_xhtml(&doc), src);
+
+        let mut edited = doc.clone();
+        if let Block::ListItem { runs, .. } = &mut edited.blocks[0] {
+            runs[0].text = "Turkiye".into();
+        }
+        let out = to_xhtml(&edited);
+        assert!(out.contains("<li><a href=\"x\">Turkiye</a></li>"), "{out}");
+        assert!(!out.contains("<br"), "{out}");
+    }
+
+    #[test]
+    fn source_whitespace_collapses_like_a_browser() {
+        let doc = from_xhtml(&chapter(
+            "\n<p>one\n   two\n</p>\n<p>a<br/>\n   b</p>\n<p><em>a</em> <strong>b</strong></p>",
+        ))
+        .unwrap();
+        let text = |i: usize| -> String {
+            match &doc.blocks[i] {
+                Block::Paragraph { runs, .. } => runs.iter().map(|r| r.text.as_str()).collect(),
+                other => panic!("expected a paragraph, got {other:?}"),
+            }
+        };
+        assert_eq!(text(0), "one two");
+        assert_eq!(text(1), "a\nb");
+        assert_eq!(text(2), "a b");
+    }
+
+    #[test]
+    fn an_edited_block_is_rewritten_and_its_neighbours_are_kept() {
+        let src = chapter("\n<p>First</p>\n    <p>Second</p>\n<p>Third</p>");
+        let mut doc = from_xhtml(&src).unwrap();
+        if let Block::Paragraph { runs, .. } = &mut doc.blocks[1] {
+            runs[0].text = "Changed".into();
+        }
+        assert_eq!(
+            to_xhtml(&doc),
+            chapter("\n<p>First</p>\n<p>Changed</p>\n<p>Third</p>")
+        );
+    }
+
+    #[test]
+    fn a_sloppy_chapter_is_not_kept_as_source() {
+        let doc = from_xhtml(&chapter("<p>a<br>b</p>")).unwrap();
+        assert!(doc.source.0.is_empty());
+        assert!(to_xhtml(&doc).contains("<p>a<br/>b</p>"));
     }
 }

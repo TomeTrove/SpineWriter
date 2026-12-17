@@ -14,11 +14,12 @@ use gpui::{
     Window, WindowBounds, WindowOptions,
 };
 use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark, TableEdit};
+use spine_format::Language;
 use spine_epub::{apply_package_file, check_href, package_file, Asset, Chapter, Metadata, Project};
 use spine_script::Request;
 
 use crate::editor::input::TextInput;
-use crate::prefs::ChatModel;
+use crate::prefs::{self, ChatModel, FormatSetting};
 use crate::editor::raw::RawEditor;
 use crate::editor::rich::RichEditor;
 use crate::editor::{EditorChanged, LinkHover, LinkRequest, OpenLink};
@@ -36,7 +37,7 @@ pub use script::ScriptRun;
 
 actions!(
     workspace,
-    [NewBook, OpenBook, SaveBook, SaveBookAs, ValidateBook, TogglePanelKey, CloseTabKey, CloseMenu, RenameKey]
+    [NewBook, OpenBook, SaveBook, SaveBookAs, ValidateBook, TogglePanelKey, CloseTabKey, CloseMenu, RenameKey, FormatDocumentKey]
 );
 
 /// Binds the workspace shortcuts. Call after the editors' bindings.
@@ -52,6 +53,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-j", TogglePanelKey, ctx),
         KeyBinding::new("ctrl-w", CloseTabKey, ctx),
         KeyBinding::new("f2", RenameKey, ctx),
+        KeyBinding::new("shift-alt-f", FormatDocumentKey, ctx),
     ]);
 }
 
@@ -149,7 +151,7 @@ impl SettingsCategory {
     pub fn blurb(self) -> &'static str {
         match self {
             SettingsCategory::Appearance => "Colours, fonts and the look of the window.",
-            SettingsCategory::Editor => "How the chapter editors behave while you type.",
+            SettingsCategory::Editor => "How the chapter editors behave, and how their source is formatted.",
             SettingsCategory::Export => "Defaults used when writing the EPUB file.",
             SettingsCategory::Validation => "How the epubcheck validator is run.",
             SettingsCategory::Integrations => "Lets AI assistants read and change the open book through the Model Context Protocol.",
@@ -325,6 +327,8 @@ pub enum Cmd {
     NewScript,
     /// Opens a script file in a source tab.
     OpenScript(String),
+    /// Starts the inline rename of a script in the Scripts sidebar, by its file name.
+    RenameScript(String),
     /// Starts a blank file row in the selected folder (or `OEBPS/text`).
     NewFile,
     /// Starts a blank file row in the given folder, which becomes the selection.
@@ -349,6 +353,10 @@ pub enum Cmd {
     ChatNew,
     /// Chooses the model the chat uses, and saves it.
     SetChatModel(ChatModel),
+    /// Saves one formatting option from the Editor settings.
+    SetFormat(FormatSetting),
+    /// Formats the source of the open tab (Edit > Format Document).
+    FormatDocument,
     /// Shows a saved conversation, by id, and resumes it on the next message.
     ChatOpen(String),
     /// Deletes a saved conversation, by id.
@@ -379,6 +387,7 @@ impl Cmd {
                 | Cmd::ChatStop
                 | Cmd::ChatNew
                 | Cmd::SetChatModel(_)
+                | Cmd::SetFormat(_)
                 | Cmd::ChatOpen(_)
                 | Cmd::ChatDelete(_)
                 | Cmd::OpenScript(_)
@@ -408,8 +417,10 @@ impl Cmd {
                 | Cmd::ChatStop
                 | Cmd::ChatNew
                 | Cmd::SetChatModel(_)
+                | Cmd::SetFormat(_)
                 | Cmd::ChatOpen(_)
                 | Cmd::ChatDelete(_)
+                | Cmd::RenameScript(_)
         )
     }
 }
@@ -432,6 +443,8 @@ pub enum InlineKind {
     NewFolder { parent: String },
     /// Renaming this chapter, asset or folder.
     Rename(Node),
+    /// Renaming this script, by its file name. Only the part before `.rhai` is typed.
+    RenameScript(String),
 }
 
 /// The text box standing in the explorer tree while a name is typed.
@@ -1036,6 +1049,7 @@ impl Workspace {
             Cmd::StopScript => self.stop_script(cx),
             Cmd::NewScript => self.new_script(window, cx),
             Cmd::OpenScript(name) => self.open_script(&name, window, cx),
+            Cmd::RenameScript(name) => self.begin_script_rename(&name, window, cx),
             Cmd::OpenChapter(href, view) => self.open_chapter(&href, view, window, cx),
             Cmd::OpenFile(path) => self.open_file(&path, window, cx),
             Cmd::OpenMetadata => self.open_metadata(MetaView::Form, window, cx),
@@ -1110,6 +1124,8 @@ impl Workspace {
             Cmd::ChatStop => self.chat_stop(cx),
             Cmd::ChatNew => self.chat_new(cx),
             Cmd::SetChatModel(model) => self.set_chat_model(model, cx),
+            Cmd::SetFormat(setting) => self.set_format(setting, cx),
+            Cmd::FormatDocument => self.format_document(cx),
             Cmd::ChatOpen(id) => self.chat_open(id, cx),
             Cmd::ChatDelete(id) => self.chat_delete(id, cx),
             Cmd::Format(format) => self.format(format, window, cx),
@@ -1161,6 +1177,52 @@ impl Workspace {
             Cmd::ShowShortcuts => self.show_shortcuts(),
             Cmd::OpenReader => self.open_reader(cx),
             Cmd::GoToProblem(index) => self.go_to_problem(index, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Saves one formatting option. Open tabs keep their layout until they are formatted again.
+    fn set_format(&mut self, setting: FormatSetting, cx: &mut Context<Self>) {
+        prefs::update(|p| match setting {
+            FormatSetting::Indent(v) => p.fmt_indent = v,
+            FormatSetting::Wrap(v) => p.fmt_wrap = v,
+            FormatSetting::Inline(v) => p.fmt_inline = v,
+        });
+        cx.notify();
+    }
+
+    /// Formats the source of the active tab, when that tab is a source editor: a
+    /// chapter in XHTML source view, a file tab, or the package file in source view.
+    fn format_document(&mut self, cx: &mut Context<Self>) {
+        enum Target {
+            Source(Entity<RawEditor>, Language),
+            Refuse(String),
+        }
+        let Some(i) = self.active else {
+            return;
+        };
+        let target = match &self.tabs[i] {
+            TabKind::Chapter { raw, view: View::Raw, .. } => Target::Source(raw.clone(), Language::Xhtml),
+            TabKind::Chapter { .. } => Target::Refuse("Switch to XHTML Source to format this chapter".into()),
+            TabKind::File { path, raw, .. } => match spine_format::language_of(path) {
+                Some(language) => Target::Source(raw.clone(), language),
+                None => Target::Refuse(format!("No formatter for {}", file_name(path))),
+            },
+            TabKind::Metadata { raw, view: MetaView::Source, .. } => Target::Source(raw.clone(), Language::Xml),
+            TabKind::Metadata { .. } => Target::Refuse("Switch to Source to format the package file".into()),
+            TabKind::Script { .. } => Target::Refuse("Scripts are not formatted".into()),
+        };
+        let (raw, language) = match target {
+            Target::Source(raw, language) => (raw, language),
+            Target::Refuse(message) => return self.warn(message),
+        };
+        let text = raw.read(cx).text().to_string();
+        let formatted = spine_format::format(language, &text, &prefs::current().format_options());
+        if formatted == text {
+            self.message = Some("Already formatted".into());
+        } else {
+            raw.update(cx, |r, cx| r.replace_all(formatted, cx));
+            self.message = Some("Formatted".into());
         }
         cx.notify();
     }
@@ -1460,7 +1522,11 @@ impl Workspace {
         }
         match view {
             View::Raw => {
-                let xml = to_xhtml(pretty.read(cx).document());
+                let xml = spine_format::format(
+                Language::Xhtml,
+                &to_xhtml(pretty.read(cx).document()),
+                &prefs::current().format_options(),
+            );
                 raw.update(cx, |r, cx| r.set_text(xml, cx));
                 *raw_error = None;
                 *current = View::Raw;
@@ -1600,8 +1666,11 @@ impl Workspace {
         if self.inline.is_some() {
             self.blur_inline(window, cx);
         }
-        (self.rail, self.sidebar) = (Rail::Files, true);
-        self.reveal_folder(reveal);
+        // A script rename stays in the Scripts sidebar; every other box shows in the Files tree.
+        if !matches!(kind, InlineKind::RenameScript(_)) {
+            (self.rail, self.sidebar) = (Rail::Files, true);
+            self.reveal_folder(reveal);
+        }
         let input = cx.new(|cx| TextInput::new_compact(cx, "Name"));
         input.update(cx, |i, cx| {
             i.set_text(initial, cx);
@@ -1683,6 +1752,16 @@ impl Workspace {
 
     /// F2: renames the selected folder, or else the file in the active tab.
     fn rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // With the Scripts sidebar showing, F2 renames the script of the active tab.
+        if self.rail == Rail::Scripts {
+            return match self.active.and_then(|i| self.tabs.get(i)) {
+                Some(TabKind::Script { path, .. }) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    self.begin_script_rename(&name, window, cx)
+                }
+                _ => self.warn("Open a script to rename it"),
+            };
+        }
         let node = if let Some(folder) = &self.selected_folder {
             Some(Node::Folder(folder.clone()))
         } else {
@@ -1774,6 +1853,7 @@ impl Workspace {
             InlineKind::NewFile { folder } => self.create_file(folder, name, window, cx),
             InlineKind::NewFolder { parent } => self.create_folder(parent, name, cx),
             InlineKind::Rename(node) => self.rename_node(node.clone(), name, cx),
+            InlineKind::RenameScript(old) => self.rename_script(old, name, cx),
         }
     }
 
@@ -2532,6 +2612,7 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
         1 => vec![
             ("Undo\tCtrl+Z", Cmd::Format(Format::Undo)),
             ("Redo\tCtrl+Y", Cmd::Format(Format::Redo)),
+            ("Format Document\tShift+Alt+F", Cmd::FormatDocument),
         ],
         2 => vec![
             ("Toggle Sidebar", Cmd::ToggleSidebar),
@@ -2587,6 +2668,7 @@ const SHORTCUTS: &[&str] = &[
     "Ctrl+B / Ctrl+I / Ctrl+U  Bold / italic / underline",
     "Ctrl+K  Add, edit or remove a link",
     "Tab / Shift+Tab  Next / previous table cell",
+    "Shift+Alt+F  Format the open source (XHTML, CSS, Markdown, YAML and others)",
     "Ctrl+J  Toggle panel",
     "Ctrl+W  Close tab",
     "Ctrl+Q  Quit",

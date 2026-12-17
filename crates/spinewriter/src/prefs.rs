@@ -86,6 +86,69 @@ impl ChatModel {
     }
 }
 
+/// The indentation the source formatter uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FormatIndent {
+    #[default]
+    Spaces2,
+    Spaces4,
+    Spaces8,
+    Tab,
+}
+
+impl FormatIndent {
+    pub fn indent(self) -> spine_format::Indent {
+        match self {
+            FormatIndent::Spaces2 => spine_format::Indent::Spaces(2),
+            FormatIndent::Spaces4 => spine_format::Indent::Spaces(4),
+            FormatIndent::Spaces8 => spine_format::Indent::Spaces(8),
+            FormatIndent::Tab => spine_format::Indent::Tab,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            FormatIndent::Spaces2 => "2",
+            FormatIndent::Spaces4 => "4",
+            FormatIndent::Spaces8 => "8",
+            FormatIndent::Tab => "tab",
+        }
+    }
+}
+
+/// Whether inline elements such as links share the line of their text, or each
+/// gets a line of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FormatInline {
+    #[default]
+    Flow,
+    OwnLine,
+}
+
+impl FormatInline {
+    pub fn inline(self) -> spine_format::Inline {
+        match self {
+            FormatInline::Flow => spine_format::Inline::Flow,
+            FormatInline::OwnLine => spine_format::Inline::OwnLine,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            FormatInline::Flow => "flow",
+            FormatInline::OwnLine => "own",
+        }
+    }
+}
+
+/// One choice from the formatting options on the Editor settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatSetting {
+    Indent(FormatIndent),
+    Wrap(Option<usize>),
+    Inline(FormatInline),
+}
+
 /// All the reader's settings. The default is the look the reader has always had.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prefs {
@@ -96,9 +159,24 @@ pub struct Prefs {
     pub mcp: bool,
     /// The model the chat uses.
     pub chat_model: ChatModel,
+    /// How the source formatter indents.
+    pub fmt_indent: FormatIndent,
+    /// The column the formatter wraps text at, or `None` to leave lines unwrapped.
+    pub fmt_wrap: Option<usize>,
+    /// Whether inline elements get lines of their own.
+    pub fmt_inline: FormatInline,
 }
 
 impl Prefs {
+    /// The formatter's options for these settings.
+    pub fn format_options(&self) -> spine_format::Options {
+        spine_format::Options {
+            indent: self.fmt_indent.indent(),
+            wrap: self.fmt_wrap,
+            inline: self.fmt_inline.inline(),
+        }
+    }
+
     /// The file text: one `key=value` line per setting.
     pub fn to_text(&self) -> String {
         let theme = match self.theme {
@@ -117,7 +195,13 @@ impl Prefs {
         };
         let mcp = if self.mcp { "on" } else { "off" };
         let chat_model = self.chat_model.key();
-        format!("theme={theme}\ntext={text}\nwidth={width}\nmcp={mcp}\nchat_model={chat_model}\n")
+        let wrap = self.fmt_wrap.map_or("off".to_string(), |w| w.to_string());
+        let fmt_indent = self.fmt_indent.key();
+        let fmt_inline = self.fmt_inline.key();
+        format!(
+            "theme={theme}\ntext={text}\nwidth={width}\nmcp={mcp}\nchat_model={chat_model}\n\
+             fmt_indent={fmt_indent}\nfmt_wrap={wrap}\nfmt_inline={fmt_inline}\n"
+        )
     }
 
     /// Reads the file text. Blank lines and `#` comments are skipped, unknown keys
@@ -147,6 +231,20 @@ impl Prefs {
                 ("chat_model", "sonnet") => prefs.chat_model = ChatModel::Sonnet,
                 ("chat_model", "opus") => prefs.chat_model = ChatModel::Opus,
                 ("chat_model", "haiku") => prefs.chat_model = ChatModel::Haiku,
+                ("fmt_indent", "2") => prefs.fmt_indent = FormatIndent::Spaces2,
+                ("fmt_indent", "4") => prefs.fmt_indent = FormatIndent::Spaces4,
+                ("fmt_indent", "8") => prefs.fmt_indent = FormatIndent::Spaces8,
+                ("fmt_indent", "tab") => prefs.fmt_indent = FormatIndent::Tab,
+                ("fmt_wrap", "off") => prefs.fmt_wrap = None,
+                ("fmt_wrap", value) => {
+                    if let Ok(width) = value.parse::<usize>() {
+                        if (20..=400).contains(&width) {
+                            prefs.fmt_wrap = Some(width);
+                        }
+                    }
+                }
+                ("fmt_inline", "flow") => prefs.fmt_inline = FormatInline::Flow,
+                ("fmt_inline", "own") => prefs.fmt_inline = FormatInline::OwnLine,
                 _ => {}
             }
         }
@@ -237,6 +335,9 @@ mod tests {
             width: Width::Wide,
             mcp: true,
             chat_model: ChatModel::Opus,
+            fmt_indent: FormatIndent::Tab,
+            fmt_wrap: Some(100),
+            fmt_inline: FormatInline::OwnLine,
         };
         assert_eq!(Prefs::from_text(&prefs.to_text()), prefs);
         assert_eq!(Prefs::from_text(&Prefs::default().to_text()), Prefs::default());
@@ -250,6 +351,17 @@ mod tests {
         assert_eq!(prefs.theme, Theme::Dark);
         assert_eq!(prefs.text, TextSize::Large);
         assert_eq!(prefs.width, Width::Normal);
+    }
+
+    #[test]
+    fn formatter_settings_have_defaults_and_bad_values_are_ignored() {
+        let prefs = Prefs::from_text("fmt_indent=3\nfmt_wrap=5\nfmt_inline=maybe\n");
+        assert_eq!(prefs.fmt_indent, FormatIndent::Spaces2);
+        assert_eq!(prefs.fmt_wrap, None);
+        assert_eq!(prefs.fmt_inline, FormatInline::Flow);
+        let wrapped = Prefs::from_text("fmt_wrap=80\n");
+        assert_eq!(wrapped.fmt_wrap, Some(80));
+        assert_eq!(wrapped.format_options().wrap, Some(80));
     }
 
     #[test]

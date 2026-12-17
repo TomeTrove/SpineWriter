@@ -10,12 +10,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, KeyDownEvent, Task, Window};
+use gpui::{
+    div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
+    Task, Window,
+};
 use serde_json::json;
 use spine_doc::to_xhtml;
 use spine_script::{Change, Event, Reply, Request, ScriptError};
 
-use super::{Cmd, PanelTab, TabKind, Workspace};
+use super::{Cmd, InlineKind, PanelTab, Rail, TabKind, Workspace};
 use crate::editor::raw::RawEditor;
 use crate::scripts;
 use crate::toast::Level;
@@ -340,6 +343,9 @@ impl Workspace {
         }
         self.log(format!("Created {name}"));
         self.open_script(&name, window, cx);
+        // Show the new script in the Scripts sidebar with its name ready to type over, as a new file in the tree.
+        (self.rail, self.sidebar) = (Rail::Scripts, true);
+        self.begin_script_rename(&name, window, cx);
     }
 
     /// Opens a script file in a source tab, or shows its tab if it is open.
@@ -363,6 +369,40 @@ impl Workspace {
         self.tabs.push(TabKind::Script { path, raw, base: text });
         let i = self.tabs.len() - 1;
         self.activate(i, window, cx);
+    }
+
+    /// Starts the inline rename of a script in the Scripts sidebar. Only the part before
+    /// `.rhai` is selected and typed; the extension stays where it is.
+    pub(super) fn begin_script_rename(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.script.as_ref().is_some_and(|run| run.name == name) {
+            return self.warn("Stop the script before renaming it");
+        }
+        let stem = scripts::stem_of(name).to_string();
+        let select = stem.len();
+        self.begin_inline(InlineKind::RenameScript(name.to_string()), &stem, Some(select), "", window, cx);
+    }
+
+    /// Renames a script file and points its open tab at the new file. Unsaved text in the
+    /// tab stays there; renaming does not save it.
+    pub(super) fn rename_script(&mut self, old: &str, typed: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.script.as_ref().is_some_and(|run| run.name == old) {
+            return Err("Stop the script before renaming it".into());
+        }
+        let dir = scripts::dir().ok_or("There is no settings folder to rename scripts in")?;
+        let new = scripts::rename(&dir, old, typed)?;
+        if new != old {
+            let (from, to) = (dir.join(old), dir.join(&new));
+            for tab in &mut self.tabs {
+                if let TabKind::Script { path, .. } = tab {
+                    if *path == from {
+                        *path = to.clone();
+                    }
+                }
+            }
+            self.log(format!("Renamed {old} to {new}"));
+            cx.notify();
+        }
+        Ok(())
     }
 
     // -- views ---------------------------------------------------------------
@@ -391,9 +431,19 @@ impl Workspace {
             .overflow_y_scroll()
             .py_1();
         for (i, name) in names.iter().enumerate() {
+            // The script being renamed shows its name as a text box, with the extension after it.
+            if let Some(edit) = self
+                .inline
+                .as_ref()
+                .filter(|e| matches!(&e.kind, InlineKind::RenameScript(n) if n == name))
+            {
+                list = list.child(self.inline_row(i, 0, ("{}", 0xcca700), "", &edit.input, Some(scripts::EXTENSION), cx));
+                continue;
+            }
             let is_running = running.as_deref() == Some(name.as_str());
             let selected = open_name.as_deref() == Some(name.as_str());
             let open = Cmd::OpenScript(name.clone());
+            let menu_name = name.clone();
             list = list.child(
                 div()
                     .id(("script-name", i))
@@ -420,7 +470,19 @@ impl Workspace {
                     .child(div().child(name.clone()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.run(open.clone(), window, cx)
-                    })),
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            // The row handles the click; the empty space below must not reopen a menu.
+                            cx.stop_propagation();
+                            let items = vec![
+                                (SharedString::from("Open"), Cmd::OpenScript(menu_name.clone())),
+                                (SharedString::from("Rename\u{2026}"), Cmd::RenameScript(menu_name.clone())),
+                            ];
+                            this.open_menu(ev.position, items, cx);
+                        }),
+                    ),
             );
         }
         if names.is_empty() {

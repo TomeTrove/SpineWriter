@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 spine-doc.workspace = true
+spine-format.workspace = true
 spine-epub.workspace = true
 spine-script.workspace = true
 async-channel = "2"

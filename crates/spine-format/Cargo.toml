@@ -1,0 +1,6 @@
+[package]
+name = "spine-format"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -13,7 +13,7 @@ settings folder:
 - macOS: `~/Library/Application Support/SpineWriter/scripts`
 - Linux: `$XDG_CONFIG_HOME/spinewriter/scripts` (or `~/.config/spinewriter/scripts`)
 
-The Scripts panel in the activity bar lists them. **New script** writes a
+The Scripts panel in the activity bar lists them. Right-click a script (or press F2 with its tab open) to rename it in place. Only the name changes; the `.rhai` extension stays. **New script** writes a
 template and opens it in a source tab. Clicking a script's name opens it, and
 Ctrl+S saves the script file (not the book). While a script tab is open, the
 play icon at the top right of the editor runs the script; it becomes a stop

@@ -16,7 +16,7 @@ use crate::chat::transcript::{Item, ToolStatus};
 use crate::contributors;
 use crate::editor::input::TextInput;
 use crate::explorer::{self, Icon, Node, Row};
-use crate::prefs::{self, ChatModel};
+use crate::prefs::{self, ChatModel, FormatIndent, FormatInline, FormatSetting};
 use crate::toast::Level;
 use crate::workspace::InlineKind;
 use crate::workspace::{Drag, RAIL_W, STATUS_H};
@@ -56,7 +56,7 @@ fn chat_empty_state() -> impl IntoElement {
         .pt_8()
         .text_color(rgb(theme::MUTED))
         .child(div().text_size(px(16.0)).text_color(rgb(theme::TEXT)).child("Ask Claude about your book"))
-        .child("Try \"List the chapters\", \"Check the spelling in chapter 1\", or \"Add a short introduction at the start of the book.\"")
+        .child("Try \"List the chapters\", \"Check the spelling in chapter 1\", or \"Does [plot point] contradict anything i've already written?\"")
 }
 
 /// One item of the transcript: a message, a tool call, an error or a notice.
@@ -192,6 +192,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::RenameKey, window, cx| {
                 this.run(Cmd::RenameSelected, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::FormatDocumentKey, window, cx| {
+                this.run(Cmd::FormatDocument, window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::CloseTabKey, window, cx| {
                 if let Some(i) = this.active {
@@ -856,6 +859,7 @@ impl Workspace {
         let body = match category {
             SettingsCategory::About => self.about_body(cx).into_any_element(),
             SettingsCategory::Integrations => self.integrations_body(cx).into_any_element(),
+            SettingsCategory::Editor => self.editor_body(cx).into_any_element(),
             _ => div()
                 .pt_4()
                 .text_color(rgb(theme::MUTED))
@@ -1155,6 +1159,96 @@ impl Workspace {
         ))
     }
 
+    /// The Editor page: how the source formatter indents, wraps and places inline elements.
+    fn editor_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = prefs::current();
+        let indent = Self::choice_row(
+            cx,
+            "Indent",
+            "fmt-indent",
+            vec![
+                ("2 spaces", FormatSetting::Indent(FormatIndent::Spaces2), p.fmt_indent == FormatIndent::Spaces2),
+                ("4 spaces", FormatSetting::Indent(FormatIndent::Spaces4), p.fmt_indent == FormatIndent::Spaces4),
+                ("8 spaces", FormatSetting::Indent(FormatIndent::Spaces8), p.fmt_indent == FormatIndent::Spaces8),
+                ("Tab", FormatSetting::Indent(FormatIndent::Tab), p.fmt_indent == FormatIndent::Tab),
+            ],
+        );
+        let wrap = Self::choice_row(
+            cx,
+            "Wrap lines at",
+            "fmt-wrap",
+            vec![
+                ("Off", FormatSetting::Wrap(None), p.fmt_wrap.is_none()),
+                ("80", FormatSetting::Wrap(Some(80)), p.fmt_wrap == Some(80)),
+                ("100", FormatSetting::Wrap(Some(100)), p.fmt_wrap == Some(100)),
+                ("120", FormatSetting::Wrap(Some(120)), p.fmt_wrap == Some(120)),
+            ],
+        );
+        let inline = Self::choice_row(
+            cx,
+            "Inline elements",
+            "fmt-inline",
+            vec![
+                ("Flow", FormatSetting::Inline(FormatInline::Flow), p.fmt_inline == FormatInline::Flow),
+                ("Own line", FormatSetting::Inline(FormatInline::OwnLine), p.fmt_inline == FormatInline::OwnLine),
+            ],
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_4()
+            .child(div().text_size(px(15.0)).child("Source formatting"))
+            .child(
+                div().text_color(rgb(theme::MUTED)).child(
+                    "Used when a chapter is shown as XHTML source, and by Format Document (Edit menu, Shift+Alt+F).",
+                ),
+            )
+            .child(indent)
+            .child(wrap)
+            .child(inline)
+            .child(
+                div().pt_2().text_color(rgb(theme::MUTED)).child(
+                    "Wrapping applies to XHTML and HTML text. Inline elements on their own line keep their own spacing, so no words are joined or split.",
+                ),
+            )
+    }
+
+    /// A label and a row of choices. The chosen one is highlighted, and a click saves it.
+    fn choice_row(
+        cx: &mut Context<Self>,
+        label: &'static str,
+        prefix: &'static str,
+        choices: Vec<(&'static str, FormatSetting, bool)>,
+    ) -> impl IntoElement {
+        let mut buttons = div().flex().flex_row().gap_1();
+        for (i, (text, setting, selected)) in choices.into_iter().enumerate() {
+            buttons = buttons.child(
+                div()
+                    .id((prefix, i))
+                    .h(px(24.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(if selected { theme::SELECTED } else { theme::BAR }))
+                    .hover(|s| s.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::SetFormat(setting), window, cx)
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(div().w(px(130.0)).text_color(rgb(theme::MUTED)).child(label))
+            .child(buttons)
+    }
+
     /// The About page: what the program is, its version, where it lives and its license.
     fn about_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let link = 0x3794ff;
@@ -1339,7 +1433,7 @@ impl Workspace {
             if !folder_listed(folder) {
                 // The folder has no row yet, so the new row goes first.
                 let icon = if is_folder { Icon::Folder } else { Icon::Other };
-                list = list.child(self.inline_row(usize::MAX, 1, icon, "", &edit.input, cx));
+                list = list.child(self.inline_row(usize::MAX, 1, icon_badge(icon), "", &edit.input, None, cx));
             }
         }
         for (i, row) in rows.iter().enumerate() {
@@ -1360,13 +1454,13 @@ impl Workspace {
             };
             let renamed = edit.filter(|e| matches!(&e.kind, InlineKind::Rename(node) if *node == row.node));
             match renamed {
-                Some(edit) => list = list.child(self.inline_row(i, row.depth, row.icon, caret, &edit.input, cx)),
+                Some(edit) => list = list.child(self.inline_row(i, row.depth, icon_badge(row.icon), caret, &edit.input, None, cx)),
                 None => list = list.child(self.tree_row(i, row, selected, cx)),
             }
             if let (Some(edit), Some((folder, is_folder))) = (edit, new_in) {
                 if matches!(&row.node, Node::Folder(p) if p == folder) {
                     let icon = if is_folder { Icon::Folder } else { Icon::Other };
-                    list = list.child(self.inline_row(i, row.depth + 1, icon, "", &edit.input, cx));
+                    list = list.child(self.inline_row(i, row.depth + 1, icon_badge(icon), "", &edit.input, None, cx));
                 }
             }
         }
@@ -1414,16 +1508,17 @@ impl Workspace {
 
     /// The text box that stands in a tree row while a name is typed. Enter applies the
     /// name, Escape drops it, and a click elsewhere applies it (or drops it when empty).
-    fn inline_row(
+    pub(crate) fn inline_row(
         &self,
         key: usize,
         depth: usize,
-        icon: Icon,
+        badge: (&'static str, u32),
         caret: &'static str,
         input: &Entity<TextInput>,
+        suffix: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (badge, badge_color) = icon_badge(icon);
+        let (badge, badge_color) = badge;
         let indent = 6.0 + 12.0 * depth as f32;
         div()
             .id(("inline", key))
@@ -1435,15 +1530,17 @@ impl Workspace {
             .pl(px(indent))
             .pr_2()
             .bg(rgb(theme::SELECTED))
-            .child(div().w(px(14.0)).text_size(px(10.0)).child(caret))
             .child(
                 div()
                     .w(px(16.0))
+                    .flex()
+                    .justify_center()
                     .text_size(px(10.0))
                     .text_color(rgb(badge_color))
-                    .child(badge),
+                    .child(if caret.is_empty() { badge } else { caret }),
             )
             .child(div().flex_1().min_w_0().child(input.clone()))
+            .children(suffix.map(|s| div().flex_none().text_color(rgb(theme::MUTED)).child(s)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
                 "enter" => this.commit_inline(window, cx),
                 "escape" => this.cancel_inline(window, cx),
@@ -1485,13 +1582,14 @@ impl Workspace {
             .hover(|s| s.bg(rgb(theme::HOVER)))
             .cursor_pointer()
             .text_color(rgb(color))
-            .child(div().w(px(14.0)).text_size(px(10.0)).child(caret))
             .child(
                 div()
                     .w(px(16.0))
+                    .flex()
+                    .justify_center()
                     .text_size(px(10.0))
                     .text_color(rgb(badge_color))
-                    .child(badge),
+                    .child(if caret.is_empty() { badge } else { caret }),
             )
             .child(div().child(row.label.clone()))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

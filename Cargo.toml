@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spine-doc", "crates/spine-epub", "crates/spine-script", "crates/spinewriter", "crates/spinewriter-mcp"]
+members = ["crates/spine-doc", "crates/spine-epub", "crates/spine-format", "crates/spine-script", "crates/spinewriter", "crates/spinewriter-mcp"]
 
 [workspace.package]
 edition = "2021"
@@ -11,6 +11,7 @@ repository = "https://github.com/TomeTrove/SpineWriter"
 [workspace.dependencies]
 spine-doc = { path = "crates/spine-doc" }
 spine-epub = { path = "crates/spine-epub" }
+spine-format = { path = "crates/spine-format" }
 spine-script = { path = "crates/spine-script" }
 
 # xattr 0.2.3 (pulled in on Linux by gpui -> gpui_http_client -> zed-async-tar)
