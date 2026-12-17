@@ -2,23 +2,27 @@
 //! chapter toolbar, the bottom panel, the status bar, and the overlays.
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, Context,
+    anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, Context, Entity,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Window,
     WindowControlArea,
 };
 use spine_doc::{BlockKind, Mark};
 
 use crate::contributors;
+use crate::editor::input::TextInput;
 use crate::explorer::{self, Icon, Node, Row};
 use crate::toast::Level;
+use crate::workspace::InlineKind;
 use crate::ui::{self, theme};
 use crate::workspace::{
-    file_name, Choice, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, PanelTab, Problem, Rail,
+    file_name, Choice, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, MetaView, PanelTab, Problem, Rail,
     REPOSITORY, SettingsCategory, TabKind, View, Workspace,
 };
 
 /// Height of the custom titlebar that holds the menu bar.
-const TITLE_H: f32 = 32.0;
+pub(crate) const TITLE_H: f32 = 32.0;
+/// The hover colour of the close button, shared with the reader's title bar.
+pub(crate) const CLOSE_HOVER: u32 = 0xe81123;
 /// Height of the status bar at the bottom of the window.
 const STATUS_H: f32 = 22.0;
 
@@ -65,8 +69,13 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::workspace::SaveBookAs, window, cx| {
                 this.run(Cmd::SaveAs, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &crate::workspace::CloseMenu, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::workspace::CloseMenu, window, cx| {
+                // Escape also cancels a name being typed in the tree. The key reaches this
+                // binding before the text box's own key listener, so it is handled here.
                 this.menu_bar = None;
+                if this.inline.is_some() {
+                    this.cancel_inline(window, cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::ValidateBook, window, cx| {
@@ -74,6 +83,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::TogglePanelKey, window, cx| {
                 this.run(Cmd::TogglePanel, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::RenameKey, window, cx| {
+                this.run(Cmd::RenameSelected, window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::CloseTabKey, window, cx| {
                 if let Some(i) = this.active {
@@ -218,6 +230,10 @@ impl Render for Workspace {
             ));
         }
 
+        if self.script_running() && self.confirm.is_none() && !self.confirm_focus.is_focused(window) {
+            // While a script runs, the keyboard stays on its cover so typing reaches no chapter.
+            window.focus(&self.confirm_focus);
+        }
         if self.confirm.is_some() {
             // Keep the keyboard on the dialog: an editor can take focus back after the
             // command that opened it, and Enter and Escape would then miss the dialog.
@@ -439,14 +455,14 @@ impl Workspace {
                     "SpineWriter".to_string()
                 }),
         )
-        .child(caption_button("cap-min", "\u{E921}", WindowControlArea::Min, false))
+        .child(caption_button("cap-min", "\u{E921}", WindowControlArea::Min, theme::HOVER))
         .child(caption_button(
             "cap-max",
             if maximized { "\u{E923}" } else { "\u{E922}" },
             WindowControlArea::Max,
-            false,
+            theme::HOVER,
         ))
-        .child(caption_button("cap-close", "\u{E8BB}", WindowControlArea::Close, true))
+        .child(caption_button("cap-close", "\u{E8BB}", WindowControlArea::Close, CLOSE_HOVER))
     }
 
     /// The dropdown under menu `index`, drawn above the rest of the window.
@@ -515,6 +531,7 @@ impl Workspace {
     fn sidebar_view(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.rail {
             Rail::Files => self.explorer_view(cx).into_any_element(),
+            Rail::Scripts => self.scripts_view(cx),
             Rail::Settings => self.settings_sidebar(cx),
             panel => self.stub_sidebar(panel),
         }
@@ -647,7 +664,6 @@ impl Workspace {
 
     /// The people who contributed, each with a link to their GitHub profile.
     fn contributors_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let link = 0x3794ff;
         let people = contributors::all();
         let section = div()
             .flex()
@@ -662,59 +678,89 @@ impl Workspace {
                     .child("No contributors listed yet."),
             );
         }
-        let mut list = section;
+        // Cards in rows that wrap: each card is fixed width, so the row fills the pane and
+        // the page scrolls down through the rest.
+        let mut cards = Vec::new();
         for (i, person) in people.into_iter().enumerate() {
             let url = person.url.clone();
             let commits = if person.commits == 1 { "commit" } else { "commits" };
-            list = list.child(
+            // The picture is embedded at release time; without one, a circle with the first letter.
+            let picture = match contributors::avatar(&person.login) {
+                Some(image) => gpui::img(image)
+                    .size(px(40.0))
+                    .rounded_full()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element(),
+                None => div()
+                    .size(px(40.0))
+                    .rounded_full()
+                    .bg(rgb(theme::BUTTON))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(16.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child(person.login.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+                    .into_any_element(),
+            };
+            cards.push(
                 div()
+                    .id(("contributor", i))
+                    .w(px(220.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::BAR))
+                    .hover(|s| s.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .child(div().flex_none().child(picture))
                     .child(
                         div()
-                            .id(("contributor", i))
-                            .text_color(rgb(link))
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .child(person.login.clone())
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url))),
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::TEXT))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(person.login.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(format!("{} {commits}", person.commits)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(theme::MUTED))
-                            .child(format!("{} {commits}", person.commits)),
-                    ),
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url))),
             );
         }
-        list
+        section.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_3()
+                .pt_2()
+                .children(cards),
+        )
     }
 
     /// A sidebar panel that has no content yet.
     fn stub_sidebar(&self, panel: Rail) -> AnyElement {
         let (title, hint) = match panel {
             Rail::Search => ("SEARCH", "Search the book's text will appear here."),
-            Rail::Scripts => ("SCRIPTS", "Scripts that automate the book will appear here."),
             _ => ("SETTINGS", "Settings will appear here."),
         };
-        div()
-            .flex()
-            .flex_col()
-            .w(px(240.0))
-            .min_h_0()
-            .h_full()
-            .bg(rgb(theme::BAR))
-            .border_r_1()
-            .border_color(rgb(theme::BORDER))
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(11.0))
-                    .text_color(rgb(theme::MUTED))
-                    .child(title),
-            )
+        ui::sidebar_frame(title, None)
             .child(
                 div()
                     .px_3()
@@ -728,7 +774,7 @@ impl Workspace {
 
     fn explorer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = if self.has_book {
-            explorer::rows(&self.project, &self.collapsed)
+            explorer::rows(&self.project, &self.collapsed, &self.empty_folders)
         } else {
             Vec::new()
         };
@@ -743,34 +789,67 @@ impl Workspace {
                     .child("No book open"),
             );
         }
+        let edit = self.inline.as_ref();
+        let new_in = match edit.map(|e| &e.kind) {
+            Some(InlineKind::NewFile { folder }) => Some((folder.as_str(), false)),
+            Some(InlineKind::NewFolder { parent }) => Some((parent.as_str(), true)),
+            _ => None,
+        };
+        let folder_listed = |folder: &str| rows.iter().any(|r| matches!(&r.node, Node::Folder(p) if p == folder));
+        if let (Some(edit), Some((folder, is_folder))) = (edit, new_in) {
+            if !folder_listed(folder) {
+                // The folder has no row yet, so the new row goes first.
+                let icon = if is_folder { Icon::Folder } else { Icon::Other };
+                list = list.child(self.inline_row(usize::MAX, 1, icon, "", &edit.input, cx));
+            }
+        }
         for (i, row) in rows.iter().enumerate() {
+            // A selected folder takes the highlight; otherwise the open file does.
             let selected = match (&row.node, active) {
+                (Node::Folder(p), _) => self.selected_folder.as_deref() == Some(p.as_str()),
+                _ if self.selected_folder.is_some() => false,
                 (Node::Chapter(h), Some(TabKind::Chapter { href, .. })) => h == href,
                 (Node::Asset(h), Some(TabKind::File { path, .. })) => format!("OEBPS/{h}") == *path,
                 (Node::Generated(p), Some(TabKind::File { path, .. })) => p == path,
-                (Node::Generated(p), Some(TabKind::Metadata)) => p == "OEBPS/content.opf",
+                (Node::Generated(p), Some(TabKind::Metadata { .. })) => p == "OEBPS/content.opf",
                 _ => false,
             };
-            list = list.child(self.tree_row(i, row, selected, cx));
+            let caret = match (&row.node, row.expanded) {
+                (Node::Folder(_), Some(true)) => "\u{25BE}",
+                (Node::Folder(_), _) => "\u{25B8}",
+                _ => "",
+            };
+            let renamed = edit.filter(|e| matches!(&e.kind, InlineKind::Rename(node) if *node == row.node));
+            match renamed {
+                Some(edit) => list = list.child(self.inline_row(i, row.depth, row.icon, caret, &edit.input, cx)),
+                None => list = list.child(self.tree_row(i, row, selected, cx)),
+            }
+            if let (Some(edit), Some((folder, is_folder))) = (edit, new_in) {
+                if matches!(&row.node, Node::Folder(p) if p == folder) {
+                    let icon = if is_folder { Icon::Folder } else { Icon::Other };
+                    list = list.child(self.inline_row(i, row.depth + 1, icon, "", &edit.input, cx));
+                }
+            }
         }
-        div()
-            .flex()
-            .flex_col()
-            .w(px(240.0))
-            .min_h_0()
-            .h_full()
-            .bg(rgb(theme::BAR))
-            .border_r_1()
-            .border_color(rgb(theme::BORDER))
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(11.0))
-                    .text_color(rgb(theme::MUTED))
-                    .child("EXPLORER"),
-            )
-            .child(
+        // The buttons at the top right of the sidebar, as in VS Code.
+        let tool = |id: &'static str, glyph: &'static str, tip: &'static str, cmd: Cmd| {
+            ui::icon_button(id, glyph, tip, false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.run(cmd.clone(), window, cx)
+            }))
+        };
+        let toolbar = self.has_book.then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(tool("explorer-new-file", "\u{E8A5}", "New file", Cmd::NewFile))
+                .child(tool("explorer-new-folder", "\u{E8F4}", "New folder", Cmd::NewFolder))
+                .child(tool("explorer-refresh", "\u{E72C}", "Refresh", Cmd::RefreshExplorer))
+                .child(tool("explorer-collapse", "\u{E70E}", "Collapse folders", Cmd::CollapseFolders))
+                .into_any_element()
+        });
+        ui::sidebar_frame("EXPLORER", toolbar).child(
                 div()
                     .id("tree")
                     .flex_1()
@@ -794,6 +873,46 @@ impl Workspace {
             )
     }
 
+    /// The text box that stands in a tree row while a name is typed. Enter applies the
+    /// name, Escape drops it, and a click elsewhere applies it (or drops it when empty).
+    fn inline_row(
+        &self,
+        key: usize,
+        depth: usize,
+        icon: Icon,
+        caret: &'static str,
+        input: &Entity<TextInput>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (badge, badge_color) = icon_badge(icon);
+        let indent = 6.0 + 12.0 * depth as f32;
+        div()
+            .id(("inline", key))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h(px(22.0))
+            .pl(px(indent))
+            .pr_2()
+            .bg(rgb(theme::SELECTED))
+            .child(div().w(px(14.0)).text_size(px(10.0)).child(caret))
+            .child(
+                div()
+                    .w(px(16.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(badge_color))
+                    .child(badge),
+            )
+            .child(div().flex_1().min_w_0().child(input.clone()))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "enter" => this.commit_inline(window, cx),
+                "escape" => this.cancel_inline(window, cx),
+                _ => {}
+            }))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.blur_inline(window, cx)))
+    }
+
     fn tree_row(&self, index: usize, row: &Row, selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
         // VS Code style: a caret for folders, a small badge for each file's kind.
         let caret = match (&row.node, row.expanded) {
@@ -811,6 +930,7 @@ impl Workspace {
             Node::Asset(_) => None,
         };
         let color = if click.is_none() { theme::MUTED } else { theme::TEXT };
+        let is_folder = matches!(row.node, Node::Folder(_));
         let menu_node = row.node.clone();
         let indent = 6.0 + 12.0 * row.depth as f32;
         div()
@@ -836,6 +956,10 @@ impl Workspace {
             )
             .child(div().child(row.label.clone()))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                // A file click leaves the folder selection; a folder click sets it (in ToggleFolder).
+                if !is_folder {
+                    this.selected_folder = None;
+                }
                 if let Some(cmd) = &click {
                     this.run(cmd.clone(), window, cx);
                 }
@@ -862,10 +986,15 @@ impl Workspace {
             Some(Node::Folder(path)) => {
                 let expanded = !self.collapsed.contains(path);
                 let mut items = Vec::new();
+                items.push(item("New File\u{2026}", Cmd::NewFileIn(path.clone())));
+                items.push(item("New Folder\u{2026}", Cmd::NewFolderIn(path.clone())));
                 if path == "OEBPS/text" || path.starts_with("OEBPS/text/") {
                     items.push(item("New Chapter", Cmd::NewChapter));
                 }
                 items.push(item("Import Image\u{2026}", Cmd::ImportImage));
+                if path != "OEBPS" {
+                    items.push(item("Rename\u{2026}", Cmd::Rename(Node::Folder(path.clone()))));
+                }
                 items.push(item(
                     if expanded { "Collapse" } else { "Expand" },
                     Cmd::ToggleFolder(path.clone()),
@@ -878,7 +1007,7 @@ impl Workspace {
                 let mut items = vec![
                     item("Open", Cmd::OpenChapter(href.clone(), View::Pretty)),
                     item("Open Source", Cmd::OpenChapter(href.clone(), View::Raw)),
-                    item("Rename\u{2026}", Cmd::RenameChapter(href.clone())),
+                    item("Rename\u{2026}", Cmd::Rename(Node::Chapter(href.clone()))),
                     item("Duplicate", Cmd::DuplicateChapter(href.clone())),
                 ];
                 if index > 0 {
@@ -898,6 +1027,7 @@ impl Workspace {
                 if is_image(href) && self.project.cover.as_deref() != Some(href.as_str()) {
                     items.push(item("Set as Cover", Cmd::SetCover(href.clone())));
                 }
+                items.push(item("Rename\u{2026}", Cmd::Rename(Node::Asset(href.clone()))));
                 items.push(item("Delete", Cmd::DeleteAsset(href.clone())));
                 items
             }
@@ -923,7 +1053,16 @@ impl Workspace {
             .min_h_0()
             .bg(rgb(theme::APP))
             .child(self.tab_strip(cx))
-            .child(self.editor_area(cx));
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.editor_area(cx))
+                    .children(self.script_cover(cx)),
+            );
         if self.panel_visible() {
             col = col.child(self.bottom_panel(cx));
         }
@@ -931,23 +1070,25 @@ impl Workspace {
     }
 
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut strip = div()
+        let mut tabs = div()
             .flex()
             .flex_row()
-            .h(px(34.0))
+            .flex_1()
+            .h_full()
             .min_w_0()
-            .overflow_x_hidden()
-            .bg(rgb(theme::BAR))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .overflow_x_hidden();
         for (i, tab) in self.tabs.iter().enumerate() {
             let label = match tab {
                 TabKind::Chapter { href, .. } => file_name(href).trim_end_matches(".xhtml").to_string(),
                 TabKind::File { path, .. } => file_name(path).to_string(),
-                TabKind::Metadata => "Metadata".to_string(),
+                TabKind::Script { path, .. } => path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                TabKind::Metadata { .. } => "content.opf".to_string(),
             };
             let active = self.active == Some(i);
-            strip = strip.child(
+            tabs = tabs.child(
                 div()
                     .id(("tab", i))
                     .flex()
@@ -984,7 +1125,76 @@ impl Workspace {
                     ),
             );
         }
-        strip
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_2();
+        for action in self.tab_actions(cx) {
+            actions = actions.child(action);
+        }
+        div()
+            .flex()
+            .flex_row()
+            .h(px(34.0))
+            .min_w_0()
+            .bg(rgb(theme::BAR))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(tabs)
+            .child(actions)
+    }
+
+    /// Icon buttons at the right end of the tab bar, for the active tab's kind only.
+    fn tab_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(tab) = self.active.and_then(|i| self.tabs.get(i)) else {
+            return Vec::new();
+        };
+        match tab {
+            TabKind::Chapter { view, .. } => {
+                let (glyph, tip, target) = if *view == View::Pretty {
+                    ("\u{E943}", "Show XHTML source", View::Raw)
+                } else {
+                    ("\u{E7C3}", "Show formatted page", View::Pretty)
+                };
+                vec![ui::icon_button("tab-view", glyph, tip, false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::SetView(target), window, cx)
+                    }))
+                    .into_any_element()]
+            }
+            TabKind::Script { path, .. } => {
+                let (glyph, tip, command, active) = if self.script_running() {
+                    ("\u{E71A}", "Stop script", Cmd::StopScript, true)
+                } else {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    ("\u{E768}", "Run script", Cmd::RunScript(name), false)
+                };
+                vec![ui::icon_button("tab-script-run", glyph, tip, active)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(command.clone(), window, cx)
+                    }))
+                    .into_any_element()]
+            }
+            TabKind::Metadata { view, .. } => {
+                let (glyph, tip, target) = if *view == MetaView::Form {
+                    ("\u{E943}", "Show content.opf source", MetaView::Source)
+                } else {
+                    ("\u{E77B}", "Edit book metadata", MetaView::Form)
+                };
+                vec![ui::icon_button("tab-metadata", glyph, tip, false)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::SetMetaView(target), window, cx)
+                    }))
+                    .into_any_element()]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The editor area with no book open: says what is needed, with the two ways to start.
@@ -1031,7 +1241,49 @@ impl Workspace {
                 .text_color(rgb(theme::MUTED))
                 .child("Open a chapter from the explorer, or Book > Book Metadata for the book's details.")
                 .into_any_element(),
-            Some(TabKind::Metadata) => self.metadata_view(cx).into_any_element(),
+            Some(TabKind::Metadata { view: MetaView::Form, .. }) => self.metadata_view(cx).into_any_element(),
+            Some(TabKind::Metadata { raw, raw_error, .. }) => {
+                let mut col = div().flex().flex_col().flex_1().min_h_0().child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(theme::BAR))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme::MUTED))
+                        .child("OEBPS/content.opf"),
+                );
+                if let Some(err) = raw_error {
+                    col = col.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x5a1d1d))
+                            .text_color(rgb(theme::ERROR))
+                            .child(format!("Cannot show this as the book's details: {err}")),
+                    );
+                }
+                col.child(raw.clone()).into_any_element()
+            }
+            Some(TabKind::Script { path, raw, .. }) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(theme::BAR))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme::MUTED))
+                        .child(path.display().to_string()),
+                )
+                .child(raw.clone())
+                .into_any_element(),
             Some(TabKind::File { path, raw, .. }) => div()
                 .flex()
                 .flex_col()
@@ -1085,18 +1337,6 @@ impl Workspace {
                             .child("XHTML source"),
                     );
                 }
-                toolbar = toolbar.child(div().flex_1()).child(
-                    // Top-right switch between the page and the source.
-                    if *view == View::Pretty {
-                        ui::button("to-raw", "</> Source", false).on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.run(Cmd::SetView(View::Raw), window, cx),
-                        ))
-                    } else {
-                        ui::button("to-pretty", "Pretty", true).on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.run(Cmd::SetView(View::Pretty), window, cx),
-                        ))
-                    },
-                );
 
                 let mut col = div()
                     .flex()
@@ -1126,6 +1366,7 @@ impl Workspace {
     fn metadata_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div()
             .id("metadata")
+            .track_focus(&self.meta_focus)
             .flex()
             .flex_col()
             .flex_1()
@@ -1231,6 +1472,14 @@ impl Workspace {
                 self.panel_tab == PanelTab::Output,
             ))
             .child(div().flex_1())
+            .children(self.script_running().then(|| {
+                ui::icon_button("panel-stop-script", "\u{E71A}", "Stop script", true)
+                    .mr_1()
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::StopScript, window, cx)
+                    }))
+                    .into_any_element()
+            }))
             .child(
                 div()
                     .id("panel-close")
@@ -1247,6 +1496,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.output_scroll)
             .px_3()
             .py_1()
             .font_family("Consolas");
@@ -1310,8 +1560,10 @@ impl Workspace {
             match self.active.and_then(|i| self.tabs.get(i)) {
                 Some(TabKind::Chapter { view: View::Pretty, .. }) => "Pretty",
                 Some(TabKind::Chapter { view: View::Raw, .. }) => "XHTML source",
-                Some(TabKind::Metadata) => "Metadata",
+                Some(TabKind::Metadata { view: MetaView::Form, .. }) => "Metadata",
+                Some(TabKind::Metadata { .. }) => "Source",
                 Some(TabKind::File { .. }) => "Source",
+                Some(TabKind::Script { .. }) => "Script",
                 None => "",
             }
         };
@@ -1339,7 +1591,7 @@ impl Workspace {
 
 /// A window caption button (minimize, maximize/restore, close). The platform
 /// handles the click through its control area, so no click handler is needed.
-fn caption_button(id: &'static str, glyph: &str, area: WindowControlArea, danger: bool) -> impl IntoElement {
+pub(crate) fn caption_button(id: &'static str, glyph: &str, area: WindowControlArea, hover: u32) -> impl IntoElement {
     div()
         .id(id)
         .w(px(46.0))
@@ -1350,7 +1602,7 @@ fn caption_button(id: &'static str, glyph: &str, area: WindowControlArea, danger
         .font_family("Segoe Fluent Icons")
         .text_size(px(10.0))
         .window_control_area(area)
-        .hover(move |s| s.bg(rgb(if danger { 0xe81123 } else { theme::HOVER })))
+        .hover(move |s| s.bg(rgb(hover)))
         .child(glyph.to_string())
 }
 

@@ -6,6 +6,9 @@ edition.workspace = true
 [dependencies]
 spine-doc.workspace = true
 spine-epub.workspace = true
+spine-script.workspace = true
+async-channel = "2"
+regex = "1"
 gpui = "0.2"
 rfd = "0.15"
 unicode-segmentation = "1"

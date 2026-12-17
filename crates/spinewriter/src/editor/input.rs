@@ -62,6 +62,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// A small single-line style for editing inside a tree row.
+    compact: bool,
 }
 
 impl TextInput {
@@ -76,7 +78,22 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            compact: false,
         }
+    }
+
+    /// The same input in the smaller style used inside an explorer row.
+    pub fn new_compact(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+        let mut input = Self::new(cx, placeholder);
+        input.compact = true;
+        input
+    }
+
+    /// Selects the text from the start up to `end` bytes, so typing replaces only that part.
+    pub fn select_prefix(&mut self, end: usize, cx: &mut Context<Self>) {
+        self.selected_range = 0..end.min(self.content.len());
+        self.selection_reversed = false;
+        cx.notify();
     }
 
     /// The current text.
@@ -567,13 +584,13 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .bg(rgb(0x2b2b2b))
             .text_color(white())
-            .line_height(px(24.))
-            .text_size(px(16.))
+            .line_height(px(if self.compact { 18. } else { 24. }))
+            .text_size(px(if self.compact { 13. } else { 16. }))
             .child(
                 div()
-                    .h(px(24. + 8.))
+                    .h(px(if self.compact { 18. } else { 24. + 8. }))
                     .w_full()
-                    .p(px(4.))
+                    .p(px(if self.compact { 0. } else { 4. }))
                     .child(TextElement { input: cx.entity() }),
             )
     }

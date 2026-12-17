@@ -1,0 +1,415 @@
+//! Scripts: running them against the open book, showing their changes as they
+//! happen, editing script files, and the Scripts panel that shows them.
+//!
+//! A script runs on its own thread (see `spine_script::spawn`). Each book call
+//! comes back here, is applied to the project on the window's thread, and is
+//! answered, so the explorer and the open tabs follow the script while it runs.
+//! The book is left dirty; saving it is up to the user.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, KeyDownEvent, Task, Window};
+use spine_doc::to_xhtml;
+use spine_script::{Change, Event, Reply, Request, ScriptError};
+
+use super::{Cmd, PanelTab, TabKind, Workspace};
+use crate::editor::raw::RawEditor;
+use crate::scripts;
+use crate::toast::Level;
+use crate::ui::{self, theme};
+
+/// The script running against the book. Dropping it abandons the run: the script
+/// stops at its next call, because nothing answers it any more.
+pub struct ScriptRun {
+    pub name: String,
+    pub cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+/// The tab title and the href a file tab uses for a book file: `OEBPS/` plus the href.
+fn file_path_of(href: &str) -> String {
+    format!("OEBPS/{href}")
+}
+
+impl Workspace {
+    /// Whether a script is running.
+    pub fn script_running(&self) -> bool {
+        self.script.is_some()
+    }
+
+    /// Runs `name` from the scripts folder against the open book. Script tabs and
+    /// the editors are saved into the book first, so the script starts from what
+    /// the user sees.
+    pub(super) fn run_script(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.script.is_some() {
+            return self.warn("A script is already running");
+        }
+        let Some(dir) = scripts::dir() else {
+            return self.fail("There is no settings folder to find scripts in");
+        };
+        if let Err(err) = self.save_script_tabs(cx) {
+            return self.fail(err);
+        }
+        if let Err(err) = self.sync_all(cx) {
+            return self.fail(err);
+        }
+        let path = dir.join(name);
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(err) => return self.fail(format!("Could not read {}: {err}", path.display())),
+        };
+        self.panel = true;
+        self.panel_tab = PanelTab::Output;
+        self.output_scroll.scroll_to_bottom();
+        self.log(format!("Running {name}"));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = spine_script::spawn(source, cancel.clone());
+        let run_name = name.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                match event {
+                    Event::Call(request, reply) => {
+                        // If the window is gone, `reply` is dropped and the script ends with an error.
+                        if this.update(cx, |ws, cx| ws.script_call(request, reply, cx)).is_err() {
+                            break;
+                        }
+                    }
+                    Event::Finished(result) => {
+                        let _ = this.update(cx, |ws, cx| ws.script_finished(&run_name, result, cx));
+                        break;
+                    }
+                }
+            }
+        });
+        self.script = Some(ScriptRun { name: name.to_string(), cancel, _task: task });
+        self.message = Some(format!("Running {name}").into());
+        cx.notify();
+    }
+
+    /// Asks the running script to stop. It stops at its next step.
+    pub(super) fn stop_script(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = &self.script {
+            run.cancel.store(true, Ordering::Relaxed);
+            self.message = Some(format!("Stopping {}", run.name).into());
+        }
+        cx.notify();
+    }
+
+    /// Drops the running script, if any, without waiting for it.
+    pub(super) fn abandon_script(&mut self) {
+        if let Some(run) = self.script.take() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Handles one call from the running script: applies it to the book, shows
+    /// what changed, and sends the answer back to the script.
+    fn script_call(
+        &mut self,
+        request: Request,
+        reply: async_channel::Sender<Result<Reply, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        match spine_script::apply(&mut self.project, request) {
+            Ok((value, changes)) => {
+                // Only real changes make the book dirty: a search that finds nothing does not.
+                if changes.iter().any(|c| !matches!(c, Change::Log(_))) {
+                    self.dirty = true;
+                }
+                for change in changes {
+                    self.show_change(change, cx);
+                }
+                let _ = reply.try_send(Ok(value));
+            }
+            Err(message) => {
+                let _ = reply.try_send(Err(message));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Brings the open tabs in line with one change the script made.
+    fn show_change(&mut self, change: Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Log(line) => self.log(line),
+            Change::Changed(href) => self.refresh_tabs_for(&href, cx),
+            Change::Removed(href) => self.remove_tabs_for(&href),
+            Change::Renamed { from, to } => self.rename_tabs_for(&from, &to),
+            // The explorer and the metadata view read the book when they draw, so they follow by themselves.
+            Change::Reordered => {}
+            // The form reads the book as it draws; an open source view of content.opf follows here.
+            Change::Meta => self.refresh_meta_tab(cx),
+        }
+    }
+
+    /// Shows a changed chapter or asset in its open tabs. A chapter's editors are
+    /// refreshed without counting as an edit; undo history for that tab is reset.
+    pub(super) fn refresh_tabs_for(&mut self, href: &str, cx: &mut Context<Self>) {
+        let file_path = file_path_of(href);
+        let doc = self.project.chapters.iter().find(|c| c.href == href).map(|c| c.document.clone());
+        let mut chapter_editors = Vec::new();
+        let mut file_tabs = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            match tab {
+                TabKind::Chapter { href: h, pretty, raw, .. } if h == href => {
+                    chapter_editors.push((pretty.clone(), raw.clone()));
+                }
+                TabKind::File { path, .. } if *path == file_path => file_tabs.push(i),
+                _ => {}
+            }
+        }
+        if let Some(doc) = doc {
+            let xhtml = to_xhtml(&doc);
+            for (pretty, raw) in chapter_editors {
+                pretty.update(cx, |e, cx| e.set_document(doc.clone(), cx));
+                raw.update(cx, |r, cx| r.set_text(xhtml.clone(), cx));
+            }
+        }
+        for i in file_tabs {
+            self.refresh_file_tab(i, cx);
+        }
+    }
+
+    /// Closes the tabs of a chapter or asset that the script deleted.
+    fn remove_tabs_for(&mut self, href: &str) {
+        let file_path = file_path_of(href);
+        let mut i = self.tabs.len();
+        while i > 0 {
+            i -= 1;
+            let gone = match &self.tabs[i] {
+                TabKind::Chapter { href: h, .. } => h == href,
+                TabKind::File { path, .. } => *path == file_path,
+                _ => false,
+            };
+            if gone {
+                self.tabs.remove(i);
+                self.active = match self.active {
+                    _ if self.tabs.is_empty() => None,
+                    Some(a) if a > i => Some(a - 1),
+                    Some(a) if a == i => Some(i.min(self.tabs.len() - 1)),
+                    other => other,
+                };
+            }
+        }
+    }
+
+    /// Points open tabs at a chapter or asset the script renamed or moved.
+    pub(super) fn rename_tabs_for(&mut self, from: &str, to: &str) {
+        let from_path = file_path_of(from);
+        for tab in &mut self.tabs {
+            match tab {
+                TabKind::Chapter { href, .. } if href == from => *href = to.to_string(),
+                TabKind::File { path, .. } if *path == from_path => *path = file_path_of(to),
+                _ => {}
+            }
+        }
+    }
+
+    /// The end of a run: a message in the status bar and the Output panel. The
+    /// book stays unsaved whatever the outcome.
+    fn script_finished(&mut self, name: &str, result: Result<(), ScriptError>, cx: &mut Context<Self>) {
+        self.script = None;
+        match result {
+            Ok(()) => {
+                self.log(format!("{name} finished"));
+                self.say(Level::Success, format!("{name} finished. The book has unsaved changes."));
+            }
+            Err(err) if err.message == "Stopped" => {
+                self.log(format!("{name} stopped"));
+                self.warn(format!("{name} stopped. The changes so far are unsaved."));
+            }
+            Err(err) => {
+                self.log(format!("{name}: {err}"));
+                self.fail(format!("{name} failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    // -- script files ------------------------------------------------------
+
+    /// Writes a script tab's text to its file, if the user changed it.
+    pub(super) fn save_script_tab(&mut self, i: usize, cx: &mut Context<Self>) -> Result<(), String> {
+        let TabKind::Script { path, raw, base } = &self.tabs[i] else {
+            return Ok(());
+        };
+        let text = raw.read(cx).text().to_string();
+        if text == *base {
+            return Ok(());
+        }
+        std::fs::write(path, &text).map_err(|err| format!("Could not save {}: {err}", path.display()))?;
+        if let TabKind::Script { base, .. } = &mut self.tabs[i] {
+            *base = text;
+        }
+        Ok(())
+    }
+
+    /// Writes every changed script tab. Runs before a script starts.
+    fn save_script_tabs(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        for i in 0..self.tabs.len() {
+            self.save_script_tab(i, cx)?;
+        }
+        Ok(())
+    }
+
+    /// Ctrl+S in a script tab: saves that script. Returns false when the active tab is not a script.
+    pub(super) fn save_active_script(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.active else {
+            return false;
+        };
+        let Some(TabKind::Script { path, .. }) = self.tabs.get(i) else {
+            return false;
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match self.save_script_tab(i, cx) {
+            Ok(()) => self.say(Level::Success, format!("Saved {name}")),
+            Err(err) => self.fail(err),
+        }
+        cx.notify();
+        true
+    }
+
+    /// Creates a script from the template in the scripts folder, and opens it.
+    pub(super) fn new_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = scripts::dir() else {
+            return self.fail("There is no settings folder to create scripts in");
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            return self.fail(format!("Could not create {}: {err}", dir.display()));
+        }
+        let name = scripts::new_name(&scripts::list(&dir));
+        let path = dir.join(&name);
+        if let Err(err) = std::fs::write(&path, scripts::TEMPLATE) {
+            return self.fail(format!("Could not create {}: {err}", path.display()));
+        }
+        self.log(format!("Created {name}"));
+        self.open_script(&name, window, cx);
+    }
+
+    /// Opens a script file in a source tab, or shows its tab if it is open.
+    pub(super) fn open_script(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = scripts::dir() else {
+            return self.fail("There is no settings folder to find scripts in");
+        };
+        let path: PathBuf = dir.join(name);
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t, TabKind::Script { path: p, .. } if *p == path))
+        {
+            return self.activate(i, window, cx);
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => return self.fail(format!("Could not open {}: {err}", path.display())),
+        };
+        let raw = cx.new(|cx| RawEditor::new(cx, text.clone()));
+        self.tabs.push(TabKind::Script { path, raw, base: text });
+        let i = self.tabs.len() - 1;
+        self.activate(i, window, cx);
+    }
+
+    // -- views ---------------------------------------------------------------
+
+    /// The Scripts panel: the scripts in the folder. Clicking a name opens it; the running one
+    /// is highlighted. Running is done from the tab bar (see `tab_actions`).
+    pub(crate) fn scripts_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dir = scripts::dir();
+        let names = dir.as_deref().map(scripts::list).unwrap_or_default();
+        let running = self.script.as_ref().map(|r| r.name.clone());
+        // The script whose tab is active, so its row can be highlighted.
+        let open_name = match self.active.and_then(|i| self.tabs.get(i)) {
+            Some(TabKind::Script { path, .. }) => path.file_name().map(|n| n.to_string_lossy().to_string()),
+            _ => None,
+        };
+
+        let new_button = ui::icon_button("scripts-new", "\u{E710}", "New script", false)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::NewScript, window, cx)))
+            .into_any_element();
+
+        // Rows look like the explorer's: one 22px line per file, with the file name.
+        let mut list = div()
+            .id("scripts-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_1();
+        for (i, name) in names.iter().enumerate() {
+            let is_running = running.as_deref() == Some(name.as_str());
+            let selected = open_name.as_deref() == Some(name.as_str());
+            let open = Cmd::OpenScript(name.clone());
+            list = list.child(
+                div()
+                    .id(("script-name", i))
+                    .h(px(22.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(6.0))
+                    .pr_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .bg(rgb(if selected { theme::SELECTED } else { theme::BAR }))
+                    .hover(|s| s.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .text_color(rgb(if is_running { theme::ACCENT } else { theme::TEXT }))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xcca700))
+                            .child("{}"),
+                    )
+                    .child(div().child(name.clone()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(open.clone(), window, cx)
+                    })),
+            );
+        }
+        if names.is_empty() {
+            let hint = match &dir {
+                Some(dir) => format!(
+                    "No scripts yet. Scripts are .rhai files kept in {}. Click + to write one.",
+                    dir.display()
+                ),
+                None => "No settings folder was found to keep scripts in.".to_string(),
+            };
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child(hint),
+            );
+        }
+        ui::sidebar_frame("SCRIPTS", Some(new_button))
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Covers the editors while a script runs, so clicks cannot reach them. It takes
+    /// the keyboard too, so typing goes nowhere; Escape stops the script.
+    pub(crate) fn script_cover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.script.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .occlude()
+                .track_focus(&self.confirm_focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.run(Cmd::StopScript, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+}

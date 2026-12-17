@@ -171,8 +171,17 @@ pub(crate) fn mono_font() -> Font {
     font("Consolas")
 }
 
-/// Shaped text and styled runs for a run list. `bold_all` is for headings.
-pub(crate) fn styled_runs(runs: &[Run], base: &Font, color: Hsla, bold_all: bool, show_breaks: bool) -> (String, Vec<TextRun>) {
+/// Shaped text and styled runs for a run list. `bold_all` is for headings. `link`
+/// and `code_bg` are the colours of links and inline code.
+pub(crate) fn styled_runs(
+    runs: &[Run],
+    base: &Font,
+    color: Hsla,
+    bold_all: bool,
+    show_breaks: bool,
+    link: u32,
+    code_bg: u32,
+) -> (String, Vec<TextRun>) {
     let mut text = String::new();
     let mut out = Vec::new();
     for run in runs {
@@ -188,9 +197,9 @@ pub(crate) fn styled_runs(runs: &[Run], base: &Font, color: Hsla, bold_all: bool
         if m.italic {
             f.style = FontStyle::Italic;
         }
-        let link = m.link.is_some();
-        let c: Hsla = if link { rgb(LINK).into() } else { color };
-        let underline = (m.underline || link).then(|| UnderlineStyle {
+        let is_link = m.link.is_some();
+        let c: Hsla = if is_link { rgb(link).into() } else { color };
+        let underline = (m.underline || is_link).then(|| UnderlineStyle {
             color: Some(c),
             thickness: px(1.0),
             wavy: false,
@@ -199,7 +208,7 @@ pub(crate) fn styled_runs(runs: &[Run], base: &Font, color: Hsla, bold_all: bool
             len: shown.len(),
             font: f,
             color: c,
-            background_color: m.code.then(|| rgb(CODE_BG).into()),
+            background_color: m.code.then(|| rgb(code_bg).into()),
             underline,
             strikethrough: None,
         });
@@ -256,7 +265,7 @@ fn layout_document(window: &mut Window, doc: &Document, width: Pixels) -> (Vec<B
             | Block::Heading { runs, .. }
             | Block::ListItem { runs, .. } => {
                 let bold_all = matches!(block, Block::Heading { .. });
-                let (display, styled) = styled_runs(runs, &base, color, bold_all, true);
+                let (display, styled) = styled_runs(runs, &base, color, bold_all, true, LINK, CODE_BG);
                 let lines = if display.is_empty() {
                     Vec::new()
                 } else {

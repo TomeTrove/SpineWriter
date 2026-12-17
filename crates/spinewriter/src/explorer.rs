@@ -2,7 +2,7 @@
 //! the rows the sidebar shows. Folders come first, as in VS Code; files keep their
 //! order, so chapters stay in reading order inside `OEBPS/text`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use spine_epub::Project;
 
@@ -124,9 +124,39 @@ fn order(entries: &mut [Entry]) {
     }
 }
 
+/// Inserts a folder, and any folders above it, without a file. Existing folders are reused.
+fn insert_dir(children: &mut Vec<Entry>, parent: &str, parts: &[&str]) {
+    let Some((name, rest)) = parts.split_first() else {
+        return;
+    };
+    let path = if parent.is_empty() {
+        (*name).to_string()
+    } else {
+        format!("{parent}/{name}")
+    };
+    let index = match children
+        .iter()
+        .position(|e| matches!(e, Entry::Dir { name: n, .. } if n == name))
+    {
+        Some(i) => i,
+        None => {
+            children.push(Entry::Dir {
+                name: (*name).to_string(),
+                path: path.clone(),
+                children: Vec::new(),
+            });
+            children.len() - 1
+        }
+    };
+    if let Entry::Dir { children, .. } = &mut children[index] {
+        insert_dir(children, &path, rest);
+    }
+}
+
 /// Builds the rows for `project`: the zip as it is exported, laid out as a tree.
-/// Folders listed in `collapsed` (by zip path) show no children.
-pub fn rows(project: &Project, collapsed: &HashSet<String>) -> Vec<Row> {
+/// Folders listed in `collapsed` (by zip path) show no children. `empty_folders` are
+/// folders the user made that hold no file yet; they show up but are not in the zip.
+pub fn rows(project: &Project, collapsed: &HashSet<String>, empty_folders: &BTreeSet<String>) -> Vec<Row> {
     let mut top = Vec::new();
     insert(&mut top, "", &["mimetype"], Node::Generated("mimetype".into()));
     insert(
@@ -147,6 +177,10 @@ pub fn rows(project: &Project, collapsed: &HashSet<String>) -> Vec<Row> {
         let zip = format!("OEBPS/{}", asset.href);
         let parts: Vec<&str> = zip.split('/').collect();
         insert(&mut top, "", &parts, Node::Asset(asset.href.clone()));
+    }
+    for folder in empty_folders {
+        let parts: Vec<&str> = folder.split('/').collect();
+        insert_dir(&mut top, "", &parts);
     }
     order(&mut top);
     let mut out = Vec::new();
@@ -206,7 +240,7 @@ mod tests {
             assets: vec![Asset::new("images/cover.png", vec![])],
             ..Project::default()
         };
-        let rows = rows(&project, &HashSet::new());
+        let rows = rows(&project, &HashSet::new(), &BTreeSet::new());
         assert_eq!(
             labels(&rows),
             [
@@ -237,15 +271,37 @@ mod tests {
             ..Project::default()
         };
         let collapsed: HashSet<String> = ["OEBPS/text".to_string()].into_iter().collect();
-        let rows = rows(&project, &collapsed);
+        let rows = rows(&project, &collapsed, &BTreeSet::new());
         let text = rows.iter().find(|r| r.label == "text").unwrap();
         assert_eq!(text.expanded, Some(false));
         assert!(!labels(&rows).contains(&"a.xhtml"));
     }
 
     #[test]
+    fn empty_folder_shows_once_and_nests_under_its_parents() {
+        let project = Project {
+            chapters: vec![chapter("text/a.xhtml")],
+            ..Project::default()
+        };
+        let empty: BTreeSet<String> = ["OEBPS/text", "OEBPS/drafts/notes"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let rows = rows(&project, &HashSet::new(), &empty);
+        // "text" already exists from the chapter, so it is not listed twice.
+        assert_eq!(rows.iter().filter(|r| r.label == "text").count(), 1);
+        let drafts = rows.iter().find(|r| r.label == "drafts").unwrap();
+        assert_eq!(drafts.node, Node::Folder("OEBPS/drafts".into()));
+        assert_eq!(drafts.depth, 1);
+        let notes = rows.iter().find(|r| r.label == "notes").unwrap();
+        assert_eq!(notes.node, Node::Folder("OEBPS/drafts/notes".into()));
+        assert_eq!(notes.depth, 2);
+        assert_eq!(notes.expanded, Some(true));
+    }
+
+    #[test]
     fn generated_files_are_marked_and_icons_follow_extensions() {
-        let rows = rows(&Project::default(), &HashSet::new());
+        let rows = rows(&Project::default(), &HashSet::new(), &BTreeSet::new());
         let opf = rows.iter().find(|r| r.label == "content.opf").unwrap();
         assert_eq!(opf.node, Node::Generated("OEBPS/content.opf".into()));
         assert_eq!(opf.icon, Icon::Opf);

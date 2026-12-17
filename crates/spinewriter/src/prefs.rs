@@ -1,0 +1,216 @@
+//! The reader's settings: theme, text size and column width. They are kept in a
+//! small text file in the user's config folder, and every reader window shares
+//! one copy of them.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+/// The reading page's colours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// How large the body text is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
+impl TextSize {
+    /// The factor the editor's text sizes and spacing are multiplied by.
+    pub fn scale(self) -> f32 {
+        match self {
+            TextSize::Small => 0.9,
+            TextSize::Normal => 1.0,
+            TextSize::Large => 1.2,
+        }
+    }
+}
+
+/// How wide the reading column is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Width {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+}
+
+impl Width {
+    /// The column width in pixels.
+    pub fn column(self) -> f32 {
+        match self {
+            Width::Narrow => 600.0,
+            Width::Normal => 720.0,
+            Width::Wide => 900.0,
+        }
+    }
+}
+
+/// All the reader's settings. The default is the look the reader has always had.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefs {
+    pub theme: Theme,
+    pub text: TextSize,
+    pub width: Width,
+}
+
+impl Prefs {
+    /// The file text: one `key=value` line per setting.
+    pub fn to_text(&self) -> String {
+        let theme = match self.theme {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+        };
+        let text = match self.text {
+            TextSize::Small => "small",
+            TextSize::Normal => "normal",
+            TextSize::Large => "large",
+        };
+        let width = match self.width {
+            Width::Narrow => "narrow",
+            Width::Normal => "normal",
+            Width::Wide => "wide",
+        };
+        format!("theme={theme}\ntext={text}\nwidth={width}\n")
+    }
+
+    /// Reads the file text. Blank lines and `#` comments are skipped, unknown keys
+    /// and bad values are ignored, and anything missing keeps its default.
+    pub fn from_text(text: &str) -> Prefs {
+        let mut prefs = Prefs::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match (key.trim(), value.trim()) {
+                ("theme", "dark") => prefs.theme = Theme::Dark,
+                ("theme", "light") => prefs.theme = Theme::Light,
+                ("text", "small") => prefs.text = TextSize::Small,
+                ("text", "normal") => prefs.text = TextSize::Normal,
+                ("text", "large") => prefs.text = TextSize::Large,
+                ("width", "narrow") => prefs.width = Width::Narrow,
+                ("width", "normal") => prefs.width = Width::Normal,
+                ("width", "wide") => prefs.width = Width::Wide,
+                _ => {}
+            }
+        }
+        prefs
+    }
+}
+
+const FILE_NAME: &str = "reader.txt";
+
+/// Where the settings file lives. `SPINEWRITER_CONFIG_DIR` overrides the folder,
+/// which is how tests keep away from the real settings.
+pub fn config_file() -> Option<PathBuf> {
+    Some(config_dir()?.join(FILE_NAME))
+}
+
+/// The folder SpineWriter keeps its settings and scripts in. `SPINEWRITER_CONFIG_DIR`
+/// overrides it.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("SPINEWRITER_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(default_config_dir)
+}
+
+#[cfg(windows)]
+fn default_config_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("SpineWriter"))
+}
+
+#[cfg(target_os = "macos")]
+fn default_config_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support/SpineWriter"))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn default_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|dir| dir.join("spinewriter"))
+}
+
+fn load_from_disk() -> Prefs {
+    config_file()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| Prefs::from_text(&text))
+        .unwrap_or_default()
+}
+
+fn store() -> &'static Mutex<Prefs> {
+    static STORE: OnceLock<Mutex<Prefs>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(load_from_disk()))
+}
+
+/// The settings every reader window uses right now.
+pub fn current() -> Prefs {
+    *store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Changes the settings, applies them to every reader window, and saves them.
+/// A save that fails still applies for this run.
+pub fn update(change: impl FnOnce(&mut Prefs)) {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    change(&mut guard);
+    let text = guard.to_text();
+    drop(guard);
+    let _ = save_text(&text);
+}
+
+fn save_text(text: &str) -> io::Result<()> {
+    let Some(path) = config_file() else {
+        return Ok(());
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip_through_the_file_text() {
+        let prefs = Prefs {
+            theme: Theme::Light,
+            text: TextSize::Large,
+            width: Width::Wide,
+        };
+        assert_eq!(Prefs::from_text(&prefs.to_text()), prefs);
+        assert_eq!(Prefs::from_text(&Prefs::default().to_text()), Prefs::default());
+    }
+
+    #[test]
+    fn missing_and_bad_values_fall_back_to_defaults() {
+        assert_eq!(Prefs::from_text(""), Prefs::default());
+        assert_eq!(Prefs::from_text("garbage without equals"), Prefs::default());
+        let prefs = Prefs::from_text("theme=purple\ntext=large\nunknown=1\n");
+        assert_eq!(prefs.theme, Theme::Dark);
+        assert_eq!(prefs.text, TextSize::Large);
+        assert_eq!(prefs.width, Width::Normal);
+    }
+
+    #[test]
+    fn comments_and_spacing_are_allowed() {
+        let prefs = Prefs::from_text("# my settings\n  width = narrow  \n");
+        assert_eq!(prefs.width, Width::Narrow);
+        assert_eq!(prefs.theme, Theme::Dark);
+    }
+}

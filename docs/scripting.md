@@ -1,0 +1,125 @@
+# Scripting SpineWriter books
+
+A script is a short program that changes the open book for you: it can edit
+chapters, create, copy, move or delete files, reorder chapters and change the
+metadata. It runs against the book that is open in the editor.
+
+## Where scripts live
+
+Scripts are plain `.rhai` files in a `scripts` folder inside SpineWriter's
+settings folder:
+
+- Windows: `%APPDATA%\SpineWriter\scripts`
+- macOS: `~/Library/Application Support/SpineWriter/scripts`
+- Linux: `$XDG_CONFIG_HOME/spinewriter/scripts` (or `~/.config/spinewriter/scripts`)
+
+The Scripts panel in the activity bar lists them. **New script** writes a
+template and opens it in a source tab. Clicking a script's name opens it, and
+Ctrl+S saves the script file (not the book). While a script tab is open, the
+play icon at the top right of the editor runs the script; it becomes a stop
+icon while the script runs.
+
+## What a run does
+
+- Before the script starts, every open chapter is copied into the book, and
+  every script tab is saved. The script therefore starts from what you see.
+- The book changes while the script runs. New, moved and deleted files appear in
+  the explorer straight away, and open chapters update as the script edits them.
+- While it runs, the editors are covered. The play icon in the tab bar turns
+  into a **Stop** icon, and the Output panel has one too (Escape also stops it). Stopping ends the script at its next step; the changes
+  made so far stay in the book.
+- When the script ends, the book is **unsaved**. Save it yourself (Ctrl+S) when
+  the result is right, or close it and choose Discard to throw the changes away.
+- Output from `print` appears in the Output panel. An error shows its line number.
+
+Scripts can only touch the open book. They cannot read or write files on disk,
+use the network, or run other programs.
+
+## Paths
+
+Paths are relative to the book's `OEBPS` folder, the same way the explorer shows
+them: `text/chapter-1.xhtml`, `images/cover.png`. A path that ends in `.xhtml` is
+a chapter; anything else is a book file such as an image or stylesheet.
+
+## Files
+
+| Call | What it does |
+| --- | --- |
+| `files()` | Every file, chapters first in reading order, as `#{path, kind}` where kind is `"chapter"` or `"asset"`. |
+| `exists(path)` | `true` if the book has that file. |
+| `read_text(path)` | The file's text. A chapter comes back as its XHTML. |
+| `write_text(path, text)` | Replaces a file's content. A chapter's text must be valid XHTML. |
+| `create(path, text)` | Adds a file. A `.xhtml` path makes a chapter (appended to the reading order). |
+| `copy(from, to)` | Copies a file to a new name. |
+| `move(from, to)` | Renames or moves a file. The cover, stylesheets and contents follow it. |
+| `delete(path)` | Removes a file, and its contents entries and cover or stylesheet references. |
+| `move_chapter(path, position)` | Moves a chapter to a new place in the reading order (0 is first). |
+
+Names must be valid book paths: no spaces, `?`, `#`, `%`, `<`, `>`, quotes or backslashes, and no leading `/`.
+Creating, copying or moving onto an existing name is an error.
+
+Moving a file does not rewrite links to it inside other chapters. Use
+`replace_text` for that.
+
+## Chapter contents
+
+Blocks are numbered from 0 in the order `blocks(path)` lists them.
+
+| Call | What it does |
+| --- | --- |
+| `blocks(path)` | Each block as `#{kind, level, text}`. Kinds: `paragraph`, `heading`, `quote`, `list`, `image`, `rule`, `code`, `group`, `raw`. |
+| `set_block_text(path, n, text)` | Replaces a block's text. Inline bold, italic and links in that block are dropped. |
+| `insert_block(path, n, kind, text)` | Inserts a block. Kinds: `paragraph`, `heading1` to `heading6`, `quote`, `code`. |
+| `delete_block(path, n)` | Removes a block. |
+| `replace_text(path, from, to)` | Replaces every match and returns the count. A match must lie within one piece of formatted text. |
+| `replace_regex(path, pattern, to)` | Like `replace_text` with a regular expression. `to` may use `$1`, `$2`, and so on. |
+
+## Book
+
+| Call | What it does |
+| --- | --- |
+| `meta()` | A map with `title`, `authors`, `language`, `publisher`, `description`, `date`, `rights` and `identifier`. |
+| `set_meta(field, value)` | Sets one field. Authors are separated by semicolons. An empty value clears an optional field. |
+
+## Output and timing
+
+| Call | What it does |
+| --- | --- |
+| `print(text)` | Adds a line to the Output panel. |
+| `sleep(ms)` | Pauses for up to 60 seconds. Useful for watching changes arrive; a Stop interrupts it. |
+
+## Language
+
+The language is [Rhai](https://rhai.rs), which looks like Rust or JavaScript:
+`let`, `if`, `for n in 1..=10 { }`, functions, arrays `[1, 2]`, maps
+`#{key: "value"}`, and strings with `+` for joining. A few things to know:
+
+- `replace()` on a string changes that string in place and returns nothing. Write
+  `text.replace("a", "b"); create(path, text);`, not `create(path, text.replace(...))`.
+- Numbers join to text with `+`: `"chapter-" + n + ".xhtml"`.
+
+## Example
+
+```rhai
+// Number the chapters: chapter 1, chapter 2, and so on, in the heading.
+let n = 0;
+for file in files() {
+    if file.kind == "chapter" {
+        n += 1;
+        set_block_text(file.path, 0, "Chapter " + n);
+        print("Numbered " + file.path);
+        sleep(300);
+    }
+}
+```
+
+A script that writes new chapters:
+
+```rhai
+let intro = read_text("text/chapter-1.xhtml");
+for i in 2..=4 {
+    let copy = intro;
+    copy.replace("Chapter 1", "Chapter " + i);
+    create("text/chapter-" + i + ".xhtml", copy);
+}
+```

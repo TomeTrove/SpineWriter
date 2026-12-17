@@ -3,27 +3,34 @@
 //! The view code lives in `view.rs`. This file owns the project, the open
 //! tabs, and the rules for keeping the editors and the project in step.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::{
     actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyBinding, Pixels, Point, SharedString, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    KeyBinding, Pixels, Point, ScrollHandle, SharedString, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowOptions,
 };
-use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark, Run};
-use spine_epub::{apply_package_file, package_file, Asset, Chapter, Metadata, Project};
+use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark};
+use spine_epub::{apply_package_file, check_href, package_file, Asset, Chapter, Metadata, Project};
+use spine_script::Request;
 
 use crate::editor::input::TextInput;
 use crate::editor::raw::RawEditor;
 use crate::editor::rich::RichEditor;
 use crate::editor::EditorChanged;
 use crate::toast::{Level, ToastQueue};
+use crate::explorer::{self, Node};
+use crate::rename;
+use crate::templates;
+
+mod script;
+pub use script::ScriptRun;
 
 actions!(
     workspace,
-    [NewBook, OpenBook, SaveBook, SaveBookAs, ValidateBook, TogglePanelKey, CloseTabKey, CloseMenu]
+    [NewBook, OpenBook, SaveBook, SaveBookAs, ValidateBook, TogglePanelKey, CloseTabKey, CloseMenu, RenameKey]
 );
 
 /// Binds the workspace shortcuts. Call after the editors' bindings.
@@ -38,8 +45,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseMenu, ctx),
         KeyBinding::new("ctrl-j", TogglePanelKey, ctx),
         KeyBinding::new("ctrl-w", CloseTabKey, ctx),
+        KeyBinding::new("f2", RenameKey, ctx),
     ]);
 }
+
+/// The package file that the `content.opf` tab edits.
+const OPF: &str = "OEBPS/content.opf";
 
 /// Which representation of a chapter is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,12 +226,18 @@ pub enum Cmd {
     OpenChapter(String, View),
     /// Opens a generated package file or a text asset as source, by zip path.
     OpenFile(String),
+    /// Shows content.opf as the book's details (the form).
     OpenMetadata,
+    /// Switches the active content.opf tab between the form and the XML source.
+    SetMetaView(MetaView),
     ActivateTab(usize),
     CloseTab(usize),
     SetView(View),
     NewChapter,
-    RenameChapter(String),
+    /// Renames a chapter, asset or folder in place in the explorer.
+    Rename(Node),
+    /// Renames the selected folder, or the file in the active tab (F2).
+    RenameSelected,
     DuplicateChapter(String),
     MoveChapter(String, isize),
     DeleteChapter(String),
@@ -248,9 +265,54 @@ pub enum Cmd {
     ShowShortcuts,
     /// Opens the Reader window on the book as it is in the editor.
     OpenReader,
+    /// Runs a script from the scripts folder, by file name, against the open book.
+    RunScript(String),
+    /// Stops the running script at its next step.
+    StopScript,
+    /// Creates a script from the template and opens it.
+    NewScript,
+    /// Opens a script file in a source tab.
+    OpenScript(String),
+    /// Starts a blank file row in the selected folder (or `OEBPS/text`).
+    NewFile,
+    /// Starts a blank file row in the given folder, which becomes the selection.
+    NewFileIn(String),
+    /// Starts a blank folder row in the selected folder (or `OEBPS`).
+    NewFolder,
+    /// Starts a blank folder row in the given folder, which becomes the selection.
+    NewFolderIn(String),
+    /// Syncs open editors into the book and refreshes the open tabs from it.
+    RefreshExplorer,
+    /// Collapses every folder in the explorer.
+    CollapseFolders,
 }
 
 impl Cmd {
+    /// Whether the command may run while a script changes the book. Views and
+    /// opening files only read; the rest would change the book under the script.
+    pub fn allowed_while_scripting(&self) -> bool {
+        matches!(
+            self,
+            Cmd::OpenChapter(..)
+                | Cmd::OpenFile(_)
+                | Cmd::OpenMetadata
+                | Cmd::ActivateTab(_)
+                | Cmd::CloseTab(_)
+                | Cmd::SetView(_)
+                | Cmd::ToggleFolder(_)
+                | Cmd::CollapseFolders
+                | Cmd::SelectRail(_)
+                | Cmd::SelectSettingsCategory(_)
+                | Cmd::ToggleSidebar
+                | Cmd::TogglePanel
+                | Cmd::PanelTab(_)
+                | Cmd::StopScript
+                | Cmd::OpenScript(_)
+                | Cmd::ShowShortcuts
+                | Cmd::Quit
+        )
+    }
+
     /// Whether the command runs with no book open. Everything else needs one.
     pub fn needs_book(&self) -> bool {
         !matches!(
@@ -269,9 +331,27 @@ impl Cmd {
 }
 
 pub enum PromptKind {
-    NewChapter,
-    RenameChapter(String),
     EditField(Field),
+}
+
+/// What the explorer's text box is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InlineKind {
+    /// A new file in the folder with this zip path. The file is made from its template
+    /// once it has a name.
+    NewFile { folder: String },
+    /// A new folder inside the folder with this zip path.
+    NewFolder { parent: String },
+    /// Renaming this chapter, asset or folder.
+    Rename(Node),
+}
+
+/// The text box standing in the explorer tree while a name is typed.
+pub struct InlineEdit {
+    pub kind: InlineKind,
+    pub input: Entity<TextInput>,
+    /// Keeps the focus-out listener alive for as long as the box is shown.
+    _blur: Subscription,
 }
 
 /// A single-line dialog that asks for text.
@@ -327,6 +407,15 @@ pub struct Problem {
     pub line: Option<u32>,
 }
 
+/// The two views of the `content.opf` tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MetaView {
+    /// The book's details as a form.
+    Form,
+    /// The package file as XML source.
+    Source,
+}
+
 pub enum TabKind {
     Chapter {
         href: String,
@@ -346,7 +435,23 @@ pub enum TabKind {
         base: String,
         _subs: Vec<Subscription>,
     },
-    Metadata,
+    /// The `content.opf` tab: the book's details as a form, or the package XML as source.
+    Metadata {
+        raw: Entity<RawEditor>,
+        /// The XML as last shown from the model; edits in `raw` are applied only when they differ.
+        base: String,
+        view: MetaView,
+        /// Why the XML could not be applied, when the source view has an error.
+        raw_error: Option<String>,
+        _subs: Vec<Subscription>,
+    },
+    /// A script file, shown as source. Saving it writes the script, not the book.
+    Script {
+        path: PathBuf,
+        raw: Entity<RawEditor>,
+        /// The text as last saved or loaded.
+        base: String,
+    },
 }
 
 pub struct Workspace {
@@ -368,12 +473,22 @@ pub struct Workspace {
     pub panel: bool,
     pub panel_tab: PanelTab,
     pub collapsed: HashSet<String>,
+    /// The folder the user last selected in the explorer, by zip path. New files and
+    /// folders go inside it.
+    pub selected_folder: Option<String>,
+    /// Folders made in this session that hold no file yet, by zip path. An EPUB cannot
+    /// hold an empty folder, so these are not saved.
+    pub empty_folders: BTreeSet<String>,
     pub menu: Option<ContextMenu>,
     /// Index into [`MENUS`] of the open menu-bar dropdown.
     pub menu_bar: Option<usize>,
     pub prompt: Option<Prompt>,
+    /// The text box in the explorer for a name being typed, if one is open.
+    pub inline: Option<InlineEdit>,
     pub problems: Vec<Problem>,
     pub output: Vec<String>,
+    /// Scroll position of the Output panel; it follows new lines while at the bottom.
+    pub output_scroll: ScrollHandle,
     /// A message for the status bar, replaced by the next command.
     pub message: Option<SharedString>,
     /// Toast notices showing over the window.
@@ -386,11 +501,32 @@ pub struct Workspace {
     pub confirm: Option<Pending>,
     /// Takes the keyboard while the dialog is showing, so Enter and Escape reach it.
     pub confirm_focus: FocusHandle,
+    /// Takes the keyboard while the content.opf form is shown, so the shortcuts still work there.
+    pub meta_focus: FocusHandle,
+    /// The script running against the book, if one is.
+    pub script: Option<script::ScriptRun>,
 }
 
 /// The file name of an href, e.g. `chapter-1.xhtml`.
 pub fn file_name(href: &str) -> &str {
     href.rsplit('/').next().unwrap_or(href)
+}
+
+/// A path for the log: the zip path without its `OEBPS/` prefix.
+fn shown_path(path: &str) -> &str {
+    path.strip_prefix("OEBPS/").unwrap_or(path)
+}
+
+/// The zip path of the folder that holds the file or folder `node` names.
+fn parent_zip(node: &Node) -> String {
+    let rel = match node {
+        Node::Folder(zip) | Node::Generated(zip) => zip.strip_prefix("OEBPS/").unwrap_or(zip),
+        Node::Chapter(href) | Node::Asset(href) => href.as_str(),
+    };
+    match folder_of(rel) {
+        "" => "OEBPS".to_string(),
+        dir => format!("OEBPS/{dir}"),
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +591,8 @@ impl Workspace {
         Workspace {
             confirm: None,
             confirm_focus: cx.focus_handle(),
+            meta_focus: cx.focus_handle(),
+            script: None,
             project: Project::default(),
             has_book: false,
             file: None,
@@ -467,11 +605,15 @@ impl Workspace {
             panel: true,
             panel_tab: PanelTab::Problems,
             collapsed: HashSet::new(),
+            selected_folder: None,
+            empty_folders: BTreeSet::new(),
             menu: None,
             menu_bar: None,
             prompt: None,
+            inline: None,
             problems: Vec::new(),
             output: Vec::new(),
+            output_scroll: ScrollHandle::new(),
             message: None,
             toasts: ToastQueue::default(),
             toast_timer: None,
@@ -489,6 +631,8 @@ impl Workspace {
 
     /// Replaces the open book. Clears the tabs and the per-book state.
     fn load_book(&mut self, project: Project, file: Option<PathBuf>) {
+        // A script still running would change the new book; stop it first.
+        self.abandon_script();
         self.project = project;
         self.file = file;
         self.has_book = true;
@@ -496,6 +640,9 @@ impl Workspace {
         self.tabs.clear();
         self.active = None;
         self.collapsed.clear();
+        self.selected_folder = None;
+        self.empty_folders.clear();
+        self.inline = None;
         self.problems.clear();
     }
 
@@ -530,7 +677,16 @@ impl Workspace {
     }
 
     fn log(&mut self, line: impl Into<String>) {
+        // Follow the output only if the user has not scrolled up to read earlier lines.
+        let at_bottom = {
+            let max = self.output_scroll.max_offset().height;
+            let shown = -self.output_scroll.offset().y;
+            shown >= max - px(1.0)
+        };
         self.output.push(line.into());
+        if at_bottom {
+            self.output_scroll.scroll_to_bottom();
+        }
     }
 
     /// Reports something that went wrong: an error toast, the status bar, and a Problems entry.
@@ -625,7 +781,8 @@ impl Workspace {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Reader".into()),
-                        appears_transparent: false,
+                        // The reader draws its own title bar with its menus.
+                        appears_transparent: true,
                         traffic_light_position: None,
                     }),
                     ..Default::default()
@@ -664,10 +821,24 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.script.is_some() && !cmd.allowed_while_scripting() {
+            self.warn("A script is running. Stop it, or wait for it to finish.");
+            cx.notify();
+            return;
+        }
         match cmd {
+            Cmd::RunScript(name) => self.run_script(&name, cx),
+            Cmd::StopScript => self.stop_script(cx),
+            Cmd::NewScript => self.new_script(window, cx),
+            Cmd::OpenScript(name) => self.open_script(&name, window, cx),
             Cmd::OpenChapter(href, view) => self.open_chapter(&href, view, window, cx),
             Cmd::OpenFile(path) => self.open_file(&path, window, cx),
-            Cmd::OpenMetadata => self.open_metadata(cx),
+            Cmd::OpenMetadata => self.open_metadata(MetaView::Form, window, cx),
+            Cmd::SetMetaView(view) => {
+                if let Some(i) = self.active {
+                    self.set_meta_view(i, view, window, cx);
+                }
+            }
             Cmd::ActivateTab(i) => self.activate(i, window, cx),
             Cmd::CloseTab(i) => self.close_tab(i, window, cx),
             Cmd::SetView(view) => {
@@ -675,28 +846,9 @@ impl Workspace {
                     self.set_view(i, view, window, cx);
                 }
             }
-            Cmd::NewChapter => {
-                let name = self.next_chapter_name();
-                self.open_prompt(
-                    PromptKind::NewChapter,
-                    &name,
-                    "New chapter",
-                    "File name, for example chapter-3.xhtml",
-                    window,
-                    cx,
-                );
-            }
-            Cmd::RenameChapter(href) => {
-                let name = file_name(&href).to_string();
-                self.open_prompt(
-                    PromptKind::RenameChapter(href),
-                    &name,
-                    "Rename chapter",
-                    "New file name",
-                    window,
-                    cx,
-                );
-            }
+            Cmd::NewChapter => self.begin_new_chapter(window, cx),
+            Cmd::Rename(node) => self.begin_rename(node, window, cx),
+            Cmd::RenameSelected => self.rename_selected(window, cx),
             Cmd::DuplicateChapter(href) => self.duplicate_chapter(&href, window, cx),
             Cmd::MoveChapter(href, delta) => self.move_chapter(&href, delta, cx),
             Cmd::DeleteChapter(href) => self.delete_chapter(&href, window, cx),
@@ -726,8 +878,25 @@ impl Workspace {
             }
             Cmd::ToggleFolder(path) => {
                 if !self.collapsed.remove(&path) {
-                    self.collapsed.insert(path);
+                    self.collapsed.insert(path.clone());
                 }
+                self.selected_folder = Some(path);
+                cx.notify();
+            }
+            Cmd::NewFile => self.begin_new_file(None, window, cx),
+            Cmd::NewFileIn(folder) => self.begin_new_file(Some(folder), window, cx),
+            Cmd::NewFolder => self.begin_new_folder(None, window, cx),
+            Cmd::NewFolderIn(folder) => self.begin_new_folder(Some(folder), window, cx),
+            Cmd::RefreshExplorer => self.refresh_explorer(cx),
+            Cmd::CollapseFolders => {
+                self.collapsed = explorer::rows(&self.project, &HashSet::new(), &self.empty_folders)
+                    .into_iter()
+                    .filter_map(|row| match row.node {
+                        // OEBPS stays open: it is the book's own folder, and its contents are what matters.
+                        explorer::Node::Folder(path) if path != "OEBPS" => Some(path),
+                        _ => None,
+                    })
+                    .collect();
                 cx.notify();
             }
             Cmd::Format(format) => self.format(format, cx),
@@ -748,13 +917,21 @@ impl Workspace {
                 cx.notify();
             }
             Cmd::PanelTab(tab) => {
+                if tab == PanelTab::Output {
+                    self.output_scroll.scroll_to_bottom();
+                }
                 self.panel_tab = tab;
                 self.panel = true;
                 cx.notify();
             }
             Cmd::NewEpub => self.new_epub(window, cx),
             Cmd::OpenEpub => self.open_epub(window, cx),
-            Cmd::Save => self.save(cx),
+            Cmd::Save => {
+                // Ctrl+S in a script tab saves that script; anywhere else it saves the book.
+                if !self.save_active_script(cx) {
+                    self.save(cx);
+                }
+            }
             Cmd::SaveAs => self.save_as(cx),
             Cmd::Validate => self.validate(cx),
             Cmd::Quit => {
@@ -839,6 +1016,9 @@ impl Workspace {
 
     /// Opens a generated package file or a text asset as source text.
     fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if path == OPF {
+            return self.open_metadata(MetaView::Source, window, cx);
+        }
         if let Some(i) = self
             .tabs
             .iter()
@@ -878,10 +1058,9 @@ impl Workspace {
     /// Brings an unedited file tab up to date with the project. Edited tabs keep the
     /// user's text until they are saved.
     fn refresh_file_tab(&mut self, i: usize, cx: &mut Context<Self>) {
-        let TabKind::File { path, raw, base, .. } = &self.tabs[i] else {
+        let Some((path, raw, base)) = self.file_tab_parts(i) else {
             return;
         };
-        let (path, raw, base) = (path.clone(), raw.clone(), base.clone());
         if raw.read(cx).text() != base.as_str() {
             return;
         }
@@ -892,19 +1071,87 @@ impl Workspace {
             return;
         }
         raw.update(cx, |r, cx| r.set_text(fresh.clone(), cx));
-        if let TabKind::File { base, .. } = &mut self.tabs[i] {
-            *base = fresh;
+        self.set_file_tab_base(i, fresh);
+    }
+
+    /// The path, editor and text last shown for a tab that edits a package file: a
+    /// `File` tab, or the `content.opf` tab.
+    fn file_tab_parts(&self, i: usize) -> Option<(String, Entity<RawEditor>, String)> {
+        match self.tabs.get(i)? {
+            TabKind::File { path, raw, base, .. } => Some((path.clone(), raw.clone(), base.clone())),
+            TabKind::Metadata { raw, base, .. } => Some((OPF.to_string(), raw.clone(), base.clone())),
+            _ => None,
         }
     }
 
-    fn open_metadata(&mut self, cx: &mut Context<Self>) {
-        if let Some(i) = self.tabs.iter().position(|t| matches!(t, TabKind::Metadata)) {
-            self.active = Some(i);
-        } else {
-            self.tabs.push(TabKind::Metadata);
-            self.active = Some(self.tabs.len() - 1);
+    /// Records the text a file tab now shows as the model's text.
+    fn set_file_tab_base(&mut self, i: usize, text: String) {
+        if let Some(TabKind::File { base, .. } | TabKind::Metadata { base, .. }) = self.tabs.get_mut(i) {
+            *base = text;
         }
-        cx.notify();
+    }
+
+    /// Shows `content.opf` as the book's details (`Form`) or as XML source. There is one
+    /// such tab; switching views keeps the form and the XML in step.
+    fn open_metadata(&mut self, view: MetaView, window: &mut Window, cx: &mut Context<Self>) {
+        let i = match self.tabs.iter().position(|t| matches!(t, TabKind::Metadata { .. })) {
+            Some(i) => i,
+            None => {
+                let Some(text) = self.file_text(OPF) else {
+                    return self.fail("content.opf is missing from the book");
+                };
+                let raw = cx.new(|cx| RawEditor::new(cx, text.clone()));
+                let subs = vec![cx.subscribe(&raw, |this: &mut Workspace, _, _: &EditorChanged, cx| {
+                    this.mark_dirty(cx)
+                })];
+                self.tabs.push(TabKind::Metadata {
+                    raw,
+                    base: text,
+                    view: MetaView::Form,
+                    raw_error: None,
+                    _subs: subs,
+                });
+                self.tabs.len() - 1
+            }
+        };
+        self.set_meta_view(i, view, window, cx);
+    }
+
+    /// Switches the `content.opf` tab between its views. Going to the form applies the
+    /// XML first; if it does not parse, the tab stays on the source and says why. Going
+    /// to the source shows the book's current XML.
+    fn set_meta_view(&mut self, i: usize, view: MetaView, window: &mut Window, cx: &mut Context<Self>) {
+        let current = match self.tabs.get(i) {
+            Some(TabKind::Metadata { view, .. }) => *view,
+            _ => return,
+        };
+        if current != view {
+            let result = match view {
+                MetaView::Form => self.sync_file(i, cx),
+                MetaView::Source => {
+                    self.refresh_file_tab(i, cx);
+                    Ok(())
+                }
+            };
+            let error = result.err();
+            if let Some(TabKind::Metadata { view: shown, raw_error, .. }) = self.tabs.get_mut(i) {
+                if error.is_none() {
+                    *shown = view;
+                }
+                *raw_error = error.clone();
+            }
+            if let Some(err) = error {
+                self.fail(err);
+            }
+        }
+        self.activate(i, window, cx);
+    }
+
+    /// Brings the `content.opf` source up to date after the book's details change.
+    fn refresh_meta_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, TabKind::Metadata { .. })) {
+            self.refresh_file_tab(i, cx);
+        }
     }
 
     fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -912,6 +1159,8 @@ impl Workspace {
             return;
         }
         self.active = Some(i);
+        // Showing a file makes it the selection, not the folder above it.
+        self.selected_folder = None;
         if let TabKind::Chapter { pretty, raw, view, .. } = &self.tabs[i] {
             let focus = match view {
                 View::Pretty => pretty.focus_handle(cx),
@@ -919,9 +1168,12 @@ impl Workspace {
             };
             window.focus(&focus);
         }
-        if let TabKind::File { raw, .. } = &self.tabs[i] {
+        if let TabKind::File { raw, .. } | TabKind::Script { raw, .. } | TabKind::Metadata { raw, view: MetaView::Source, .. } = &self.tabs[i] {
             let focus = raw.focus_handle(cx);
             window.focus(&focus);
+        }
+        if let TabKind::Metadata { view: MetaView::Form, .. } = &self.tabs[i] {
+            window.focus(&self.meta_focus);
         }
         self.refresh_file_tab(i, cx);
         cx.notify();
@@ -930,6 +1182,10 @@ impl Workspace {
     fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() {
             return;
+        }
+        // A script tab saves its script when it closes.
+        if let Err(err) = self.save_script_tab(i, cx) {
+            self.fail(err);
         }
         if let Err(err) = self.sync_tab(i, cx) {
             self.fail(format!("Closed with unsaved problems: {err}"));
@@ -988,7 +1244,7 @@ impl Workspace {
 
     /// Copies a chapter tab's content into the project.
     fn sync_tab(&mut self, i: usize, cx: &mut Context<Self>) -> Result<(), String> {
-        if matches!(self.tabs.get(i), Some(TabKind::File { .. })) {
+        if matches!(self.tabs.get(i), Some(TabKind::File { .. } | TabKind::Metadata { .. })) {
             return self.sync_file(i, cx);
         }
         let TabKind::Chapter {
@@ -1013,13 +1269,12 @@ impl Workspace {
         Ok(())
     }
 
-    /// Copies an edited file tab into the project. An unedited tab changes nothing,
-    /// so a stale tab cannot undo a change made elsewhere.
+    /// Copies an edited file tab (a `File` tab, or the `content.opf` tab) into the project.
+    /// An unedited tab changes nothing, so a stale tab cannot undo a change made elsewhere.
     fn sync_file(&mut self, i: usize, cx: &mut Context<Self>) -> Result<(), String> {
-        let TabKind::File { path, raw, base, .. } = &self.tabs[i] else {
+        let Some((path, raw, base)) = self.file_tab_parts(i) else {
             return Ok(());
         };
-        let (path, raw, base) = (path.clone(), raw.clone(), base.clone());
         let text = raw.read(cx).text().to_string();
         if text == base {
             return Ok(());
@@ -1034,9 +1289,7 @@ impl Workspace {
         // Show the text as it now is: generated files are written again from the model.
         let fresh = self.file_text(&path).unwrap_or(text);
         raw.update(cx, |r, cx| r.set_text(fresh.clone(), cx));
-        if let TabKind::File { base, .. } = &mut self.tabs[i] {
-            *base = fresh;
-        }
+        self.set_file_tab_base(i, fresh);
         Ok(())
     }
 
@@ -1089,76 +1342,353 @@ impl Workspace {
         }
     }
 
-    /// Checks that `name` can be a new chapter in `dir`, and returns its href.
-    fn chapter_href(&self, dir: &str, name: &str, current: Option<&str>) -> Result<String, String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("The file name is empty".into());
-        }
-        let name = if name.ends_with(".xhtml") {
-            name.to_string()
-        } else {
-            format!("{name}.xhtml")
-        };
-        let href = join(dir, &name);
-        spine_epub::check_href(&href)?;
-        let taken = self
-            .project
-            .chapters
-            .iter()
-            .any(|c| c.href == href && Some(href.as_str()) != current);
-        let asset_taken = self.project.assets.iter().any(|a| a.href == href);
-        if taken || asset_taken {
-            return Err(format!("{href} already exists"));
-        }
-        Ok(href)
-    }
+    // -- naming in the explorer tree -------------------------------------------
 
-    fn new_chapter(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let href = match self.chapter_href("text", name, None) {
-            Ok(href) => href,
-            Err(err) => return self.fail(err),
-        };
-        let title = file_name(&href).trim_end_matches(".xhtml").to_string();
-        let doc = Document {
-            title: title.clone(),
-            blocks: vec![Block::Heading {
-                    level: 1,
-                    attrs: Vec::new(),
-                runs: vec![Run::plain(title)],
-            }],
-            ..Default::default()
-        };
-        self.project.chapters.push(Chapter {
-            href: href.clone(),
-            linear: true,
-            document: doc,
+    /// Puts a text box in the explorer and focuses it. `reveal` is the folder to open
+    /// so the box shows. `select_end` selects that many bytes of `initial`, so typing
+    /// replaces only the stem of a file name.
+    fn begin_inline(
+        &mut self,
+        kind: InlineKind,
+        initial: &str,
+        select_end: Option<usize>,
+        reveal: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A box already open keeps what was typed in it.
+        if self.inline.is_some() {
+            self.blur_inline(window, cx);
+        }
+        (self.rail, self.sidebar) = (Rail::Files, true);
+        self.reveal_folder(reveal);
+        let input = cx.new(|cx| TextInput::new_compact(cx, "Name"));
+        input.update(cx, |i, cx| {
+            i.set_text(initial, cx);
+            if let Some(end) = select_end {
+                i.select_prefix(end, cx);
+            }
         });
-        self.log(format!("Added {href}"));
-        self.dirty = true;
-        self.open_chapter(&href, View::Pretty, window, cx);
+        let focus = input.focus_handle(cx);
+        window.focus(&focus);
+        // Leaving the box ends the edit: a name is kept, an empty one is dropped.
+        let blur = cx.on_focus_out(&focus, window, |this, _, window, cx| this.blur_inline(window, cx));
+        self.inline = Some(InlineEdit {
+            kind,
+            input,
+            _blur: blur,
+        });
+        cx.notify();
     }
 
-    fn rename_chapter(&mut self, old: &str, name: &str, cx: &mut Context<Self>) {
-        let new = match self.chapter_href(folder_of(old), name, Some(old)) {
-            Ok(href) => href,
-            Err(err) => return self.fail(err),
+    /// Opens `folder` and every folder above it in the explorer.
+    fn reveal_folder(&mut self, folder: &str) {
+        let parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+        for end in 1..=parts.len() {
+            self.collapsed.remove(&parts[..end].join("/"));
+        }
+    }
+
+    /// New file: a blank row in `folder` (which becomes the selection when given), or in
+    /// the selected folder, or in `OEBPS/text` when no folder inside `OEBPS` is selected.
+    fn begin_new_file(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(folder) = folder {
+            self.selected_folder = Some(folder);
+        }
+        let folder = self.target_folder().unwrap_or_else(|| "OEBPS/text".to_string());
+        self.begin_inline(InlineKind::NewFile { folder: folder.clone() }, "", None, &folder, window, cx);
+    }
+
+    /// New chapter: a row in `OEBPS/text` with the next free chapter name, stem selected.
+    fn begin_new_chapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.next_chapter_name();
+        let stem = name.trim_end_matches(".xhtml").len();
+        let folder = "OEBPS/text".to_string();
+        self.begin_inline(
+            InlineKind::NewFile { folder: folder.clone() },
+            &name,
+            Some(stem),
+            &folder,
+            window,
+            cx,
+        );
+    }
+
+    /// New folder: a blank row in `parent` (which becomes the selection when given), or in
+    /// the selected folder, or in `OEBPS`.
+    fn begin_new_folder(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(parent) = parent {
+            self.selected_folder = Some(parent);
+        }
+        let parent = self.target_folder().unwrap_or_else(|| "OEBPS".to_string());
+        self.begin_inline(InlineKind::NewFolder { parent: parent.clone() }, "", None, &parent, window, cx);
+    }
+
+    /// Rename in place: the row's label becomes the text box. A file's extension is not
+    /// selected, so typing replaces only the name.
+    fn begin_rename(&mut self, node: Node, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, select_end) = match &node {
+            Node::Folder(zip) if zip == "OEBPS" => return self.warn("The OEBPS folder cannot be renamed"),
+            Node::Folder(zip) => (file_name(zip).to_string(), None),
+            Node::Chapter(href) | Node::Asset(href) => {
+                let name = file_name(href).to_string();
+                let stem = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+                (name, Some(stem))
+            }
+            Node::Generated(path) => return self.warn(format!("{} cannot be renamed", file_name(path))),
         };
-        if new == old {
+        let reveal = parent_zip(&node);
+        self.begin_inline(InlineKind::Rename(node), &name, select_end, &reveal, window, cx);
+    }
+
+    /// F2: renames the selected folder, or else the file in the active tab.
+    fn rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let node = if let Some(folder) = &self.selected_folder {
+            Some(Node::Folder(folder.clone()))
+        } else {
+            match self.active.and_then(|i| self.tabs.get(i)) {
+                Some(TabKind::Chapter { href, .. }) => Some(Node::Chapter(href.clone())),
+                Some(TabKind::File { path, .. }) if package_file(&self.project, path).is_some() => {
+                    Some(Node::Generated(path.clone()))
+                }
+                Some(TabKind::File { path, .. }) => {
+                    Some(Node::Asset(path.strip_prefix("OEBPS/").unwrap_or(path).to_string()))
+                }
+                _ => None,
+            }
+        };
+        match node {
+            Some(node) => self.begin_rename(node, window, cx),
+            None => self.warn("Select a file or folder to rename"),
+        }
+    }
+
+    /// Enter in the box: names the new file or folder, or applies the rename. An empty
+    /// name cancels. A name that fails keeps the box open so it can be fixed.
+    pub fn commit_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline.take() else {
             return;
-        }
-        if let Some(chapter) = self.project.chapters.iter_mut().find(|c| c.href == old) {
-            chapter.href = new.clone();
-        }
-        for tab in &mut self.tabs {
-            if let TabKind::Chapter { href, .. } = tab {
-                if href == old {
-                    *href = new.clone();
+        };
+        let name = edit.input.read(cx).text().trim().to_string();
+        if !name.is_empty() {
+            match self.apply_inline(&edit.kind, &name, window, cx) {
+                // The box was the focus; hand it back to the open tab so shortcuts keep working.
+                Ok(()) => self.focus_active_tab(window, cx),
+                Err(err) => {
+                    self.inline = Some(edit);
+                    self.fail(err);
                 }
             }
         }
-        self.log(format!("Renamed {old} to {new}"));
+        cx.notify();
+    }
+
+    /// Escape: drops the box and changes nothing. The keyboard goes back to the open tab.
+    pub fn cancel_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline = None;
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the active tab's editor, if there is one.
+    fn focus_active_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active.and_then(|i| self.tabs.get(i)) else {
+            return;
+        };
+        let focus = match tab {
+            TabKind::Chapter { pretty, raw, view, .. } => match view {
+                View::Pretty => pretty.focus_handle(cx),
+                View::Raw => raw.focus_handle(cx),
+            },
+            TabKind::File { raw, .. }
+            | TabKind::Script { raw, .. }
+            | TabKind::Metadata { raw, view: MetaView::Source, .. } => raw.focus_handle(cx),
+            TabKind::Metadata { .. } => self.meta_focus.clone(),
+        };
+        window.focus(&focus);
+    }
+
+    /// The box lost focus, or the mouse went elsewhere: a name is applied and an empty
+    /// one is dropped. A name that fails is reported and the box closes.
+    pub fn blur_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline.take() else {
+            return;
+        };
+        let name = edit.input.read(cx).text().trim().to_string();
+        if !name.is_empty() {
+            if let Err(err) = self.apply_inline(&edit.kind, &name, window, cx) {
+                self.fail(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_inline(
+        &mut self,
+        kind: &InlineKind,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match kind {
+            InlineKind::NewFile { folder } => self.create_file(folder, name, window, cx),
+            InlineKind::NewFolder { parent } => self.create_folder(parent, name, cx),
+            InlineKind::Rename(node) => self.rename_node(node.clone(), name, cx),
+        }
+    }
+
+    /// The selected folder, if it is `OEBPS` or inside it: the place new files go.
+    fn target_folder(&self) -> Option<String> {
+        let selected = self.selected_folder.as_ref()?;
+        (selected == "OEBPS" || selected.starts_with("OEBPS/")).then(|| selected.clone())
+    }
+
+    /// Creates a file from its template in `folder` (a zip path inside `OEBPS`). The name
+    /// may include sub-folders. Chapters open in the editor; text files open as source;
+    /// other files just appear in the explorer. An existing name is refused, not reused.
+    fn create_file(
+        &mut self,
+        folder: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let name = name.trim().trim_matches('/');
+        if name.is_empty() {
+            return Err("The name is empty".into());
+        }
+        let prefix = folder.strip_prefix("OEBPS").unwrap_or("").trim_matches('/');
+        let template = templates::template_for(&join(prefix, name));
+        check_href(&template.name)?;
+        let href = template.name.clone();
+        if self.project.chapters.iter().any(|c| c.href == href) || self.project.assets.iter().any(|a| a.href == href) {
+            return Err(format!("{href} already exists"));
+        }
+        spine_script::apply(&mut self.project, Request::Create(href.clone(), template.text))?;
+        // Show the new file: open the folders above it.
+        self.reveal_folder(&format!("OEBPS/{}", folder_of(&href)));
+        let zip = format!("OEBPS/{href}");
+        self.log(format!("Added {href}"));
         self.dirty = true;
+        match template.kind {
+            templates::Kind::Chapter => self.open_chapter(&href, View::Pretty, window, cx),
+            templates::Kind::Asset if explorer::icon_for(&href).is_text() => self.open_file(&zip, window, cx),
+            templates::Kind::Asset => cx.notify(),
+        }
+        Ok(())
+    }
+
+    /// Makes an empty folder inside `parent` (a zip path inside `OEBPS`) and selects it,
+    /// so New file goes straight into it.
+    fn create_folder(&mut self, parent: &str, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let name = name.trim().trim_matches('/');
+        if name.is_empty() {
+            return Err("The name is empty".into());
+        }
+        let prefix = parent.strip_prefix("OEBPS").unwrap_or("").trim_matches('/');
+        let rel = join(prefix, name);
+        check_href(&rel)?;
+        let zip = format!("OEBPS/{rel}");
+        let under = format!("{rel}/");
+        let exists = self.empty_folders.contains(&zip)
+            || self.project.chapters.iter().any(|c| c.href == rel || c.href.starts_with(&under))
+            || self.project.assets.iter().any(|a| a.href == rel || a.href.starts_with(&under));
+        if exists {
+            return Err(format!("{rel} already exists"));
+        }
+        self.reveal_folder(&zip);
+        self.empty_folders.insert(zip.clone());
+        self.selected_folder = Some(zip);
+        self.log(format!("Created folder {rel}. Empty folders are not saved until they contain a file."));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Renames a chapter, asset or folder, and every reference to it. Names are checked
+    /// before anything changes, so a refused name leaves the book as it was.
+    fn rename_node(&mut self, node: Node, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.sync_all(cx)?;
+        let moves = rename::plan_moves(&self.project, &node, name)?;
+        let name = name.trim();
+        let (old, new) = match &node {
+            Node::Folder(zip) => {
+                let rel = zip.strip_prefix("OEBPS/").unwrap_or(zip);
+                let new_rel = join(folder_of(rel), name);
+                let new_zip = format!("OEBPS/{new_rel}");
+                if &new_zip == zip {
+                    return Ok(());
+                }
+                let under = format!("{new_rel}/");
+                let taken = self.empty_folders.contains(&new_zip)
+                    || self.project.chapters.iter().any(|c| c.href.starts_with(&under))
+                    || self.project.assets.iter().any(|a| a.href.starts_with(&under));
+                if taken {
+                    return Err(format!("{new_rel} already exists"));
+                }
+                (zip.clone(), new_zip)
+            }
+            _ => match moves.first() {
+                Some((from, to)) => (from.clone(), to.clone()),
+                None => return Ok(()),
+            },
+        };
+        let changed = if moves.is_empty() {
+            Vec::new()
+        } else {
+            rename::apply_moves(&mut self.project, &moves)?
+        };
+        for (from, to) in &moves {
+            self.rename_tabs_for(from, to);
+        }
+        for href in &changed {
+            self.refresh_tabs_for(href, cx);
+        }
+        if matches!(node, Node::Folder(_)) {
+            self.remap_folder_state(&old, &new);
+        }
+        // An empty folder is not part of the book until it holds a file, so renaming it changes nothing saved.
+        if !moves.is_empty() {
+            self.dirty = true;
+        }
+        self.log(format!("Renamed {} to {}", shown_path(&old), shown_path(&new)));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Points the folder state (open folders, the selection and empty folders) at a
+    /// folder that was renamed from `old` to `new` (zip paths).
+    fn remap_folder_state(&mut self, old: &str, new: &str) {
+        let renamed = |path: &str| -> Option<String> {
+            if path == old {
+                Some(new.to_string())
+            } else {
+                path.strip_prefix(&format!("{old}/")).map(|rest| format!("{new}/{rest}"))
+            }
+        };
+        self.collapsed = self
+            .collapsed
+            .iter()
+            .map(|p| renamed(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        self.empty_folders = self
+            .empty_folders
+            .iter()
+            .map(|p| renamed(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        if let Some(selected) = self.selected_folder.as_deref().and_then(renamed) {
+            self.selected_folder = Some(selected);
+        }
+    }
+
+    /// Brings the explorer and the open tabs up to date with the book.
+    fn refresh_explorer(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.sync_all(cx) {
+            return self.fail(err);
+        }
+        for i in 0..self.tabs.len() {
+            self.refresh_file_tab(i, cx);
+        }
+        self.say(Level::Success, "Explorer refreshed");
         cx.notify();
     }
 
@@ -1289,11 +1819,12 @@ impl Workspace {
         };
         let text = prompt.input.read(cx).text().trim().to_string();
         match prompt.kind {
-            PromptKind::NewChapter => self.new_chapter(&text, window, cx),
-            PromptKind::RenameChapter(old) => self.rename_chapter(&old, &text, cx),
             PromptKind::EditField(field) => {
                 field.set(&mut self.project.metadata, &text);
                 self.dirty = true;
+                self.refresh_meta_tab(cx);
+                // The dialog took the keyboard; give it back so the shortcuts work again.
+                self.focus_active_tab(window, cx);
             }
         }
         cx.notify();
@@ -1361,6 +1892,9 @@ impl Workspace {
 
     /// Saves to the open `.epub`, or asks for a file when the book is untitled.
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.script.is_some() {
+            return self.warn("Wait for the script to finish before saving");
+        }
         match self.file.clone() {
             Some(path) => self.write_to(path, cx),
             None => self.save_as(cx),
@@ -1370,6 +1904,9 @@ impl Workspace {
     /// Saves to a file the user picks. The open file is not changed unless the
     /// save succeeds, and the dialog asks before replacing an existing file.
     fn save_as(&mut self, cx: &mut Context<Self>) {
+        if self.script.is_some() {
+            return self.warn("Wait for the script to finish before saving");
+        }
         let mut dialog = rfd::FileDialog::new().add_filter("EPUB", &["epub"]);
         match &self.file {
             Some(file) => {
@@ -1673,6 +2210,7 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
 }
 
 const SHORTCUTS: &[&str] = &[
+    "F2  Rename the selected file or folder",
     "Ctrl+N  New EPUB",
     "Ctrl+O  Open EPUB",
     "Ctrl+S  Save",

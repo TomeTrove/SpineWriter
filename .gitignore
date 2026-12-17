@@ -1,1 +1,4 @@
 /target
+
+# Profile pictures written at release time by scripts/contributors.sh
+/crates/spinewriter/avatars/

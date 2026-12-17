@@ -2,25 +2,27 @@
 //!
 //! Two sources: a live reader that follows the book open in the editor (including
 //! edits not yet saved), and a standalone reader started with `--reader`, which
-//! opens a file on its own.
+//! opens a file on its own. The window draws its own title bar with File, View and
+//! Help menus, and a Preferences dialog sets the theme, text size and column width.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    div, point, prelude::*, px, rgb, App, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    Font, Hsla, Image, ImageFormat, KeyDownEvent, Render, ScrollHandle, SharedString, StyledText,
-    Subscription, Window,
+    deferred, div, point, prelude::*, px, rgb, rgba, AnyElement, App, ClickEvent, Context, Div,
+    Entity, FocusHandle, Focusable, Font, Hsla, Image, ImageFormat, KeyDownEvent, MouseButton,
+    MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, StyledText, Subscription, Window,
+    WindowControlArea,
 };
 use spine_doc::{Block, Document, Run};
 use spine_epub::{Asset, Project, TocEntry};
 
 use crate::editor::rich::{self, styled_runs};
-use crate::ui::{self, theme};
-use crate::workspace::{file_name, Workspace};
+use crate::prefs::{self, Prefs, TextSize, Theme, Width};
+use crate::ui::theme;
+use crate::view::{caption_button, CLOSE_HOVER, TITLE_H};
+use crate::workspace::{file_name, Workspace, LICENSE_NAME, REPOSITORY};
 
-/// Width of the reading column. Text stays centred in the page at any window width.
-const COLUMN_W: f32 = 720.0;
 /// Width of the contents list on the left.
 const SIDEBAR_W: f32 = 240.0;
 
@@ -141,6 +143,147 @@ fn format_for(href: &str) -> Option<ImageFormat> {
     }
 }
 
+/// The menus of the reader's title bar, left to right.
+pub const READER_MENUS: [&str; 3] = ["File", "View", "Help"];
+
+/// A command from the reader's menus, keys or buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderCmd {
+    Open,
+    Preferences,
+    Close,
+    ToggleContents,
+    PreviousChapter,
+    NextChapter,
+    About,
+}
+
+/// The items of menu `index` in [`READER_MENUS`]: a label (with the shortcut after
+/// a tab) and its command. The contents item's label follows whether it is shown.
+pub fn reader_menu_items(index: usize, sidebar_open: bool) -> Vec<(String, ReaderCmd)> {
+    let items: Vec<(&str, ReaderCmd)> = match index {
+        0 => vec![
+            ("Open...\tCtrl+O", ReaderCmd::Open),
+            ("Preferences...\tCtrl+,", ReaderCmd::Preferences),
+            ("Close\tCtrl+W", ReaderCmd::Close),
+        ],
+        1 => vec![
+            (
+                if sidebar_open { "Hide Contents\tCtrl+B" } else { "Show Contents\tCtrl+B" },
+                ReaderCmd::ToggleContents,
+            ),
+            ("Previous Chapter\tLeft", ReaderCmd::PreviousChapter),
+            ("Next Chapter\tRight", ReaderCmd::NextChapter),
+        ],
+        _ => vec![("About SpineWriter Reader", ReaderCmd::About)],
+    };
+    items.into_iter().map(|(label, cmd)| (label.to_string(), cmd)).collect()
+}
+
+/// The colours of the reader window. The dark palette is the look the reader has
+/// always had; the light one is for reading in bright rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub page: u32,
+    pub body_text: u32,
+    pub sidebar: u32,
+    pub bar: u32,
+    pub border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub selected: u32,
+    pub hover: u32,
+    pub button: u32,
+    pub button_hover: u32,
+    pub accent: u32,
+    pub error: u32,
+    pub link: u32,
+    pub code_bg: u32,
+    pub code_block_bg: u32,
+    pub quote_bar: u32,
+    pub rule: u32,
+    pub menu: u32,
+    pub menu_border: u32,
+}
+
+impl Palette {
+    pub fn of(theme: Theme) -> Palette {
+        match theme {
+            Theme::Dark => Palette::dark(),
+            Theme::Light => Palette::light(),
+        }
+    }
+
+    pub fn dark() -> Palette {
+        Palette {
+            page: theme::APP,
+            body_text: rich::TEXT,
+            sidebar: theme::BAR,
+            bar: theme::BAR,
+            border: theme::BORDER,
+            text: theme::TEXT,
+            muted: rich::MUTED,
+            selected: theme::SELECTED,
+            hover: theme::HOVER,
+            button: theme::BUTTON,
+            button_hover: theme::BUTTON_HOVER,
+            accent: theme::ACCENT,
+            error: theme::ERROR,
+            link: rich::LINK,
+            code_bg: rich::CODE_BG,
+            code_block_bg: rich::CODE_BLOCK_BG,
+            quote_bar: rich::QUOTE_BAR,
+            rule: rich::RULE,
+            menu: theme::MENU,
+            menu_border: theme::MENU_BORDER,
+        }
+    }
+
+    pub fn light() -> Palette {
+        Palette {
+            page: 0xffffff,
+            body_text: 0x1f1f1f,
+            sidebar: 0xf3f3f3,
+            bar: 0xe9e9e9,
+            border: 0xd4d4d4,
+            text: 0x1f1f1f,
+            muted: 0x6b6b6b,
+            selected: 0xcfe3f7,
+            hover: 0xe2e2e2,
+            button: 0xdcdcdc,
+            button_hover: 0xc9c9c9,
+            accent: 0x0066b8,
+            error: 0xc72e0f,
+            link: 0x0a58ca,
+            code_bg: 0xeeeeee,
+            code_block_bg: 0xf4f4f4,
+            quote_bar: 0xb5b5b5,
+            rule: 0xc8c8c8,
+            menu: 0xffffff,
+            menu_border: 0xc8c8c8,
+        }
+    }
+}
+
+/// What the page is drawn with this frame: colours, text scale and column width.
+#[derive(Clone, Copy)]
+struct Look {
+    pal: Palette,
+    scale: f32,
+    column: f32,
+}
+
+impl Look {
+    fn now() -> Look {
+        let prefs: Prefs = prefs::current();
+        Look {
+            pal: Palette::of(prefs.theme),
+            scale: prefs.text.scale(),
+            column: prefs.width.column(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The view
 // ---------------------------------------------------------------------------
@@ -156,6 +299,15 @@ pub enum Source {
     },
 }
 
+/// A dialog over the reader window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    Preferences,
+    About,
+    /// A message with an OK button, such as a file that would not open.
+    Error(SharedString),
+}
+
 pub struct Reader {
     source: Source,
     /// The chapter on screen, by href.
@@ -166,7 +318,11 @@ pub struct Reader {
     focus: FocusHandle,
     /// Whether the contents sidebar is shown. Per window, not saved between runs.
     sidebar: bool,
-    /// Keeps the reader in step with the editor. Only set for a live reader.
+    /// Index into [`READER_MENUS`] of the open menu.
+    menu_open: Option<usize>,
+    dialog: Option<Dialog>,
+    /// Keeps the reader in step with the editor. Only set for a live reader, and
+    /// dropped once the reader opens a file of its own.
     _observe: Option<Subscription>,
 }
 
@@ -176,13 +332,9 @@ impl Reader {
         let observe = cx.observe(&workspace, |_, _, cx| cx.notify());
         Reader {
             source: Source::Live(workspace),
-            current: None,
-            scroll: ScrollHandle::new(),
-            images: HashMap::new(),
-            focus: cx.focus_handle(),
-            sidebar: true,
-            _observe: Some(observe),
+            ..Self::base(cx)
         }
+        .with_observe(observe)
     }
 
     /// A standalone reader, showing `project` if there is one.
@@ -192,13 +344,30 @@ impl Reader {
                 project,
                 error: error.map(Into::into),
             },
+            ..Self::base(cx)
+        }
+    }
+
+    fn base(cx: &mut Context<Self>) -> Self {
+        Reader {
+            source: Source::Own {
+                project: None,
+                error: None,
+            },
             current: None,
             scroll: ScrollHandle::new(),
             images: HashMap::new(),
             focus: cx.focus_handle(),
             sidebar: true,
+            menu_open: None,
+            dialog: None,
             _observe: None,
         }
+    }
+
+    fn with_observe(mut self, observe: Subscription) -> Self {
+        self._observe = Some(observe);
+        self
     }
 
     /// Runs `f` on the book, if one is open.
@@ -210,6 +379,11 @@ impl Reader {
             }
             Source::Own { project, .. } => project.as_ref().map(f),
         }
+    }
+
+    /// Whether a book is on screen.
+    fn book_showing(&self, cx: &App) -> bool {
+        self.with_project(cx, |_| ()).is_some()
     }
 
     /// A chapter's document as it is now. For a chapter open in the editor this is
@@ -316,6 +490,9 @@ impl Reader {
         cx.notify();
     }
 
+    /// File > Open: picks an EPUB and shows it in this window. The reader stops
+    /// following the editor. A file that will not open leaves the book on screen
+    /// and says why in a dialog.
     fn open_book(&mut self, cx: &mut Context<Self>) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("EPUB", &["epub"])
@@ -329,17 +506,80 @@ impl Reader {
                     project: Some(project),
                     error: None,
                 };
+                self._observe = None;
                 self.current = None;
                 self.images.clear();
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
             }
             Err(err) => {
-                self.source = Source::Own {
-                    project: None,
-                    error: Some(format!("Could not open: {err}").into()),
-                };
+                let message = format!("Could not open {}: {err}", path.display());
+                if self.book_showing(cx) {
+                    self.dialog = Some(Dialog::Error(message.into()));
+                } else {
+                    self.source = Source::Own {
+                        project: None,
+                        error: Some(message.into()),
+                    };
+                }
             }
         }
         cx.notify();
+    }
+
+    /// Runs a menu, toolbar or key command.
+    fn run(&mut self, cmd: ReaderCmd, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = None;
+        match cmd {
+            ReaderCmd::Open => self.open_book(cx),
+            ReaderCmd::Preferences => self.dialog = Some(Dialog::Preferences),
+            ReaderCmd::Close => window.remove_window(),
+            ReaderCmd::ToggleContents => self.toggle_sidebar(cx),
+            ReaderCmd::PreviousChapter => self.go(-1, cx),
+            ReaderCmd::NextChapter => self.go(1, cx),
+            ReaderCmd::About => self.dialog = Some(Dialog::About),
+        }
+        cx.notify();
+    }
+
+    /// Changes a setting for every reader window, and saves it.
+    fn set_pref(&mut self, change: fn(&mut Prefs), cx: &mut Context<Self>) {
+        prefs::update(change);
+        cx.notify();
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control;
+        if key == "escape" {
+            if self.dialog.is_some() {
+                self.dialog = None;
+            } else {
+                self.menu_open = None;
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(dialog) = &self.dialog {
+            if key == "enter" && matches!(dialog, Dialog::Error(_)) {
+                self.dialog = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.menu_open.is_some() {
+            return;
+        }
+        match (key, ctrl) {
+            ("right", _) => self.go(1, cx),
+            ("left", _) => self.go(-1, cx),
+            ("pagedown" | "space", _) => self.scroll_page(1.0, cx),
+            ("pageup", _) => self.scroll_page(-1.0, cx),
+            ("w", true) => self.run(ReaderCmd::Close, window, cx),
+            ("b", true) => self.run(ReaderCmd::ToggleContents, window, cx),
+            ("o", true) => self.run(ReaderCmd::Open, window, cx),
+            (",", true) => self.run(ReaderCmd::Preferences, window, cx),
+            _ => {}
+        }
     }
 
     /// One block of the page. `ordinal` is the number of an ordered list item.
@@ -349,31 +589,34 @@ impl Reader {
         block: &Block,
         ordinal: usize,
         base: &Font,
+        look: Look,
         cx: &App,
-    ) -> gpui::AnyElement {
+    ) -> AnyElement {
+        let pal = look.pal;
         let (size, above, below, indent) = rich::metrics(block);
+        let (size, above, below) = (size * look.scale, above * look.scale, below * look.scale);
         match block {
             Block::Paragraph { runs, .. } => div()
                 .text_size(px(size))
                 .pt(px(above))
                 .pb(px(below))
                 .pl(px(indent))
-                .child(rich_text(runs, base, rich::TEXT, false))
+                .child(rich_text(runs, base, pal.body_text, false, &pal))
                 .into_any_element(),
             Block::Heading { runs, .. } => div()
                 .text_size(px(size))
                 .pt(px(above))
                 .pb(px(below))
-                .child(rich_text(runs, base, rich::TEXT, true))
+                .child(rich_text(runs, base, pal.body_text, true, &pal))
                 .into_any_element(),
             Block::Quote { runs, .. } => div()
                 .pt(px(above))
                 .pb(px(below))
                 .pl(px(12.0))
                 .border_l_3()
-                .border_color(rgb(rich::QUOTE_BAR))
+                .border_color(rgb(pal.quote_bar))
                 .text_size(px(size))
-                .child(rich_text(runs, base, rich::TEXT, false))
+                .child(rich_text(runs, base, pal.body_text, false, &pal))
                 .into_any_element(),
             Block::ListItem { ordered, runs, .. } => {
                 let marker = if *ordered {
@@ -388,8 +631,8 @@ impl Reader {
                     .pb(px(below))
                     .pl(px(indent))
                     .text_size(px(size))
-                    .child(div().w(px(24.0)).text_color(rgb(rich::MUTED)).child(marker))
-                    .child(div().flex_1().child(rich_text(runs, base, rich::TEXT, false)))
+                    .child(div().w(px(24.0)).text_color(rgb(pal.muted)).child(marker))
+                    .child(div().flex_1().child(rich_text(runs, base, pal.body_text, false, &pal)))
                     .into_any_element()
             }
             Block::Image { src, alt, .. } => {
@@ -403,7 +646,7 @@ impl Reader {
                     None => div()
                         .pt(px(above))
                         .pb(px(below))
-                        .text_color(rgb(rich::MUTED))
+                        .text_color(rgb(pal.muted))
                         .child(format!("[image: {alt}]"))
                         .into_any_element(),
                 }
@@ -411,7 +654,7 @@ impl Reader {
             Block::HorizontalRule => div()
                 .pt(px(above))
                 .pb(px(below))
-                .child(div().h(px(1.0)).bg(rgb(rich::RULE)))
+                .child(div().h(px(1.0)).bg(rgb(pal.rule)))
                 .into_any_element(),
             Block::CodeBlock(code) => div()
                 .pt(px(above))
@@ -420,17 +663,17 @@ impl Reader {
                     div()
                         .p_3()
                         .rounded_sm()
-                        .bg(rgb(rich::CODE_BLOCK_BG))
+                        .bg(rgb(pal.code_block_bg))
                         .font(rich::mono_font())
-                        .text_size(px(13.0))
+                        .text_size(px(13.0 * look.scale))
                         .child(code.clone()),
                 )
                 .into_any_element(),
             Block::Raw(_) => div()
                 .pt(px(above))
                 .pb(px(below))
-                .text_size(px(13.0))
-                .text_color(rgb(rich::MUTED))
+                .text_size(px(13.0 * look.scale))
+                .text_color(rgb(pal.muted))
                 .child("Content the reader does not show (see the XHTML source in the editor).")
                 .into_any_element(),
             Block::GroupStart { .. } | Block::GroupEnd { .. } => div().into_any_element(),
@@ -438,12 +681,12 @@ impl Reader {
     }
 
     /// The page of the current chapter.
-    fn page(&mut self, href: &str, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn page(&mut self, href: &str, window: &Window, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let base = window.text_style().font();
         let Some(doc) = self.doc_of(href, cx) else {
             return div()
                 .p_6()
-                .text_color(rgb(theme::MUTED))
+                .text_color(rgb(look.pal.muted))
                 .child("This chapter is not in the book.")
                 .into_any_element();
         };
@@ -454,7 +697,7 @@ impl Reader {
             let ordered = matches!(block, Block::ListItem { ordered: true, .. });
             ordinal = if ordered && prev_ordered { ordinal + 1 } else { 1 };
             prev_ordered = ordered;
-            blocks.push(self.block_element(href, block, ordinal, &base, cx));
+            blocks.push(self.block_element(href, block, ordinal, &base, look, cx));
         }
         div()
             .id("reader-page")
@@ -469,25 +712,22 @@ impl Reader {
                     .justify_center()
                     .child(
                         div()
-                            .w(px(COLUMN_W))
+                            .w(px(look.column))
                             .max_w_full()
                             .px_6()
                             .py_8()
-                            .text_color(rgb(rich::TEXT))
+                            .text_color(rgb(look.pal.body_text))
                             .children(blocks),
                     ),
             )
             .into_any_element()
     }
 
-    fn empty_state(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn empty_state(&self, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let pal = look.pal;
         let (message, error, offer_open) = match &self.source {
             Source::Live(_) => ("Open a book in the editor first.", None, false),
-            Source::Own { error, .. } => (
-                "No book is open.",
-                error.clone(),
-                true,
-            ),
+            Source::Own { error, .. } => ("No book is open.", error.clone(), true),
         };
         let mut col = div()
             .flex()
@@ -496,24 +736,343 @@ impl Reader {
             .items_center()
             .justify_center()
             .gap_3()
-            .text_color(rgb(theme::MUTED))
-            .child(div().text_size(px(16.0)).text_color(rgb(theme::TEXT)).child(message));
+            .text_color(rgb(pal.muted))
+            .child(div().text_size(px(16.0)).text_color(rgb(pal.text)).child(message));
         if let Some(error) = error {
-            col = col.child(div().text_color(rgb(theme::ERROR)).child(error));
+            col = col.child(div().text_color(rgb(pal.error)).child(error));
         }
         if offer_open {
-            col = col.child(ui::button("reader-open", "Open EPUB", true).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| this.open_book(cx),
-            )));
+            col = col.child(
+                pbutton("reader-open", "Open EPUB", true, pal)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(ReaderCmd::Open, window, cx))),
+            );
         }
         col.into_any_element()
     }
+
+    /// The title bar: menus at the left, the book title centred (and the drag
+    /// area), and the caption buttons at the right.
+    fn title_bar(&self, title: &str, look: Look, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = look.pal;
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .h(px(TITLE_H))
+            .bg(rgb(pal.bar))
+            .border_b_1()
+            .border_color(rgb(pal.border))
+            .text_size(px(12.0));
+        for (i, name) in READER_MENUS.iter().enumerate() {
+            let is_open = self.menu_open == Some(i);
+            let mut item = div()
+                .id(("reader-menu", i))
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .px_3()
+                .cursor_pointer()
+                .bg(rgb(if is_open { pal.selected } else { pal.bar }))
+                .hover(move |s| s.bg(rgb(pal.hover)))
+                .child(*name)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.menu_open = if this.menu_open == Some(i) { None } else { Some(i) };
+                    cx.notify();
+                }))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    // Once one menu is open, hovering another title switches to it.
+                    if *hovered && this.menu_open.is_some() && this.menu_open != Some(i) {
+                        this.menu_open = Some(i);
+                        cx.notify();
+                    }
+                }));
+            if is_open {
+                item = item.child(self.menu_dropdown(i, look, cx));
+            }
+            bar = bar.child(item);
+        }
+        let maximized = window.is_maximized();
+        bar.child(
+            div()
+                .id("reader-title")
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(title.to_string()),
+        )
+        .child(caption_button("rcap-min", "\u{E921}", WindowControlArea::Min, pal.hover))
+        .child(caption_button(
+            "rcap-max",
+            if maximized { "\u{E923}" } else { "\u{E922}" },
+            WindowControlArea::Max,
+            pal.hover,
+        ))
+        .child(caption_button("rcap-close", "\u{E8BB}", WindowControlArea::Close, CLOSE_HOVER))
+    }
+
+    /// The dropdown under menu `index`, drawn above the rest of the window.
+    fn menu_dropdown(&self, index: usize, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let pal = look.pal;
+        let mut list = div()
+            .absolute()
+            .top(px(TITLE_H))
+            .left(px(0.0))
+            .min_w(px(230.0))
+            .py_1()
+            .bg(rgb(pal.menu))
+            .border_1()
+            .border_color(rgb(pal.menu_border))
+            .rounded_sm()
+            .occlude();
+        for (j, (label, cmd)) in reader_menu_items(index, self.sidebar).into_iter().enumerate() {
+            let (name, keys) = label.split_once('\t').unwrap_or((label.as_str(), ""));
+            list = list.child(
+                div()
+                    .id(("reader-menu-item", index * 100 + j))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .gap_6()
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(rgb(pal.text))
+                    .hover(move |s| s.bg(rgb(pal.accent)))
+                    .child(name.to_string())
+                    .child(div().text_color(rgb(pal.muted)).child(keys.to_string()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        // Keep the click from reaching the menu title, which would reopen the menu.
+                        cx.stop_propagation();
+                        this.run(cmd, window, cx);
+                    })),
+            );
+        }
+        deferred(list).with_priority(2).into_any_element()
+    }
+
+    /// Covers the page while a menu is open, so a click outside the menu closes it.
+    /// The title bar is left clear so the other menu titles still respond.
+    fn menu_backdrop(&self, cx: &mut Context<Self>) -> AnyElement {
+        deferred(
+            div()
+                .id("reader-backdrop")
+                .absolute()
+                .top(px(TITLE_H))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.menu_open = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.menu_open = None;
+                        cx.notify();
+                    }),
+                ),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    /// A dialog over the whole window, with its box in the middle.
+    fn dialog_overlay(&self, dialog: &Dialog, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        let pal = look.pal;
+        let body = match dialog {
+            Dialog::Preferences => preferences_body(look, cx),
+            Dialog::About => about_body(look, cx),
+            Dialog::Error(message) => error_body(message.clone(), look, cx),
+        };
+        deferred(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .occlude()
+                .bg(rgba(0x00000080))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .w(px(460.0))
+                        .p_4()
+                        .bg(rgb(pal.menu))
+                        .border_1()
+                        .border_color(rgb(pal.menu_border))
+                        .rounded_sm()
+                        .text_color(rgb(pal.text))
+                        .child(body),
+                ),
+        )
+        .with_priority(3)
+        .into_any_element()
+    }
+}
+
+/// A text button in the reader's colours.
+fn pbutton(id: &'static str, label: &'static str, active: bool, pal: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(rgb(if active { 0xffffff } else { pal.text }))
+        .bg(rgb(if active { pal.accent } else { pal.button }))
+        .hover(move |s| s.bg(rgb(if active { pal.accent } else { pal.button_hover })))
+        .child(label)
+}
+
+/// The hamburger that shows or hides the contents: three lines, lit while open.
+fn hamburger(active: bool, pal: Palette, cx: &mut Context<Reader>) -> AnyElement {
+    let line = || div().w(px(16.0)).h(px(2.0)).bg(rgb(pal.text));
+    div()
+        .id("reader-toggle")
+        .w(px(28.0))
+        .h(px(24.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(rgb(if active { pal.selected } else { pal.button }))
+        .hover(move |s| s.bg(rgb(pal.button_hover)))
+        .child(line())
+        .child(line())
+        .child(line())
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
+        .into_any_element()
+}
+
+/// One choice in a preferences row, drawn as a segment.
+fn choice(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    pal: Palette,
+    apply: fn(&mut Prefs),
+    cx: &mut Context<Reader>,
+) -> AnyElement {
+    pbutton(id, label, active, pal)
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_pref(apply, cx)))
+        .into_any_element()
+}
+
+fn preferences_body(look: Look, cx: &mut Context<Reader>) -> AnyElement {
+    let pal = look.pal;
+    let now = prefs::current();
+    let row = |label: &'static str, buttons: Vec<AnyElement>| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(div().w(px(110.0)).text_color(rgb(pal.muted)).child(label))
+            .children(buttons)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_size(px(15.0)).child("Preferences"))
+        .child(row(
+            "Theme",
+            vec![
+                choice("pref-theme-dark", "Dark", now.theme == Theme::Dark, pal, |p| p.theme = Theme::Dark, cx),
+                choice("pref-theme-light", "Light", now.theme == Theme::Light, pal, |p| p.theme = Theme::Light, cx),
+            ],
+        ))
+        .child(row(
+            "Text size",
+            vec![
+                choice("pref-text-small", "Small", now.text == TextSize::Small, pal, |p| p.text = TextSize::Small, cx),
+                choice("pref-text-normal", "Normal", now.text == TextSize::Normal, pal, |p| p.text = TextSize::Normal, cx),
+                choice("pref-text-large", "Large", now.text == TextSize::Large, pal, |p| p.text = TextSize::Large, cx),
+            ],
+        ))
+        .child(row(
+            "Column width",
+            vec![
+                choice("pref-width-narrow", "Narrow", now.width == Width::Narrow, pal, |p| p.width = Width::Narrow, cx),
+                choice("pref-width-normal", "Normal", now.width == Width::Normal, pal, |p| p.width = Width::Normal, cx),
+                choice("pref-width-wide", "Wide", now.width == Width::Wide, pal, |p| p.width = Width::Wide, cx),
+            ],
+        ))
+        .child(close_row(look, cx))
+        .into_any_element()
+}
+
+fn about_body(look: Look, cx: &mut Context<Reader>) -> AnyElement {
+    let pal = look.pal;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_size(px(15.0)).child("SpineWriter Reader"))
+        .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+        .child("Reads EPUB 2 and EPUB 3 books.")
+        .child(
+            div()
+                .id("about-repository")
+                .text_color(rgb(pal.link))
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .child(REPOSITORY)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.open_url(REPOSITORY))),
+        )
+        .child(div().text_color(rgb(pal.muted)).child(format!("License: {LICENSE_NAME}")))
+        .child(close_row(look, cx))
+        .into_any_element()
+}
+
+fn error_body(message: SharedString, look: Look, cx: &mut Context<Reader>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().text_color(rgb(look.pal.error)).child(message))
+        .child(close_row(look, cx))
+        .into_any_element()
+}
+
+/// The dialog's button row, with Close at the right.
+fn close_row(look: Look, cx: &mut Context<Reader>) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .child(
+            pbutton("dialog-close", "Close", true, look.pal).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.dialog = None;
+                cx.notify();
+            })),
+        )
+        .into_any_element()
 }
 
 /// Body text with the editor's marks (bold, italic, links) and real line breaks.
-fn rich_text(runs: &[Run], base: &Font, color: u32, bold: bool) -> StyledText {
+fn rich_text(runs: &[Run], base: &Font, color: u32, bold: bool, pal: &Palette) -> StyledText {
     let color: Hsla = rgb(color).into();
-    let (text, styled) = styled_runs(runs, base, color, bold, false);
+    let (text, styled) = styled_runs(runs, base, color, bold, false, pal.link, pal.code_bg);
     StyledText::new(text).with_runs(styled)
 }
 
@@ -530,136 +1089,136 @@ impl Render for Reader {
             Some(title) => format!("{title} - Reader"),
             None => "Reader".to_string(),
         });
+        let look = Look::now();
+        let bar_title = title.clone().unwrap_or_else(|| "Reader".to_string());
 
         let root = div()
             .key_context("Reader")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "right" => this.go(1, cx),
-                    "left" => this.go(-1, cx),
-                    "pagedown" | "space" => this.scroll_page(1.0, cx),
-                    "pageup" => this.scroll_page(-1.0, cx),
-                    "w" if ev.keystroke.modifiers.control => window.remove_window(),
-                    "b" if ev.keystroke.modifiers.control => this.toggle_sidebar(cx),
-                    _ => {}
-                }
-            }))
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::APP))
+            .bg(rgb(look.pal.page))
+            .text_color(rgb(look.pal.text))
             .text_size(px(15.0));
 
+        let bar = self.title_bar(&bar_title, look, window, cx);
         let hrefs = self.chapter_hrefs(cx);
-        if title.is_none() || hrefs.is_empty() {
-            return root.child(self.empty_state(cx));
-        }
-        // Show the first chapter when none is chosen yet, or the chosen one is gone.
-        if self.current.as_ref().is_none_or(|c| !hrefs.contains(c)) {
-            self.current = hrefs.first().cloned();
-        }
-        let current = self.current.clone().unwrap_or_default();
-        let index = hrefs.iter().position(|h| *h == current).unwrap_or(0);
-        let contents = self.contents(cx);
+        let body = if title.is_none() || hrefs.is_empty() {
+            self.empty_state(look, cx)
+        } else {
+            // Show the first chapter when none is chosen yet, or the chosen one is gone.
+            if self.current.as_ref().is_none_or(|c| !hrefs.contains(c)) {
+                self.current = hrefs.first().cloned();
+            }
+            let current = self.current.clone().unwrap_or_default();
+            let index = hrefs.iter().position(|h| *h == current).unwrap_or(0);
+            let contents = self.contents(cx);
+            let pal = look.pal;
 
-        // Contents list.
-        let mut list = div().flex().flex_col().py_2();
-        for (i, row) in contents.iter().enumerate() {
-            let active = row.href == current;
-            let href = row.href.clone();
-            list = list.child(
-                div()
-                    .id(("reader-toc", i))
-                    .pl(px(12.0 + 12.0 * row.depth as f32))
-                    .pr_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .bg(rgb(if active { theme::SELECTED } else { theme::BAR }))
-                    .hover(|s| s.bg(rgb(theme::HOVER)))
-                    .child(row.label.clone())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(&href, cx))),
-            );
-        }
-        // The sidebar is only built while it is shown; the page then takes the full width.
-        let sidebar = self.sidebar.then(|| {
-            div()
-                .w(px(SIDEBAR_W))
-                .h_full()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .bg(rgb(theme::BAR))
-                .border_r_1()
-                .border_color(rgb(theme::BORDER))
-                .child(
+            // Contents list.
+            let mut list = div().flex().flex_col().py_2();
+            for (i, row) in contents.iter().enumerate() {
+                let active = row.href == current;
+                let href = row.href.clone();
+                list = list.child(
                     div()
-                        .px_3()
-                        .py_2()
-                        .text_size(px(11.0))
-                        .text_color(rgb(theme::MUTED))
-                        .child(title.clone().unwrap_or_default().to_uppercase()),
-                )
-                .child(div().id("reader-contents").flex_1().min_h_0().overflow_y_scroll().child(list))
-        });
-
-        // Toolbar: contents toggle, previous, chapter position, next.
-        let label = contents
-            .iter()
-            .find(|row| row.href == current)
-            .map(|row| row.label.clone())
-            .unwrap_or_default();
-        let toggle_label = if self.sidebar { "Hide contents" } else { "Contents" };
-        let toolbar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .bg(rgb(theme::BAR))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(
-                ui::button("reader-toggle", toggle_label, false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx))),
-            )
-            .child(
-                ui::button("reader-prev", "Previous", false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(-1, cx))),
-            )
-            .child(
+                        .id(("reader-toc", i))
+                        .pl(px(12.0 + 12.0 * row.depth as f32))
+                        .pr_3()
+                        .py_1()
+                        .cursor_pointer()
+                        .bg(rgb(if active { pal.selected } else { pal.sidebar }))
+                        .hover(move |s| s.bg(rgb(pal.hover)))
+                        .child(row.label.clone())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(&href, cx))),
+                );
+            }
+            // The sidebar is only built while it is shown; the page then takes the full width.
+            let sidebar = self.sidebar.then(|| {
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_center()
-                    .overflow_hidden()
-                    .child(format!("{label}  \u{00B7}  {} of {}", index + 1, hrefs.len())),
-            )
-            .child(
-                ui::button("reader-next", "Next", false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go(1, cx))),
-            );
+                    .w(px(SIDEBAR_W))
+                    .h_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(pal.sidebar))
+                    .border_r_1()
+                    .border_color(rgb(pal.border))
+                    .child(div().id("reader-contents").flex_1().min_h_0().overflow_y_scroll().child(list))
+            });
 
-        let page = self.page(&current, window, cx);
-        root.child(
-            div()
+            // Toolbar across the top of the content: hamburger, previous, chapter position, next.
+            let label = contents
+                .iter()
+                .find(|row| row.href == current)
+                .map(|row| row.label.clone())
+                .unwrap_or_default();
+            let toolbar = div()
                 .flex()
                 .flex_row()
+                .items_center()
+                .flex_none()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .bg(rgb(pal.bar))
+                .border_b_1()
+                .border_color(rgb(pal.border))
+                .child(hamburger(self.sidebar, pal, cx))
+                .child(
+                    pbutton("reader-prev", "Previous", false, pal)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(ReaderCmd::PreviousChapter, window, cx))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_center()
+                        .overflow_hidden()
+                        .child(format!("{label}  \u{00B7}  {} of {}", index + 1, hrefs.len())),
+                )
+                .child(
+                    pbutton("reader-next", "Next", false, pal)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(ReaderCmd::NextChapter, window, cx))),
+                );
+
+            let page = self.page(&current, window, look, cx);
+            div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .children(sidebar)
+                .child(toolbar)
                 .child(
                     div()
                         .flex()
-                        .flex_col()
+                        .flex_row()
                         .flex_1()
-                        .min_w_0()
-                        .child(toolbar)
-                        .child(page),
-                ),
-        )
+                        .min_h_0()
+                        .children(sidebar)
+                        .child(div().flex().flex_col().flex_1().min_w_0().child(page)),
+                )
+                .into_any_element()
+        };
+
+        // Keys go to the body, not the root: a focus-tracked root stops the title bar
+        // from starting a window drag.
+        let body = div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(body);
+        let mut root = root.child(bar).child(body);
+        if self.menu_open.is_some() {
+            root = root.child(self.menu_backdrop(cx));
+        }
+        if let Some(dialog) = self.dialog.clone() {
+            root = root.child(self.dialog_overlay(&dialog, look, cx));
+        }
+        root
     }
 }
 
@@ -732,5 +1291,30 @@ mod tests {
         assert_eq!(chapter_label(&headed, "text/a.xhtml"), "Chapter One");
 
         assert_eq!(chapter_label(&Document::default(), "text/a.xhtml"), "a.xhtml");
+    }
+
+    #[test]
+    fn every_menu_has_items_and_the_contents_label_follows_the_state() {
+        for index in 0..READER_MENUS.len() {
+            assert!(!reader_menu_items(index, true).is_empty(), "menu {index} is empty");
+        }
+        let file = reader_menu_items(0, true);
+        assert!(file.iter().any(|(_, cmd)| *cmd == ReaderCmd::Open));
+        assert!(file.iter().any(|(_, cmd)| *cmd == ReaderCmd::Preferences));
+        assert!(file.iter().any(|(_, cmd)| *cmd == ReaderCmd::Close));
+        let shown = reader_menu_items(1, true);
+        let hidden = reader_menu_items(1, false);
+        assert!(shown[0].0.starts_with("Hide Contents"));
+        assert!(hidden[0].0.starts_with("Show Contents"));
+        assert!(reader_menu_items(2, true).iter().any(|(_, cmd)| *cmd == ReaderCmd::About));
+    }
+
+    #[test]
+    fn the_dark_palette_is_the_look_the_reader_had() {
+        let dark = Palette::dark();
+        assert_eq!(dark.page, theme::APP);
+        assert_eq!(dark.body_text, rich::TEXT);
+        assert_eq!(dark.link, rich::LINK);
+        assert_ne!(Palette::light().page, dark.page);
     }
 }

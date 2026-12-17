@@ -1,0 +1,11 @@
+[package]
+name = "spine-script"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+spine-doc.workspace = true
+spine-epub.workspace = true
+async-channel = "2"
+rhai = "1"
+regex = "1"

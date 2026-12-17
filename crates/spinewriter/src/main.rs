@@ -4,7 +4,11 @@
 mod contributors;
 mod editor;
 mod explorer;
+mod prefs;
 mod reader;
+mod rename;
+mod scripts;
+mod templates;
 mod toast;
 mod ui;
 mod view;
@@ -233,7 +237,8 @@ fn open_standalone_reader(file: Option<PathBuf>, cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Reader".into()),
-                appears_transparent: false,
+                // The reader draws its own title bar with its menus.
+                appears_transparent: true,
                 traffic_light_position: None,
             }),
             ..Default::default()

@@ -35,14 +35,16 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Collect contributors for the About page
+      - name: Collect contributors and their pictures for the About page
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/contributors.sh contributors.tsv
+        run: bash scripts/contributors.sh contributors.tsv avatars
       - uses: actions/upload-artifact@v4
         with:
           name: contributors
-          path: contributors.tsv
+          path: |
+            contributors.tsv
+            avatars/
 
   build:
     needs: [version, contributors]
