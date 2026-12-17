@@ -101,7 +101,7 @@ jobs:
           grep -m1 '^version' Cargo.toml
 
       - name: Build
-        run: cargo build --release -p spinewriter --target ${{ matrix.target }}
+        run: cargo build --release -p spinewriter -p spinewriter-mcp --target ${{ matrix.target }}
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -109,7 +109,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = "target/${{ matrix.target }}/release/spinewriter.exe"
-          Compress-Archive -Path $exe, LICENSE -DestinationPath "dist/SpineWriter-$env:VERSION-windows-x64.zip"
+          $bridge = "target/${{ matrix.target }}/release/spinewriter-mcp.exe"
+          Compress-Archive -Path $exe, $bridge, LICENSE -DestinationPath "dist/SpineWriter-$env:VERSION-windows-x64.zip"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
             "/DAppVersion=$env:VERSION" `
             "/DSourceDir=$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release" `

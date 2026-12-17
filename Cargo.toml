@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spine-doc", "crates/spine-epub", "crates/spine-script", "crates/spinewriter"]
+members = ["crates/spine-doc", "crates/spine-epub", "crates/spine-script", "crates/spinewriter", "crates/spinewriter-mcp"]
 
 [workspace.package]
 edition = "2021"

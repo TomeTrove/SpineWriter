@@ -61,6 +61,8 @@ pub struct Prefs {
     pub theme: Theme,
     pub text: TextSize,
     pub width: Width,
+    /// Whether the MCP server (for AI assistants) starts with the app. Off by default.
+    pub mcp: bool,
 }
 
 impl Prefs {
@@ -80,7 +82,8 @@ impl Prefs {
             Width::Normal => "normal",
             Width::Wide => "wide",
         };
-        format!("theme={theme}\ntext={text}\nwidth={width}\n")
+        let mcp = if self.mcp { "on" } else { "off" };
+        format!("theme={theme}\ntext={text}\nwidth={width}\nmcp={mcp}\n")
     }
 
     /// Reads the file text. Blank lines and `#` comments are skipped, unknown keys
@@ -104,6 +107,8 @@ impl Prefs {
                 ("width", "narrow") => prefs.width = Width::Narrow,
                 ("width", "normal") => prefs.width = Width::Normal,
                 ("width", "wide") => prefs.width = Width::Wide,
+                ("mcp", "on") => prefs.mcp = true,
+                ("mcp", "off") => prefs.mcp = false,
                 _ => {}
             }
         }
@@ -192,6 +197,7 @@ mod tests {
             theme: Theme::Light,
             text: TextSize::Large,
             width: Width::Wide,
+            mcp: true,
         };
         assert_eq!(Prefs::from_text(&prefs.to_text()), prefs);
         assert_eq!(Prefs::from_text(&Prefs::default().to_text()), Prefs::default());

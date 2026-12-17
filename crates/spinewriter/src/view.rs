@@ -2,7 +2,8 @@
 //! chapter toolbar, the bottom panel, the status bar, and the overlays.
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, Context, Entity,
+    anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, ClipboardItem, Context,
+    Entity,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
     SharedString, Window,
     WindowControlArea,
@@ -25,6 +26,19 @@ use crate::workspace::{
 pub(crate) const TITLE_H: f32 = 32.0;
 /// The hover colour of the close button, shared with the reader's title bar.
 pub(crate) const CLOSE_HOVER: u32 = 0xe81123;
+
+/// A button on the MCP page. The caller adds the click handler.
+fn mcp_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .w(px(220.0))
+        .bg(rgb(theme::ACCENT))
+        .text_color(white())
+        .cursor_pointer()
+        .child(label)
+}
 
 /// The small glyph and its colour that stand for a kind of file in the explorer.
 fn icon_badge(icon: Icon) -> (&'static str, u32) {
@@ -629,6 +643,7 @@ impl Workspace {
         let category = self.settings_category;
         let body = match category {
             SettingsCategory::About => self.about_body(cx).into_any_element(),
+            SettingsCategory::Integrations => self.integrations_body(cx).into_any_element(),
             _ => div()
                 .pt_4()
                 .text_color(rgb(theme::MUTED))
@@ -657,6 +672,57 @@ impl Workspace {
                     .child(div().text_color(rgb(theme::MUTED)).child(category.blurb()))
                     .child(body),
             )
+    }
+
+    /// The MCP server's page: whether it runs, where assistants reach it, and the setup command.
+    fn integrations_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.mcp.as_ref().map(|s| (s.port(), s.token().to_string()));
+        let muted = theme::MUTED;
+        let status = match &running {
+            Some((port, _)) => format!("Running on 127.0.0.1:{port}. An assistant that connects can read and change the open book."),
+            None => "Off. Turn it on to let an AI assistant read and change books through the Model Context Protocol.".to_string(),
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_4()
+            .child(div().child(status))
+            .child(mcp_button(
+                "mcp-toggle",
+                if running.is_some() { "Turn off" } else { "Turn on" },
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                let on = this.mcp.is_none();
+                this.run(Cmd::SetMcp(on), window, cx)
+            })));
+        if let Some((port, token)) = running {
+            let url = format!("http://127.0.0.1:{port}/mcp");
+            let setup = format!(
+                "claude mcp add --transport http spinewriter {url} --header \"Authorization: Bearer {token}\""
+            );
+            body = body
+                .child(div().child(format!("Address: {url}")))
+                .child(div().text_color(rgb(muted)).child(format!("Token: {token}")))
+                .child(
+                    mcp_button("mcp-copy-setup", "Copy setup command for Claude Code").on_click(cx.listener(
+                        move |_, _: &ClickEvent, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(setup.clone())),
+                    )),
+                )
+                .child(
+                    mcp_button("mcp-copy-token", "Copy token").on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(token.clone()))
+                    })),
+                )
+                .child(
+                    mcp_button("mcp-new-token", "New token").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::RegenerateMcpToken, window, cx)
+                    })),
+                );
+        }
+        body.child(div().pt_2().text_color(rgb(muted)).child(
+            "Clients that start a program instead of connecting over HTTP can use spinewriter-mcp, which ships beside SpineWriter. It reads the address and token from the settings folder, so it needs no setup.",
+        ))
     }
 
     /// The About page: what the program is, its version, where it lives and its license.
@@ -1629,6 +1695,7 @@ impl Workspace {
                     .flex_row()
                     .gap_3()
                     .child(format!("{}", view))
+                    .children(self.mcp.as_ref().map(|s| format!("MCP :{}", s.port())))
                     .child(format!("Problems: {}", self.problems.len())),
             )
     }

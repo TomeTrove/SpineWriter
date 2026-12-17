@@ -26,6 +26,7 @@ use crate::explorer::{self, Node};
 use crate::rename;
 use crate::templates;
 
+mod llm;
 mod script;
 pub use script::ScriptRun;
 
@@ -114,15 +115,17 @@ pub enum SettingsCategory {
     Editor,
     Export,
     Validation,
+    Integrations,
     About,
 }
 
 impl SettingsCategory {
-    pub const ALL: [SettingsCategory; 5] = [
+    pub const ALL: [SettingsCategory; 6] = [
         SettingsCategory::Appearance,
         SettingsCategory::Editor,
         SettingsCategory::Export,
         SettingsCategory::Validation,
+        SettingsCategory::Integrations,
         SettingsCategory::About,
     ];
 
@@ -132,6 +135,7 @@ impl SettingsCategory {
             SettingsCategory::Editor => "Editor",
             SettingsCategory::Export => "Export",
             SettingsCategory::Validation => "Validation",
+            SettingsCategory::Integrations => "MCP server",
             SettingsCategory::About => "About",
         }
     }
@@ -142,6 +146,7 @@ impl SettingsCategory {
             SettingsCategory::Editor => "How the chapter editors behave while you type.",
             SettingsCategory::Export => "Defaults used when writing the EPUB file.",
             SettingsCategory::Validation => "How the epubcheck validator is run.",
+            SettingsCategory::Integrations => "Lets AI assistants read and change the open book through the Model Context Protocol.",
             SettingsCategory::About => "The version of SpineWriter and its licences.",
         }
     }
@@ -316,6 +321,10 @@ pub enum Cmd {
     RefreshExplorer,
     /// Collapses every folder in the explorer.
     CollapseFolders,
+    /// Turns the MCP server on or off, and saves the setting.
+    SetMcp(bool),
+    /// Makes a new token for the MCP server and restarts it if it is running.
+    RegenerateMcpToken,
 }
 
 impl Cmd {
@@ -357,6 +366,8 @@ impl Cmd {
                 | Cmd::PanelTab(_)
                 | Cmd::SelectRail(_)
                 | Cmd::SelectSettingsCategory(_)
+                | Cmd::SetMcp(_)
+                | Cmd::RegenerateMcpToken
         )
     }
 }
@@ -542,6 +553,10 @@ pub struct Workspace {
     pub meta_focus: FocusHandle,
     /// The script running against the book, if one is.
     pub script: Option<script::ScriptRun>,
+    /// The MCP server for AI assistants, while it is on.
+    pub mcp: Option<crate::mcp::Server>,
+    /// Brings the server's tool calls to this window. Dropping it ends the calls.
+    pub mcp_task: Option<Task<()>>,
 }
 
 /// The file name of an href, e.g. `chapter-1.xhtml`.
@@ -687,6 +702,8 @@ impl Workspace {
             confirm_focus: cx.focus_handle(),
             meta_focus: cx.focus_handle(),
             script: None,
+            mcp: None,
+            mcp_task: None,
             project: Project::default(),
             has_book: false,
             file: None,
@@ -1029,6 +1046,8 @@ impl Workspace {
                     .collect();
                 cx.notify();
             }
+            Cmd::SetMcp(on) => self.set_mcp(on, window, cx),
+            Cmd::RegenerateMcpToken => self.regenerate_mcp_token(window, cx),
             Cmd::Format(format) => self.format(format, cx),
             Cmd::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
@@ -2061,20 +2080,23 @@ impl Workspace {
     /// Writes the book to `path` and makes that file the open one.
     fn write_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.problems.clear();
-        if let Err(err) = self.sync_all(cx) {
-            return self.fail(format!("Not saved: {err}"));
+        match self.write_book(path, cx) {
+            Ok(()) => self.say(Level::Success, "Saved"),
+            Err(err) => self.fail(err),
         }
+    }
+
+    /// Writes the book to `path` and makes that file the open one. On failure the
+    /// book is unchanged and the reason is returned.
+    pub(super) fn write_book(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        self.sync_all(cx).map_err(|err| format!("Not saved: {err}"))?;
         // Keeps the book's identifier the same across saves.
         spine_epub::ensure_identifier(&mut self.project);
-        match spine_epub::export_epub(&self.project, &path) {
-            Ok(()) => {
-                self.log(format!("Saved {}", path.display()));
-                self.file = Some(path);
-                self.dirty = false;
-                self.say(Level::Success, "Saved");
-            }
-            Err(err) => self.fail(format!("Save failed: {err}")),
-        }
+        spine_epub::export_epub(&self.project, &path).map_err(|err| format!("Save failed: {err}"))?;
+        self.log(format!("Saved {}", path.display()));
+        self.file = Some(path);
+        self.dirty = false;
+        Ok(())
     }
 
     /// New EPUB: an untitled book with one blank chapter, opened for typing.

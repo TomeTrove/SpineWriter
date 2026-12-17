@@ -8,9 +8,10 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use gpui::{div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, KeyDownEvent, Task, Window};
+use serde_json::json;
 use spine_doc::to_xhtml;
 use spine_script::{Change, Event, Reply, Request, ScriptError};
 
@@ -25,12 +26,34 @@ use crate::ui::{self, theme};
 pub struct ScriptRun {
     pub name: String,
     pub cancel: Arc<AtomicBool>,
+    /// Gets the run's summary when it ends, for a caller that waits (the MCP server).
+    pub waiter: Option<mpsc::Sender<Result<String, String>>>,
+    /// Where this run's lines start in the Output panel.
+    pub output_start: usize,
     _task: Task<()>,
+}
+
+/// Where a script run's source comes from.
+pub(super) enum Origin {
+    /// A file in the scripts folder, by name.
+    File(String),
+    /// Source given directly, not saved anywhere.
+    Inline(String),
 }
 
 /// The tab title and the href a file tab uses for a book file: `OEBPS/` plus the href.
 fn file_path_of(href: &str) -> String {
     format!("OEBPS/{href}")
+}
+
+/// A finished run for a caller that waited: how it ended, the error if any, and the lines it printed.
+fn run_summary(name: &str, result: &Result<(), ScriptError>, output: &[String]) -> String {
+    let (status, error) = match result {
+        Ok(()) => ("finished", serde_json::Value::Null),
+        Err(err) if err.message == "Stopped" => ("stopped", serde_json::Value::Null),
+        Err(err) => ("error", json!({ "message": err.message, "line": err.line })),
+    };
+    json!({ "script": name, "status": status, "error": error, "output": output }).to_string()
 }
 
 impl Workspace {
@@ -39,35 +62,49 @@ impl Workspace {
         self.script.is_some()
     }
 
-    /// Runs `name` from the scripts folder against the open book. Script tabs and
-    /// the editors are saved into the book first, so the script starts from what
-    /// the user sees.
+    /// Runs `name` from the scripts folder against the open book.
     pub(super) fn run_script(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.script.is_some() {
             return self.warn("A script is already running");
         }
-        let Some(dir) = scripts::dir() else {
-            return self.fail("There is no settings folder to find scripts in");
-        };
-        if let Err(err) = self.save_script_tabs(cx) {
-            return self.fail(err);
+        if let Err(err) = self.start_run(Origin::File(name.to_string()), None, cx) {
+            self.fail(err);
         }
-        if let Err(err) = self.sync_all(cx) {
-            return self.fail(err);
+    }
+
+    /// Starts a run. Script tabs and the editors are saved into the book first, so the
+    /// script starts from what the user sees. `reply`, when given, gets the run's
+    /// summary when the script ends.
+    pub(super) fn start_run(
+        &mut self,
+        origin: Origin,
+        reply: Option<mpsc::Sender<Result<String, String>>>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.script.is_some() {
+            return Err("A script is already running".into());
         }
-        let path = dir.join(name);
-        let source = match std::fs::read_to_string(&path) {
-            Ok(source) => source,
-            Err(err) => return self.fail(format!("Could not read {}: {err}", path.display())),
+        self.save_script_tabs(cx)?;
+        self.sync_all(cx)?;
+        let (name, source) = match origin {
+            Origin::File(name) => {
+                let dir = scripts::dir().ok_or("There is no settings folder to find scripts in")?;
+                let path = dir.join(&name);
+                let source = std::fs::read_to_string(&path)
+                    .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+                (name, source)
+            }
+            Origin::Inline(source) => ("inline script".to_string(), source),
         };
         self.panel = true;
         self.panel_tab = PanelTab::Output;
         self.output_scroll.scroll_to_bottom();
+        let output_start = self.output.len();
         self.log(format!("Running {name}"));
 
         let cancel = Arc::new(AtomicBool::new(false));
         let events = spine_script::spawn(source, cancel.clone());
-        let run_name = name.to_string();
+        let run_name = name.clone();
         let task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 match event {
@@ -84,9 +121,16 @@ impl Workspace {
                 }
             }
         });
-        self.script = Some(ScriptRun { name: name.to_string(), cancel, _task: task });
+        self.script = Some(ScriptRun {
+            name: name.clone(),
+            cancel,
+            waiter: reply,
+            output_start,
+            _task: task,
+        });
         self.message = Some(format!("Running {name}").into());
         cx.notify();
+        Ok(())
     }
 
     /// Asks the running script to stop. It stops at its next step.
@@ -105,30 +149,32 @@ impl Workspace {
         }
     }
 
-    /// Handles one call from the running script: applies it to the book, shows
-    /// what changed, and sends the answer back to the script.
+    /// Handles one call from the running script: applies it to the book and sends the
+    /// answer back to the script.
     fn script_call(
         &mut self,
         request: Request,
         reply: async_channel::Sender<Result<Reply, String>>,
         cx: &mut Context<Self>,
     ) {
-        match spine_script::apply(&mut self.project, request) {
-            Ok((value, changes)) => {
-                // Only real changes make the book dirty: a search that finds nothing does not.
-                if changes.iter().any(|c| !matches!(c, Change::Log(_))) {
-                    self.dirty = true;
-                }
-                for change in changes {
-                    self.show_change(change, cx);
-                }
-                let _ = reply.try_send(Ok(value));
-            }
-            Err(message) => {
-                let _ = reply.try_send(Err(message));
-            }
+        let answer = self.apply_request(request, cx);
+        // If the script is gone, the answer has nowhere to go and is dropped.
+        let _ = reply.try_send(answer);
+    }
+
+    /// Applies one book request, shows what changed in the open tabs, and returns the
+    /// reply. Scripts and the MCP server both change the book this way.
+    pub(super) fn apply_request(&mut self, request: Request, cx: &mut Context<Self>) -> Result<Reply, String> {
+        let (value, changes) = spine_script::apply(&mut self.project, request)?;
+        // Only real changes make the book dirty: a search that finds nothing does not.
+        if changes.iter().any(|c| !matches!(c, Change::Log(_))) {
+            self.dirty = true;
+        }
+        for change in changes {
+            self.show_change(change, cx);
         }
         cx.notify();
+        Ok(value)
     }
 
     /// Brings the open tabs in line with one change the script made.
@@ -209,9 +255,16 @@ impl Workspace {
     }
 
     /// The end of a run: a message in the status bar and the Output panel. The
-    /// book stays unsaved whatever the outcome.
+    /// book stays unsaved whatever the outcome. A caller waiting for the run gets its summary.
     fn script_finished(&mut self, name: &str, result: Result<(), ScriptError>, cx: &mut Context<Self>) {
-        self.script = None;
+        let (waiter, output_start) = match self.script.take() {
+            Some(run) => (run.waiter, run.output_start),
+            None => (None, 0),
+        };
+        if let Some(waiter) = waiter {
+            let output = self.output.get(output_start..).unwrap_or_default().to_vec();
+            let _ = waiter.send(Ok(run_summary(name, &result, &output)));
+        }
         match result {
             Ok(()) => {
                 self.log(format!("{name} finished"));

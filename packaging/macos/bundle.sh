@@ -24,6 +24,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$root/$out"
 
 cp "$root/target/$target/release/spinewriter" "$app/Contents/MacOS/spinewriter"
 chmod +x "$app/Contents/MacOS/spinewriter"
+cp "$root/target/$target/release/spinewriter-mcp" "$app/Contents/MacOS/spinewriter-mcp"
+chmod +x "$app/Contents/MacOS/spinewriter-mcp"
 sed "s/@VERSION@/$version/g" "$root/packaging/macos/Info.plist.in" > "$app/Contents/Info.plist"
 cp "$root/LICENSE" "$app/Contents/Resources/LICENSE"
 

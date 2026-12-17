@@ -5196,14 +5196,23 @@ name = "spinewriter"
 version = "0.0.0"
 dependencies = [
  "async-channel 2.5.0",
+ "getrandom 0.2.17",
  "gpui",
  "regex",
  "rfd",
+ "serde_json",
  "spine-doc",
  "spine-epub",
  "spine-script",
  "unicode-segmentation",
  "winresource",
+]
+
+[[package]]
+name = "spinewriter-mcp"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

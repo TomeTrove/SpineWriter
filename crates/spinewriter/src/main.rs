@@ -4,6 +4,7 @@
 mod contributors;
 mod editor;
 mod explorer;
+mod mcp;
 mod prefs;
 mod reader;
 mod rename;
@@ -204,6 +205,11 @@ fn open_editor(file: Option<PathBuf>, open_rx: mpsc::Receiver<PathBuf>, cx: &mut
             .update(cx, |ws, window, cx| ws.open_epub_path(path, window, cx))
             .unwrap();
     }
+
+    // The MCP server starts here when the user has turned it on.
+    window
+        .update(cx, |ws, window, cx| ws.start_mcp_if_enabled(window, cx))
+        .unwrap();
 
     // Books sent by macOS "Open with" arrive on `open_rx`; open each one in this window.
     cx.spawn(async move |cx| loop {

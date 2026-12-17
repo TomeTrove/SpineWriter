@@ -38,6 +38,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\spinewriter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\spinewriter-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\SpineWriter"; Filename: "{app}\spinewriter.exe"
