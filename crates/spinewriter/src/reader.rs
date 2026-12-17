@@ -12,9 +12,9 @@ use gpui::{
     deferred, div, point, prelude::*, px, rgb, rgba, AnyElement, App, ClickEvent, Context, Div,
     Entity, FocusHandle, Focusable, Font, Hsla, Image, ImageFormat, KeyDownEvent, MouseButton,
     MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, StyledText, Subscription, Window,
-    WindowControlArea,
+    WindowControlArea, relative,
 };
-use spine_doc::{Block, Document, Run};
+use spine_doc::{attr, Block, Document, Run};
 use spine_epub::{Asset, Project, TocEntry};
 
 use crate::editor::rich::{self, styled_runs};
@@ -609,6 +609,12 @@ impl Reader {
                 .pb(px(below))
                 .child(rich_text(runs, base, pal.body_text, true, &pal))
                 .into_any_element(),
+            Block::Cell { runs, .. } => div()
+                .text_size(px(size))
+                .pt(px(above))
+                .pb(px(below))
+                .child(rich_text(runs, base, pal.body_text, false, &pal))
+                .into_any_element(),
             Block::Quote { runs, .. } => div()
                 .pt(px(above))
                 .pb(px(below))
@@ -693,11 +699,23 @@ impl Reader {
         let mut blocks = Vec::with_capacity(doc.blocks.len());
         let mut ordinal = 0usize;
         let mut prev_ordered = false;
-        for block in &doc.blocks {
+        let mut i = 0usize;
+        while i < doc.blocks.len() {
+            let block = &doc.blocks[i];
+            if matches!(block, Block::GroupStart { tag, .. } if tag == "table") {
+                let end = (i + 1..doc.blocks.len())
+                    .find(|&j| matches!(&doc.blocks[j], Block::GroupEnd { tag } if tag == "table"))
+                    .unwrap_or(doc.blocks.len() - 1);
+                blocks.push(table_element(&doc.blocks[i..=end], &base, look));
+                prev_ordered = false;
+                i = end + 1;
+                continue;
+            }
             let ordered = matches!(block, Block::ListItem { ordered: true, .. });
             ordinal = if ordered && prev_ordered { ordinal + 1 } else { 1 };
             prev_ordered = ordered;
             blocks.push(self.block_element(href, block, ordinal, &base, look, cx));
+            i += 1;
         }
         div()
             .id("reader-page")
@@ -1070,6 +1088,59 @@ fn close_row(look: Look, cx: &mut Context<Reader>) -> AnyElement {
 }
 
 /// Body text with the editor's marks (bold, italic, links) and real line breaks.
+/// A flattened table (`table` start to end, inclusive) as a bordered grid. Each row is a
+/// flex row; cells share the width in proportion to their column spans.
+fn table_element(table: &[Block], base: &Font, look: Look) -> AnyElement {
+    let pal = look.pal;
+    let mut rows: Vec<Vec<(usize, bool, &[Run])>> = Vec::new();
+    for block in table {
+        match block {
+            Block::GroupStart { tag, .. } if tag == "tr" => rows.push(Vec::new()),
+            Block::Cell { header, runs, attrs } => {
+                let span = attr(attrs, "colspan")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                if let Some(row) = rows.last_mut() {
+                    row.push((span, *header, runs.as_slice()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let columns = rows
+        .iter()
+        .map(|row| row.iter().map(|c| c.0).sum::<usize>())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let size = 16.0 * look.scale;
+    let mut grid = div()
+        .flex()
+        .flex_col()
+        .my_2()
+        .border_1()
+        .border_color(rgb(pal.rule));
+    for row in rows {
+        let mut line = div().flex().flex_row().w_full();
+        for (span, header, runs) in row {
+            let mut cell = div()
+                .w(relative(span as f32 / columns as f32))
+                .p_2()
+                .border_r_1()
+                .border_color(rgb(pal.rule))
+                .text_size(px(size))
+                .child(rich_text(runs, base, pal.body_text, header, &pal));
+            if header {
+                cell = cell.bg(rgb(pal.code_block_bg));
+            }
+            line = line.child(cell);
+        }
+        grid = grid.child(line.border_b_1().border_color(rgb(pal.rule)));
+    }
+    grid.into_any_element()
+}
+
 fn rich_text(runs: &[Run], base: &Font, color: u32, bold: bool, pal: &Palette) -> StyledText {
     let color: Hsla = rgb(color).into();
     let (text, styled) = styled_runs(runs, base, color, bold, false, pal.link, pal.code_bg);

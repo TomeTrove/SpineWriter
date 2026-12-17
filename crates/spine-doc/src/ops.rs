@@ -6,8 +6,8 @@
 //! separated by a `'\n'` boundary. A position `p` sits between characters
 //! `p - 1` and `p`. Every operation returns the new caret position.
 
-use crate::model::{normalize_runs, without_id, Attrs, Block, Document, Marks, Run};
-use std::ops::Range;
+use crate::model::{attr, normalize_runs, set_attr, without_id, Attrs, Block, Document, Marks, Run};
+use std::ops::{Range, RangeInclusive};
 
 /// Stands in for an atomic block in the flat text view.
 pub const OBJECT_CHAR: char = '\u{FFFC}';
@@ -63,7 +63,8 @@ fn runs_of(block: &Block) -> Option<&Vec<Run>> {
         Block::Paragraph { runs, .. }
         | Block::Heading { runs, .. }
         | Block::Quote { runs, .. }
-        | Block::ListItem { runs, .. } => Some(runs),
+        | Block::ListItem { runs, .. }
+        | Block::Cell { runs, .. } => Some(runs),
         _ => None,
     }
 }
@@ -73,7 +74,8 @@ fn runs_of_mut(block: &mut Block) -> Option<&mut Vec<Run>> {
         Block::Paragraph { runs, .. }
         | Block::Heading { runs, .. }
         | Block::Quote { runs, .. }
-        | Block::ListItem { runs, .. } => Some(runs),
+        | Block::ListItem { runs, .. }
+        | Block::Cell { runs, .. } => Some(runs),
         _ => None,
     }
 }
@@ -84,7 +86,8 @@ fn attrs_of(block: &Block) -> Attrs {
         Block::Paragraph { attrs, .. }
         | Block::Heading { attrs, .. }
         | Block::Quote { attrs, .. }
-        | Block::ListItem { attrs, .. } => attrs.clone(),
+        | Block::ListItem { attrs, .. }
+        | Block::Cell { attrs, .. } => attrs.clone(),
         _ => Vec::new(),
     }
 }
@@ -109,47 +112,68 @@ fn with_runs(kind: BlockKind, runs: Vec<Run>, attrs: Attrs) -> Block {
     }
 }
 
+/// Table structure markers (table, section, row). They hold no text and take no
+/// positions, so a caret never stops on them.
+fn is_marker(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::GroupStart { tag, .. } | Block::GroupEnd { tag }
+            if matches!(tag.as_str(), "table" | "thead" | "tbody" | "tfoot" | "tr")
+    )
+}
+
 fn block_len(block: &Block) -> usize {
+    if is_marker(block) {
+        return 0;
+    }
     match runs_of(block) {
         Some(runs) => runs.iter().map(|r| r.text.chars().count()).sum(),
         None => 1,
     }
 }
 
-/// Global start offset of every block.
+/// Global start offset of every block. A marker starts where the next block starts.
 pub fn block_starts(doc: &Document) -> Vec<usize> {
     let mut starts = Vec::with_capacity(doc.blocks.len());
     let mut pos = 0;
     for block in &doc.blocks {
         starts.push(pos);
-        pos += block_len(block) + 1;
+        if !is_marker(block) {
+            pos += block_len(block) + 1;
+        }
     }
     starts
 }
 
 /// Length of the flat text view, in characters.
 pub fn total_len(doc: &Document) -> usize {
-    match doc.blocks.last() {
+    let starts = block_starts(doc);
+    match doc.blocks.iter().rposition(|b| !is_marker(b)) {
         None => 0,
-        Some(last) => block_starts(doc).last().copied().unwrap_or(0) + block_len(last),
+        Some(last) => starts[last] + block_len(&doc.blocks[last]),
     }
 }
 
-/// The block index and the offset inside it for a global position.
+/// The block index and the offset inside it for a global position. A marker is never
+/// returned: the block that starts at `pos` is.
 pub fn locate(doc: &Document, pos: usize) -> (usize, usize) {
     if doc.blocks.is_empty() {
         return (0, 0);
     }
     let pos = pos.min(total_len(doc));
     let starts = block_starts(doc);
-    let mut index = 0;
-    for (i, &start) in starts.iter().enumerate() {
-        if start <= pos {
-            index = i;
+    let mut index = None;
+    for (i, block) in doc.blocks.iter().enumerate() {
+        if is_marker(block) {
+            continue;
+        }
+        if starts[i] <= pos {
+            index = Some(i);
         } else {
             break;
         }
     }
+    let index = index.unwrap_or(0);
     (index, pos - starts[index])
 }
 
@@ -161,7 +185,7 @@ pub fn position_of(doc: &Document, block: usize, offset: usize) -> usize {
 /// The flat text view: blocks joined by `'\n'`, atomic blocks as [`OBJECT_CHAR`].
 pub fn flat_text(doc: &Document) -> String {
     let mut out = String::new();
-    for (i, block) in doc.blocks.iter().enumerate() {
+    for (i, block) in doc.blocks.iter().filter(|b| !is_marker(b)).enumerate() {
         if i > 0 {
             out.push('\n');
         }
@@ -180,6 +204,12 @@ pub fn text_between(doc: &Document, range: Range<usize>) -> String {
         .skip(range.start)
         .take(range.end - range.start)
         .collect()
+}
+
+/// Whether `pos` is inside a table cell.
+pub fn in_cell(doc: &Document, pos: usize) -> bool {
+    let (b, _) = locate(doc, pos);
+    matches!(doc.blocks.get(b), Some(Block::Cell { .. }))
 }
 
 /// Makes sure there is always at least one block.
@@ -291,7 +321,7 @@ pub fn insert_text(doc: &mut Document, pos: usize, text: &str, marks: Option<Mar
     if text.is_empty() {
         return pos.min(total_len(doc));
     }
-    if text.contains('\n') {
+    if text.contains('\n') && !in_cell(doc, pos) {
         let mut pos = pos;
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
@@ -307,10 +337,11 @@ pub fn insert_text(doc: &mut Document, pos: usize, text: &str, marks: Option<Mar
     match runs_of(&doc.blocks[b]) {
         Some(runs) => {
             let (mut head, tail) = split_runs(runs, o);
-            let inherited = match (head.last(), tail.first()) {
+            let mut inherited = match (head.last(), tail.first()) {
                 (Some(r), _) | (None, Some(r)) => r.marks.clone(),
                 _ => Marks::default(),
             };
+            inherited.anchor = None; // typed text never joins an anchor
             head.push(Run::with_marks(text, marks.unwrap_or(inherited)));
             head.extend(tail);
             *runs_of_mut(&mut doc.blocks[b]).unwrap() = normalize_runs(head);
@@ -331,6 +362,10 @@ pub fn insert_text(doc: &mut Document, pos: usize, text: &str, marks: Option<Mar
 pub fn split_block(doc: &mut Document, pos: usize) -> usize {
     ensure_nonempty(doc);
     let (b, o) = locate(doc, pos);
+    if matches!(doc.blocks[b], Block::Cell { .. }) {
+        // A cell holds one block, so Enter in it is a line break.
+        return insert_text(doc, pos, "\n", None);
+    }
     let kind = match kind_of(&doc.blocks[b]) {
         Some(kind) => kind,
         None => {
@@ -369,6 +404,19 @@ pub fn delete_range(doc: &mut Document, a: usize, b: usize) -> usize {
     }
     let (ba, oa) = locate(doc, a);
     let (bb, ob) = locate(doc, b);
+
+    if (ba..=bb).any(|i| matches!(doc.blocks[i], Block::Cell { .. })) {
+        // Cells keep their place: the text in the range goes, but no cell merges with
+        // another block, and the table's rows and columns stay.
+        for (bi, lo, hi) in spans(doc, a, b) {
+            let runs = runs_of_mut(&mut doc.blocks[bi]).expect("spans only cover text blocks");
+            let (before, _, after) = slice_runs(runs, lo, hi);
+            let mut merged = before;
+            merged.extend(after);
+            *runs = normalize_runs(merged);
+        }
+        return a.min(total_len(doc));
+    }
 
     if ba == bb {
         match runs_of(&doc.blocks[ba]) {
@@ -474,6 +522,10 @@ pub fn delete_backward(doc: &mut Document, pos: usize) -> usize {
             }
         }
     }
+    if o == 0 && matches!(doc.blocks[b], Block::Cell { .. }) {
+        // The start of a cell is a wall: backspace does not join the cell before it.
+        return pos;
+    }
     delete_range(doc, pos - 1, pos)
 }
 
@@ -520,7 +572,7 @@ pub fn set_block_kind(doc: &mut Document, a: usize, b: usize, kind: BlockKind) {
     let (ba, _) = locate(doc, a);
     let (bb, _) = locate(doc, b);
     for bi in ba..=bb {
-        if let Some(runs) = runs_of(&doc.blocks[bi]).cloned() {
+        if let (Some(runs), Some(_)) = (runs_of(&doc.blocks[bi]).cloned(), kind_of(&doc.blocks[bi])) {
             let attrs = attrs_of(&doc.blocks[bi]);
             doc.blocks[bi] = with_runs(kind, runs, attrs);
         }
@@ -530,17 +582,30 @@ pub fn set_block_kind(doc: &mut Document, a: usize, b: usize, kind: BlockKind) {
 /// Inserts an atomic block (image, rule, ...) after the block at `pos`. An empty
 /// paragraph at `pos` is replaced instead. Returns the new block's position.
 pub fn insert_block(doc: &mut Document, pos: usize, block: Block) -> usize {
+    insert_blocks(doc, pos, vec![block])
+}
+
+/// Inserts blocks after the block at `pos`, or in place of an empty paragraph there.
+/// Inside a table they go after the table. Returns the position of the first block
+/// that holds text or is atomic.
+pub fn insert_blocks(doc: &mut Document, pos: usize, blocks: Vec<Block>) -> usize {
     ensure_nonempty(doc);
-    let (b, _) = locate(doc, pos);
+    let (mut b, _) = locate(doc, pos);
+    if matches!(doc.blocks[b], Block::Cell { .. }) {
+        if let Some(table) = table_span(doc, b) {
+            b = *table.end();
+        }
+    }
     let replace = runs_of(&doc.blocks[b]).map_or(false, |_| block_len(&doc.blocks[b]) == 0);
+    let offset = blocks.iter().position(|x| !is_marker(x)).unwrap_or(0);
     let at = if replace {
-        doc.blocks[b] = block;
+        doc.blocks.splice(b..=b, blocks);
         b
     } else {
-        doc.blocks.insert(b + 1, block);
+        doc.blocks.splice(b + 1..b + 1, blocks);
         b + 1
     };
-    position_of(doc, at, 0)
+    position_of(doc, at + offset, 0)
 }
 
 /// The kind of the text block containing `pos`, if it is a text block.
@@ -563,10 +628,386 @@ pub fn marks_at(doc: &Document, pos: usize) -> Marks {
         return Marks::default();
     };
     let (head, tail) = split_runs(runs, o);
-    match (head.last(), tail.first()) {
+    let mut marks = match (head.last(), tail.first()) {
         (Some(r), _) | (None, Some(r)) => r.marks.clone(),
         _ => Marks::default(),
+    };
+    marks.anchor = None;
+    marks
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// The most rows or columns a table is made with.
+pub const MAX_TABLE: usize = 20;
+
+/// A row or column command for a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableEdit {
+    RowAbove,
+    RowBelow,
+    DeleteRow,
+    ColLeft,
+    ColRight,
+    DeleteCol,
+    DeleteTable,
+}
+
+/// A cell of a table: its block index, its row, its first column and how many columns
+/// it spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellAt {
+    pub block: usize,
+    pub row: usize,
+    pub col: usize,
+    pub span: usize,
+}
+
+fn is_table_start(block: &Block) -> bool {
+    matches!(block, Block::GroupStart { tag, .. } if tag == "table")
+}
+
+fn is_table_end(block: &Block) -> bool {
+    matches!(block, Block::GroupEnd { tag } if tag == "table")
+}
+
+/// The block indices of the table that holds block `b`, from its start to its end.
+pub fn table_span(doc: &Document, b: usize) -> Option<RangeInclusive<usize>> {
+    if b >= doc.blocks.len() {
+        return None;
     }
+    let start = (0..=b).rev().find(|&i| is_table_start(&doc.blocks[i]))?;
+    let end = (start..doc.blocks.len()).find(|&i| is_table_end(&doc.blocks[i]))?;
+    (end >= b).then_some(start..=end)
+}
+
+/// The table that is the `n`th one in the chapter.
+fn nth_table(doc: &Document, n: usize) -> Option<RangeInclusive<usize>> {
+    let start = (0..doc.blocks.len()).filter(|&i| is_table_start(&doc.blocks[i])).nth(n)?;
+    table_span(doc, start)
+}
+
+/// Row ranges of a table: the block index of each row's start and end.
+fn row_spans(doc: &Document, table: &RangeInclusive<usize>) -> Vec<RangeInclusive<usize>> {
+    let mut out = Vec::new();
+    let mut open = None;
+    for i in table.clone() {
+        match &doc.blocks[i] {
+            Block::GroupStart { tag, .. } if tag == "tr" => open = Some(i),
+            Block::GroupEnd { tag } if tag == "tr" => {
+                if let Some(start) = open.take() {
+                    out.push(start..=i);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn colspan(attrs: &Attrs) -> usize {
+    attr(attrs, "colspan")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Sets a cell's column span. A span of one is the default, so the attribute is removed.
+fn set_span(attrs: &mut Attrs, span: usize) {
+    if span > 1 {
+        set_attr(attrs, "colspan", span.to_string());
+    } else {
+        attrs.retain(|(k, _)| k != "colspan");
+    }
+}
+
+/// Every cell of a table, in order, with its row and first column.
+pub fn cell_grid(doc: &Document, table: &RangeInclusive<usize>) -> Vec<CellAt> {
+    let mut out = Vec::new();
+    let mut rows = 0usize;
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for i in table.clone() {
+        match &doc.blocks[i] {
+            Block::GroupStart { tag, .. } if tag == "tr" => {
+                row = rows;
+                rows += 1;
+                col = 0;
+            }
+            Block::Cell { attrs, .. } => {
+                let span = colspan(attrs);
+                out.push(CellAt { block: i, row, col, span });
+                col += span;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn blank_cell() -> Block {
+    Block::Cell {
+        header: false,
+        runs: Vec::new(),
+        attrs: Vec::new(),
+    }
+}
+
+/// A row with `cols` empty cells, as blocks.
+fn blank_row(cols: usize) -> Vec<Block> {
+    let mut row = vec![Block::GroupStart {
+        tag: "tr".into(),
+        attrs: Vec::new(),
+    }];
+    row.extend((0..cols).map(|_| blank_cell()));
+    row.push(Block::GroupEnd { tag: "tr".into() });
+    row
+}
+
+/// Inserts a table of `rows` by `cols` after the block at `pos`, or in place of an empty
+/// paragraph there. The first row holds header cells. The caret goes to the first cell.
+/// A table at the end of the chapter is followed by an empty paragraph, so the caret can
+/// leave it.
+pub fn insert_table(doc: &mut Document, pos: usize, rows: usize, cols: usize) -> usize {
+    let rows = rows.clamp(1, MAX_TABLE);
+    let cols = cols.clamp(1, MAX_TABLE);
+    let mut blocks = vec![Block::GroupStart {
+        tag: "table".into(),
+        attrs: Vec::new(),
+    }];
+    for r in 0..rows {
+        blocks.push(Block::GroupStart {
+            tag: "tr".into(),
+            attrs: Vec::new(),
+        });
+        for _ in 0..cols {
+            blocks.push(Block::Cell {
+                header: r == 0,
+                runs: Vec::new(),
+                attrs: Vec::new(),
+            });
+        }
+        blocks.push(Block::GroupEnd { tag: "tr".into() });
+    }
+    blocks.push(Block::GroupEnd { tag: "table".into() });
+    let caret = insert_blocks(doc, pos, blocks);
+    if matches!(doc.blocks.last(), Some(Block::GroupEnd { tag }) if tag == "table") {
+        doc.blocks.push(Block::para(Vec::new()));
+    }
+    caret
+}
+
+/// The start of the cell before (`forward == false`) or after the cell holding `pos`, in
+/// the same table. `None` at the table's edge, or when `pos` is not in a cell.
+pub fn adjacent_cell(doc: &Document, pos: usize, forward: bool) -> Option<usize> {
+    if doc.blocks.is_empty() {
+        return None;
+    }
+    let (b, _) = locate(doc, pos);
+    if !matches!(doc.blocks[b], Block::Cell { .. }) {
+        return None;
+    }
+    let table = table_span(doc, b)?;
+    let cells = cell_grid(doc, &table);
+    let i = cells.iter().position(|c| c.block == b)?;
+    let j = if forward { i + 1 } else { i.checked_sub(1)? };
+    cells.get(j).map(|c| position_of(doc, c.block, 0))
+}
+
+/// The position of the cell at (`row`, `col`) in `table`, or the nearest cell in that row,
+/// or the table's first cell.
+fn caret_in(doc: &Document, table: &RangeInclusive<usize>, row: usize, col: usize) -> usize {
+    let grid = cell_grid(doc, table);
+    let row_cells: Vec<CellAt> = grid.iter().filter(|c| c.row == row).copied().collect();
+    let pick = row_cells
+        .iter()
+        .find(|c| c.col <= col && col < c.col + c.span)
+        .or_else(|| row_cells.iter().rev().find(|c| c.col <= col))
+        .or_else(|| row_cells.first())
+        .or_else(|| grid.first());
+    match pick {
+        Some(c) => position_of(doc, c.block, 0),
+        None => position_of(doc, *table.start(), 0),
+    }
+}
+
+/// Changes the rows or columns of the table that holds `pos`. Returns the caret: the same
+/// cell where it still exists. Outside a table nothing changes.
+pub fn table_edit(doc: &mut Document, pos: usize, edit: TableEdit) -> usize {
+    ensure_nonempty(doc);
+    let (b, _) = locate(doc, pos);
+    let Some(table) = table_span(doc, b) else {
+        return pos;
+    };
+    let grid = cell_grid(doc, &table);
+    let Some(here) = grid.iter().find(|c| c.block == b).copied() else {
+        return pos;
+    };
+    let number = (0..*table.start())
+        .filter(|&i| is_table_start(&doc.blocks[i]))
+        .count();
+    let rows = row_spans(doc, &table);
+    let ncols = grid.iter().map(|c| c.col + c.span).max().unwrap_or(1);
+    let (row, col) = (here.row, here.col);
+
+    let delete_table = match edit {
+        TableEdit::DeleteTable => true,
+        TableEdit::DeleteRow => rows.len() <= 1,
+        TableEdit::DeleteCol => ncols <= 1,
+        _ => false,
+    };
+    if delete_table {
+        let start = *table.start();
+        doc.blocks.drain(table);
+        ensure_nonempty(doc);
+        return position_of(doc, start.min(doc.blocks.len() - 1), 0);
+    }
+
+    let mut caret = (row, col);
+    match edit {
+        TableEdit::RowAbove | TableEdit::RowBelow => {
+            let span = rows[row].clone();
+            let at = if edit == TableEdit::RowAbove { *span.start() } else { *span.end() + 1 };
+            doc.blocks.splice(at..at, blank_row(ncols));
+            caret.0 = row + usize::from(edit == TableEdit::RowAbove);
+        }
+        TableEdit::DeleteRow => {
+            doc.blocks.drain(rows[row].clone());
+            caret.0 = row.min(rows.len() - 2);
+        }
+        TableEdit::ColLeft | TableEdit::ColRight => {
+            let x = if edit == TableEdit::ColLeft { col } else { col + here.span };
+            // Rows are changed from the last one up, so the indices still to use stay valid.
+            for r in (0..rows.len()).rev() {
+                let cells: Vec<CellAt> = grid.iter().filter(|c| c.row == r).copied().collect();
+                if let Some(wide) = cells.iter().find(|c| c.col < x && x < c.col + c.span) {
+                    // The new column falls inside a spanning cell: that cell grows instead.
+                    if let Block::Cell { attrs, .. } = &mut doc.blocks[wide.block] {
+                        set_span(attrs, wide.span + 1);
+                    }
+                } else {
+                    let at = cells
+                        .iter()
+                        .find(|c| c.col >= x)
+                        .map_or(*rows[r].end(), |c| c.block);
+                    doc.blocks.insert(at, blank_cell());
+                }
+            }
+            caret.1 = col + usize::from(edit == TableEdit::ColLeft);
+        }
+        TableEdit::DeleteCol => {
+            for r in (0..rows.len()).rev() {
+                let cells: Vec<CellAt> = grid.iter().filter(|c| c.row == r).copied().collect();
+                let mut removed = 0usize;
+                for c in cells.iter().rev() {
+                    if c.col <= col && col < c.col + c.span {
+                        if c.span > 1 {
+                            if let Block::Cell { attrs, .. } = &mut doc.blocks[c.block] {
+                                set_span(attrs, c.span - 1);
+                            }
+                        } else {
+                            doc.blocks.remove(c.block);
+                            removed += 1;
+                        }
+                    }
+                }
+                if removed == cells.len() {
+                    // The row has no cells left: its markers go too.
+                    let end = *rows[r].end() - removed;
+                    doc.blocks.drain(*rows[r].start()..=end);
+                }
+            }
+        }
+        TableEdit::DeleteTable => {}
+    }
+
+    match nth_table(doc, number) {
+        Some(table) => caret_in(doc, &table, caret.0, caret.1),
+        None => pos,
+    }
+}
+
+/// Tab in the last cell of a table: adds a row below it and returns the start of that
+/// row's first cell.
+pub fn add_row_for_tab(doc: &mut Document, pos: usize) -> usize {
+    let caret = table_edit(doc, pos, TableEdit::RowBelow);
+    let (b, _) = locate(doc, caret);
+    let Some(table) = table_span(doc, b) else {
+        return caret;
+    };
+    let grid = cell_grid(doc, &table);
+    let last_row = grid.iter().map(|c| c.row).max().unwrap_or(0);
+    grid.iter()
+        .find(|c| c.row == last_row)
+        .map_or(caret, |c| position_of(doc, c.block, 0))
+}
+
+/// The link under `pos`, with the whole stretch of text that carries the same link (in
+/// global positions). A caret just after a link counts as inside it.
+pub fn link_at(doc: &Document, pos: usize) -> Option<(String, Range<usize>)> {
+    if doc.blocks.is_empty() {
+        return None;
+    }
+    let (b, o) = locate(doc, pos);
+    let runs = runs_of(&doc.blocks[b])?;
+    let links: Vec<Option<&str>> = runs
+        .iter()
+        .flat_map(|r| std::iter::repeat(r.marks.link.as_deref()).take(r.text.chars().count()))
+        .collect();
+    let at = if links.get(o).copied().flatten().is_some() {
+        o
+    } else if o > 0 && links.get(o - 1).copied().flatten().is_some() {
+        o - 1
+    } else {
+        return None;
+    };
+    let href = links[at]?;
+    let mut lo = at;
+    while lo > 0 && links[lo - 1] == Some(href) {
+        lo -= 1;
+    }
+    let mut hi = at + 1;
+    while hi < links.len() && links[hi] == Some(href) {
+        hi += 1;
+    }
+    let start = position_of(doc, b, 0);
+    Some((href.to_string(), start + lo..start + hi))
+}
+
+/// Where the element with `id` starts: a block with that id, or a span or anchor inside
+/// a block. `None` if no element has the id.
+pub fn position_of_id(doc: &Document, id: &str) -> Option<usize> {
+    for (b, block) in doc.blocks.iter().enumerate() {
+        let attrs = match block {
+            Block::Paragraph { attrs, .. }
+            | Block::Heading { attrs, .. }
+            | Block::Quote { attrs, .. }
+            | Block::ListItem { attrs, .. }
+            | Block::Cell { attrs, .. }
+            | Block::Image { attrs, .. }
+            | Block::GroupStart { attrs, .. } => Some(attrs),
+            _ => None,
+        };
+        if attrs.and_then(|a| attr(a, "id")) == Some(id) {
+            return Some(position_of(doc, b, 0));
+        }
+        if let Some(runs) = runs_of(block) {
+            let mut offset = 0;
+            for run in runs {
+                let found = [run.marks.span.as_ref(), run.marks.anchor.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|a| attr(a, "id") == Some(id));
+                if found {
+                    return Some(position_of(doc, b, offset));
+                }
+                offset += run.text.chars().count();
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -874,5 +1315,185 @@ mod attr_tests {
         assert!(!d.blocks.iter().any(|b| matches!(b, Block::GroupEnd { .. })));
         assert!(!d.blocks.iter().any(|b| matches!(b, Block::GroupStart { .. })));
         assert!(d.blocks.iter().any(|b| matches!(b, Block::Paragraph { .. })));
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use crate::from_xhtml;
+
+    fn doc(body: &str) -> Document {
+        from_xhtml(&format!("<html><head><title>t</title></head><body>{body}</body></html>")).unwrap()
+    }
+
+    /// A paragraph, a 2 x 2 table (header row A B, then 1 2), and a paragraph.
+    const TABLE: &str = "<p>x</p><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table><p>y</p>";
+
+    /// Block index of the `n`th cell.
+    fn cell_block(d: &Document, n: usize) -> usize {
+        (0..d.blocks.len())
+            .filter(|&i| matches!(d.blocks[i], Block::Cell { .. }))
+            .nth(n)
+            .unwrap()
+    }
+
+    fn cell_pos(d: &Document, n: usize) -> usize {
+        position_of(d, cell_block(d, n), 0)
+    }
+
+    fn cell_count(d: &Document) -> usize {
+        d.blocks.iter().filter(|b| matches!(b, Block::Cell { .. })).count()
+    }
+
+    fn cell_text(d: &Document, n: usize) -> String {
+        match &d.blocks[cell_block(d, n)] {
+            Block::Cell { runs, .. } => runs.iter().map(|r| r.text.as_str()).collect(),
+            other => panic!("expected a cell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_markers_take_no_positions() {
+        let d = doc(TABLE);
+        assert_eq!(flat_text(&d), "x\nA\nB\n1\n2\ny");
+        assert_eq!(total_len(&d), 11);
+        assert_eq!(locate(&d, cell_pos(&d, 0)), (cell_block(&d, 0), 0));
+    }
+
+    #[test]
+    fn typing_goes_into_the_cell() {
+        let mut d = doc(TABLE);
+        let at = cell_pos(&d, 0) + 1;
+        let caret = insert_text(&mut d, at, "Z", None);
+        assert_eq!(cell_text(&d, 0), "AZ");
+        assert_eq!(caret, at + 1);
+        assert_eq!(cell_count(&d), 4);
+    }
+
+    #[test]
+    fn enter_in_a_cell_is_a_line_break() {
+        let mut d = doc(TABLE);
+        let at = cell_pos(&d, 0) + 1;
+        split_block(&mut d, at);
+        assert_eq!(cell_count(&d), 4);
+        assert_eq!(cell_text(&d, 0), "A\n");
+    }
+
+    #[test]
+    fn backspace_at_a_cell_start_does_nothing() {
+        let mut d = doc(TABLE);
+        let before = d.clone();
+        let at = cell_pos(&d, 1);
+        assert_eq!(delete_backward(&mut d, at), at);
+        assert_eq!(d, before);
+    }
+
+    #[test]
+    fn selections_across_cells_clear_text_and_keep_the_table() {
+        let mut d = doc(TABLE);
+        let a = cell_pos(&d, 0);
+        let b = cell_pos(&d, 3) + 1;
+        delete_range(&mut d, a, b);
+        assert_eq!(cell_count(&d), 4);
+        for n in 0..4 {
+            assert_eq!(cell_text(&d, n), "");
+        }
+        assert!(d.blocks.iter().any(|b| matches!(b, Block::GroupStart { tag, .. } if tag == "table")));
+        assert_eq!(flat_text(&d), "x\n\n\n\n\ny");
+    }
+
+    #[test]
+    fn row_insert_keeps_the_caret_in_its_cell() {
+        let mut d = doc(TABLE);
+        let at = cell_pos(&d, 2);
+        let caret = table_edit(&mut d, at, TableEdit::RowBelow);
+        assert_eq!(cell_count(&d), 6);
+        assert_eq!(caret, at);
+    }
+
+    #[test]
+    fn columns_add_and_remove_in_every_row() {
+        let mut d = doc(TABLE);
+        let at = cell_pos(&d, 0);
+        table_edit(&mut d, at, TableEdit::ColRight);
+        assert_eq!(cell_count(&d), 6);
+        let at = cell_pos(&d, 0);
+        table_edit(&mut d, at, TableEdit::DeleteCol);
+        assert_eq!(cell_count(&d), 4);
+        assert_eq!(cell_text(&d, 0), "");
+    }
+
+    #[test]
+    fn a_new_column_inside_a_spanning_cell_widens_it() {
+        let mut d = doc("<table><tr><th colspan=\"2\">A</th></tr><tr><td>1</td><td>2</td></tr></table>");
+        let at = cell_pos(&d, 1);
+        table_edit(&mut d, at, TableEdit::ColRight);
+        assert_eq!(cell_count(&d), 4);
+        match &d.blocks[cell_block(&d, 0)] {
+            Block::Cell { attrs, .. } => assert_eq!(attr(attrs, "colspan"), Some("3")),
+            other => panic!("expected a cell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deleting_a_table_leaves_the_text_around_it() {
+        let mut d = doc(TABLE);
+        let at = cell_pos(&d, 0);
+        table_edit(&mut d, at, TableEdit::DeleteTable);
+        assert_eq!(flat_text(&d), "x\ny");
+    }
+
+    #[test]
+    fn a_table_at_the_end_gets_a_paragraph_after_it() {
+        let mut d = doc("<p>x</p>");
+        let at = position_of(&d, 0, 1);
+        let caret = insert_table(&mut d, at, 2, 2);
+        assert!(matches!(d.blocks.last(), Some(Block::Paragraph { .. })));
+        assert_eq!(cell_count(&d), 4);
+        assert_eq!(caret, position_of(&d, cell_block(&d, 0), 0));
+        assert!(matches!(d.blocks[cell_block(&d, 0)], Block::Cell { header: true, .. }));
+    }
+
+    #[test]
+    fn blocks_inserted_in_a_table_go_after_it() {
+        let mut d = doc(TABLE);
+        let at = cell_pos(&d, 1);
+        insert_block(&mut d, at, Block::HorizontalRule);
+        let end = d
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::GroupEnd { tag } if tag == "table"))
+            .unwrap();
+        assert!(matches!(d.blocks[end + 1], Block::HorizontalRule));
+    }
+
+    #[test]
+    fn tab_moves_between_cells_in_order() {
+        let d = doc(TABLE);
+        assert_eq!(adjacent_cell(&d, cell_pos(&d, 0), true), Some(cell_pos(&d, 1)));
+        assert_eq!(adjacent_cell(&d, cell_pos(&d, 3), true), None);
+        assert_eq!(adjacent_cell(&d, cell_pos(&d, 1), false), Some(cell_pos(&d, 0)));
+        assert_eq!(adjacent_cell(&d, position_of(&d, 0, 0), true), None);
+    }
+
+    #[test]
+    fn links_are_found_by_position() {
+        let d = doc(r#"<p>see <a href="a.html">this</a> there <a id="p5"/>end</p>"#);
+        assert_eq!(link_at(&d, 6), Some(("a.html".to_string(), 4..8)));
+        assert_eq!(link_at(&d, 0), None);
+        assert_eq!(position_of_id(&d, "p5"), Some(15));
+        assert_eq!(position_of_id(&d, "missing"), None);
+    }
+
+    #[test]
+    fn typing_after_an_anchor_does_not_join_it() {
+        let mut d = doc(r#"<p><a id="n">x</a></p>"#);
+        insert_text(&mut d, 1, "y", None);
+        let runs = match &d.blocks[0] {
+            Block::Paragraph { runs, .. } => runs.clone(),
+            other => panic!("expected a paragraph, got {other:?}"),
+        };
+        assert!(runs.iter().find(|r| r.text == "y").unwrap().marks.anchor.is_none());
     }
 }

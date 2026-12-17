@@ -4,7 +4,7 @@
 //! tabs, and the rules for keeping the editors and the project in step.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::{
@@ -13,7 +13,7 @@ use gpui::{
     Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions,
 };
-use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark};
+use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark, TableEdit};
 use spine_epub::{apply_package_file, check_href, package_file, Asset, Chapter, Metadata, Project};
 use spine_script::Request;
 
@@ -21,9 +21,10 @@ use crate::editor::input::TextInput;
 use crate::prefs::ChatModel;
 use crate::editor::raw::RawEditor;
 use crate::editor::rich::RichEditor;
-use crate::editor::EditorChanged;
+use crate::editor::{EditorChanged, LinkHover, LinkRequest, OpenLink};
 use crate::toast::{Level, ToastQueue};
 use crate::explorer::{self, Node};
+use crate::recent;
 use crate::rename;
 use crate::templates;
 
@@ -176,6 +177,12 @@ pub enum Format {
     Undo,
     Redo,
     Image,
+    /// Opens the link dialog for the selection or the link at the caret.
+    Link,
+    /// Opens the table size dialog.
+    Table,
+    /// A row or column command for the table at the caret.
+    TableEdit(TableEdit),
 }
 
 /// Metadata fields that can be edited from the metadata view.
@@ -297,6 +304,10 @@ pub enum Cmd {
     NewEpub,
     /// Opens an EPUB file with the file dialog.
     OpenEpub,
+    /// Opens a book from File > Open Recent.
+    OpenRecent(PathBuf),
+    /// Empties File > Open Recent.
+    ClearRecent,
     Save,
     /// Saves to a new `.epub` file, leaving the open file alone.
     SaveAs,
@@ -338,6 +349,10 @@ pub enum Cmd {
     ChatNew,
     /// Chooses the model the chat uses, and saves it.
     SetChatModel(ChatModel),
+    /// Shows a saved conversation, by id, and resumes it on the next message.
+    ChatOpen(String),
+    /// Deletes a saved conversation, by id.
+    ChatDelete(String),
 }
 
 impl Cmd {
@@ -364,6 +379,8 @@ impl Cmd {
                 | Cmd::ChatStop
                 | Cmd::ChatNew
                 | Cmd::SetChatModel(_)
+                | Cmd::ChatOpen(_)
+                | Cmd::ChatDelete(_)
                 | Cmd::OpenScript(_)
                 | Cmd::ShowShortcuts
                 | Cmd::Quit
@@ -376,6 +393,8 @@ impl Cmd {
             self,
             Cmd::NewEpub
                 | Cmd::OpenEpub
+                | Cmd::OpenRecent(_)
+                | Cmd::ClearRecent
                 | Cmd::Quit
                 | Cmd::ShowShortcuts
                 | Cmd::ToggleSidebar
@@ -389,12 +408,18 @@ impl Cmd {
                 | Cmd::ChatStop
                 | Cmd::ChatNew
                 | Cmd::SetChatModel(_)
+                | Cmd::ChatOpen(_)
+                | Cmd::ChatDelete(_)
         )
     }
 }
 
 pub enum PromptKind {
     EditField(Field),
+    /// The address of the link at the caret or of the selection.
+    SetLink,
+    /// The rows and columns of a new table, such as "3x3".
+    InsertTable,
 }
 
 /// What the explorer's text box is for.
@@ -551,6 +576,10 @@ pub struct Workspace {
     pub menu: Option<ContextMenu>,
     /// Index into [`MENUS`] of the open menu-bar dropdown.
     pub menu_bar: Option<usize>,
+    /// Whether File > Open Recent's list is showing beside its row.
+    pub menu_sub: bool,
+    /// The books opened lately, most recent first (see [`recent`]).
+    pub recent: Vec<PathBuf>,
     pub prompt: Option<Prompt>,
     /// The text box in the explorer for a name being typed, if one is open.
     pub inline: Option<InlineEdit>,
@@ -560,6 +589,8 @@ pub struct Workspace {
     pub output_scroll: ScrollHandle,
     /// A message for the status bar, replaced by the next command.
     pub message: Option<SharedString>,
+    /// The link under the pointer in the page, shown in the status bar while it is there.
+    pub link_hint: Option<String>,
     /// Toast notices showing over the window.
     pub toasts: ToastQueue,
     /// Wakes the window when the next toast expires: the expiry it is set for, and the task.
@@ -747,12 +778,15 @@ impl Workspace {
             empty_folders: BTreeSet::new(),
             menu: None,
             menu_bar: None,
+            menu_sub: false,
+            recent: recent::load(),
             prompt: None,
             inline: None,
             problems: Vec::new(),
             output: Vec::new(),
             output_scroll: ScrollHandle::new(),
             message: None,
+            link_hint: None,
             toasts: ToastQueue::default(),
             toast_timer: None,
             reader: None,
@@ -1076,7 +1110,9 @@ impl Workspace {
             Cmd::ChatStop => self.chat_stop(cx),
             Cmd::ChatNew => self.chat_new(cx),
             Cmd::SetChatModel(model) => self.set_chat_model(model, cx),
-            Cmd::Format(format) => self.format(format, cx),
+            Cmd::ChatOpen(id) => self.chat_open(id, cx),
+            Cmd::ChatDelete(id) => self.chat_delete(id, cx),
+            Cmd::Format(format) => self.format(format, window, cx),
             Cmd::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
                 cx.notify();
@@ -1103,6 +1139,12 @@ impl Workspace {
             }
             Cmd::NewEpub => self.new_epub(window, cx),
             Cmd::OpenEpub => self.open_epub(window, cx),
+            Cmd::OpenRecent(path) => self.open_epub_path(path, window, cx),
+            Cmd::ClearRecent => {
+                self.recent.clear();
+                recent::save(&self.recent);
+                cx.notify();
+            }
             Cmd::Save => {
                 // Ctrl+S in a script tab saves that script; anywhere else it saves the book.
                 if !self.save_active_script(cx) {
@@ -1123,7 +1165,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn format(&mut self, format: Format, cx: &mut Context<Self>) {
+    fn format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pretty) = self.active_pretty() else {
             return;
         };
@@ -1133,6 +1175,16 @@ impl Workspace {
             Format::Toggle(kind) => pretty.update(cx, |e, cx| e.toggle_kind(kind, cx)),
             Format::Undo => pretty.update(cx, |e, cx| e.undo(cx)),
             Format::Redo => pretty.update(cx, |e, cx| e.redo(cx)),
+            Format::Link => self.edit_link(window, cx),
+            Format::Table => self.open_prompt(
+                PromptKind::InsertTable,
+                "3x3",
+                "Insert table",
+                "Rows and columns, such as 3x3 (up to 20 each)",
+                window,
+                cx,
+            ),
+            Format::TableEdit(edit) => pretty.update(cx, |e, cx| e.edit_table(edit, cx)),
             Format::Image => {
                 let picked = rfd::FileDialog::new()
                     .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg"])
@@ -1166,6 +1218,7 @@ impl Workspace {
         let raw_text = to_xhtml(&doc);
         let pretty = cx.new(|cx| RichEditor::new(cx, doc));
         let raw = cx.new(|cx| RawEditor::new(cx, raw_text));
+        let link_chapter = href.to_string();
         let subs = vec![
             cx.subscribe(&pretty, |this: &mut Workspace, _, _: &EditorChanged, cx| {
                 // Images inserted in the page become project assets now, so the reader can show them.
@@ -1174,6 +1227,16 @@ impl Workspace {
             }),
             cx.subscribe(&raw, |this: &mut Workspace, _, _: &EditorChanged, cx| {
                 this.mark_dirty(cx)
+            }),
+            cx.subscribe_in(&pretty, window, move |this: &mut Workspace, _, event: &OpenLink, window, cx| {
+                this.follow_link(&link_chapter, &event.0, window, cx)
+            }),
+            cx.subscribe_in(&pretty, window, |this: &mut Workspace, _, event: &LinkHover, _, cx| {
+                this.link_hint = event.0.as_ref().map(|href| format!("Ctrl+click to open: {href}"));
+                cx.notify();
+            }),
+            cx.subscribe_in(&pretty, window, |this: &mut Workspace, _, _: &LinkRequest, window, cx| {
+                this.edit_link(window, cx)
             }),
         ];
         self.tabs.push(TabKind::Chapter {
@@ -2003,8 +2066,86 @@ impl Workspace {
                 // The dialog took the keyboard; give it back so the shortcuts work again.
                 self.focus_active_tab(window, cx);
             }
+            PromptKind::SetLink => {
+                let href = (!text.is_empty()).then_some(text);
+                if let Some(pretty) = self.active_pretty() {
+                    pretty.update(cx, |e, cx| e.set_link(href, cx));
+                }
+                self.focus_active_tab(window, cx);
+            }
+            PromptKind::InsertTable => match parse_table_size(&text) {
+                Some((rows, cols)) => {
+                    if let Some(pretty) = self.active_pretty() {
+                        pretty.update(cx, |e, cx| e.insert_table(rows, cols, cx));
+                    }
+                    self.focus_active_tab(window, cx);
+                }
+                None => self.fail("Enter a size such as 3x3, up to 20 by 20"),
+            },
         }
         cx.notify();
+    }
+
+    /// Opens the link dialog for the link at the caret, or for the selection.
+    fn edit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pretty) = self.active_pretty() else {
+            return;
+        };
+        let initial = pretty.read(cx).link_target().unwrap_or_default();
+        self.open_prompt(
+            PromptKind::SetLink,
+            &initial,
+            "Link",
+            "Address: https://..., mailto:..., or another chapter. Leave empty to remove the link.",
+            window,
+            cx,
+        );
+    }
+
+    /// Follows a link clicked in `chapter`. Web and mail addresses open outside the app,
+    /// `#id` jumps within the chapter, and other addresses open the chapter they name.
+    fn follow_link(&mut self, chapter: &str, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if ["http:", "https:", "mailto:"].iter().any(|scheme| href.starts_with(scheme)) {
+            cx.open_url(href);
+            return;
+        }
+        if let Some(id) = href.strip_prefix('#') {
+            self.jump_to_id(chapter, id, window, cx);
+            return;
+        }
+        let (path, fragment) = match href.split_once('#') {
+            Some((path, fragment)) => (path, Some(fragment)),
+            None => (href, None),
+        };
+        let target = crate::reader::resolve_href(chapter, path)
+            .filter(|t| self.project.chapters.iter().any(|c| &c.href == t));
+        let Some(target) = target else {
+            self.fail(format!("No chapter for link: {href}"));
+            return;
+        };
+        self.open_chapter(&target, View::Pretty, window, cx);
+        if let Some(id) = fragment {
+            self.jump_to_id(&target, id, window, cx);
+        }
+    }
+
+    /// Moves the caret of the open page for `chapter` to the element with `id`.
+    fn jump_to_id(&mut self, chapter: &str, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let pretty = self.tabs.iter().find_map(|t| match t {
+            TabKind::Chapter { href, pretty, .. } if href == chapter => Some(pretty.clone()),
+            _ => None,
+        });
+        let Some(pretty) = pretty else {
+            self.fail(format!("No chapter for link: {chapter}"));
+            return;
+        };
+        match spine_doc::position_of_id(pretty.read(cx).document(), id) {
+            Some(pos) => {
+                pretty.update(cx, |e, cx| e.go_to(pos, cx));
+                self.focus_active_tab(window, cx);
+            }
+            None => self.fail(format!("No place with id \"{id}\" in this chapter")),
+        }
     }
 
     pub fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
@@ -2122,6 +2263,7 @@ impl Workspace {
         spine_epub::ensure_identifier(&mut self.project);
         spine_epub::export_epub(&self.project, &path).map_err(|err| format!("Save failed: {err}"))?;
         self.log(format!("Saved {}", path.display()));
+        self.remember(&path);
         self.file = Some(path);
         self.dirty = false;
         Ok(())
@@ -2168,6 +2310,7 @@ impl Workspace {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                self.remember(&path);
                 self.load_book(project, Some(path));
                 for note in &report.notes {
                     self.log(note.clone());
@@ -2200,8 +2343,26 @@ impl Workspace {
                     self.open_chapter(&first, View::Pretty, window, cx);
                 }
             }
-            Err(err) => self.fail(format!("Could not open: {err}")),
+            Err(err) => {
+                // A file that is gone is dropped from the list, so it stops being offered.
+                if !path.exists() {
+                    self.forget(&path);
+                }
+                self.fail(format!("Could not open: {err}"));
+            }
         }
+    }
+
+    /// Moves `path` to the top of File > Open Recent and saves the list.
+    fn remember(&mut self, path: &Path) {
+        recent::push(&mut self.recent, path);
+        recent::save(&self.recent);
+    }
+
+    /// Drops `path` from File > Open Recent and saves the list.
+    fn forget(&mut self, path: &Path) {
+        recent::remove(&mut self.recent, path);
+        recent::save(&self.recent);
     }
 
     /// Runs epubcheck on the book as it is now and lists its findings.
@@ -2389,6 +2550,32 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
     }
 }
 
+/// Reads a table size such as "3x3" as rows and columns. Each must be from 1 to `MAX_TABLE`.
+fn parse_table_size(text: &str) -> Option<(usize, usize)> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (rows, cols) = lower.split_once('x')?;
+    let rows: usize = rows.trim().parse().ok()?;
+    let cols: usize = cols.trim().parse().ok()?;
+    let fits = |n: usize| (1..=spine_doc::MAX_TABLE).contains(&n);
+    (fits(rows) && fits(cols)).then_some((rows, cols))
+}
+
+#[cfg(test)]
+mod table_size_tests {
+    use super::parse_table_size;
+
+    #[test]
+    fn sizes_are_rows_then_columns_within_limits() {
+        assert_eq!(parse_table_size("3x3"), Some((3, 3)));
+        assert_eq!(parse_table_size(" 2 X 5 "), Some((2, 5)));
+        assert_eq!(parse_table_size("20x1"), Some((20, 1)));
+        assert_eq!(parse_table_size("0x3"), None);
+        assert_eq!(parse_table_size("21x2"), None);
+        assert_eq!(parse_table_size("3"), None);
+        assert_eq!(parse_table_size("axb"), None);
+    }
+}
+
 const SHORTCUTS: &[&str] = &[
     "F2  Rename the selected file or folder",
     "Ctrl+N  New EPUB",
@@ -2398,6 +2585,8 @@ const SHORTCUTS: &[&str] = &[
     "F7  Validate with epubcheck",
     "Ctrl+Z / Ctrl+Y  Undo / redo",
     "Ctrl+B / Ctrl+I / Ctrl+U  Bold / italic / underline",
+    "Ctrl+K  Add, edit or remove a link",
+    "Tab / Shift+Tab  Next / previous table cell",
     "Ctrl+J  Toggle panel",
     "Ctrl+W  Close tab",
     "Ctrl+Q  Quit",
@@ -2444,7 +2633,15 @@ mod book_tests {
 
     #[test]
     fn only_file_and_app_commands_work_without_a_book() {
-        for cmd in [Cmd::NewEpub, Cmd::OpenEpub, Cmd::Quit, Cmd::ShowShortcuts, Cmd::TogglePanel] {
+        for cmd in [
+            Cmd::NewEpub,
+            Cmd::OpenEpub,
+            Cmd::OpenRecent(PathBuf::new()),
+            Cmd::ClearRecent,
+            Cmd::Quit,
+            Cmd::ShowShortcuts,
+            Cmd::TogglePanel,
+        ] {
             assert!(!cmd.needs_book(), "{cmd:?} should work without a book");
         }
         for cmd in [Cmd::Save, Cmd::SaveAs, Cmd::NewChapter, Cmd::Validate, Cmd::OpenMetadata] {

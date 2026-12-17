@@ -9,3 +9,15 @@ pub mod rich;
 /// Emitted by an editor after its content changes (not for caret movement).
 #[derive(Clone, Copy, Debug)]
 pub struct EditorChanged;
+
+/// Emitted when Ctrl+click lands on a link: the link's address.
+#[derive(Clone, Debug)]
+pub struct OpenLink(pub String);
+
+/// Emitted when the link under the pointer changes; `None` when no link is under it.
+#[derive(Clone, Debug)]
+pub struct LinkHover(pub Option<String>);
+
+/// Emitted when Ctrl+K asks for the link address at the caret.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkRequest;

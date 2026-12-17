@@ -55,6 +55,9 @@ pub enum Block {
     /// One list item. Consecutive items with the same `ordered` flag share one list.
     ListItem { ordered: bool, runs: Vec<Run>, attrs: Attrs },
     Image { src: String, alt: String, attrs: Attrs },
+    /// One table cell (`td`, or `th` when `header`). Cells sit inside the groups a
+    /// table is flattened into (see [`Block::GroupStart`]).
+    Cell { header: bool, runs: Vec<Run>, attrs: Attrs },
     HorizontalRule,
     CodeBlock(String),
     /// Opens a container element that holds editable blocks (`div`, `section`,
@@ -106,7 +109,14 @@ pub struct Marks {
     /// Attributes of a `<span>` wrapping the run. A plain span (no attributes)
     /// carries no mark and is dropped.
     pub span: Option<Attrs>,
+    /// Attributes of an `<a>` without `href`, which marks a place in the text (an
+    /// anchor). An empty anchor is a single [`ANCHOR_CHAR`] placeholder run.
+    pub anchor: Option<Attrs>,
 }
+
+/// Stands in for an empty anchor (`<a id="x"/>`), so the anchor has a place in the
+/// text. It is never written out as text.
+pub const ANCHOR_CHAR: char = '\u{200B}';
 
 impl Run {
     pub fn plain(text: impl Into<String>) -> Self {

@@ -178,6 +178,7 @@ impl Workspace {
                 self.check_discard(discard)?;
                 self.dirty = false;
                 self.new_epub(window, cx);
+                self.note_agent_opened_book();
                 Ok("Started a new book.".into())
             }
             Op::ValidateBook => {
@@ -271,6 +272,7 @@ impl Workspace {
         spine_epub::import_epub(&target).map_err(|err| format!("Could not open {}: {err}", target.display()))?;
         self.dirty = false;
         self.open_epub_path(target.clone(), window, cx);
+        self.note_agent_opened_book();
         Ok(format!("Opened {}", target.display()))
     }
 

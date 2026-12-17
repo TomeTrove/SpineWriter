@@ -5,7 +5,7 @@
 //! `images/cover.png`.
 
 use regex::Regex;
-use spine_doc::{from_xhtml, to_xhtml, Block, Document, Run};
+use spine_doc::{from_xhtml, to_xhtml, Block, Document, Run, ANCHOR_CHAR};
 use spine_epub::{check_href, Asset, Chapter, Project, TocEntry};
 
 /// One call from a script, with its arguments.
@@ -337,8 +337,9 @@ fn move_chapter(project: &mut Project, href: &str, index: usize) -> Result<(), S
 
 // -- blocks ---------------------------------------------------------------
 
+/// The text of some runs. Anchor placeholders are not text, so they are left out.
 fn runs_text(runs: &[Run]) -> String {
-    runs.iter().map(|r| r.text.as_str()).collect()
+    runs.iter().map(|r| r.text.replace(ANCHOR_CHAR, "")).collect()
 }
 
 /// The text a block shows, for blocks that have text.
@@ -347,7 +348,8 @@ fn block_text(block: &Block) -> Option<String> {
         Block::Paragraph { runs, .. }
         | Block::Heading { runs, .. }
         | Block::Quote { runs, .. }
-        | Block::ListItem { runs, .. } => Some(runs_text(runs)),
+        | Block::ListItem { runs, .. }
+        | Block::Cell { runs, .. } => Some(runs_text(runs)),
         Block::CodeBlock(code) => Some(code.clone()),
         _ => None,
     }
@@ -363,6 +365,7 @@ fn describe(block: &Block) -> BlockEntry {
         Block::HorizontalRule => ("rule", 0),
         Block::CodeBlock(_) => ("code", 0),
         Block::GroupStart { .. } | Block::GroupEnd { .. } => ("group", 0),
+        Block::Cell { .. } => ("cell", 0),
         Block::Raw(_) => ("raw", 0),
     };
     let text = match block {
@@ -392,7 +395,11 @@ fn block_at<'a>(doc: &'a mut Document, index: usize) -> Result<&'a mut Block, St
 fn set_block_text(project: &mut Project, href: &str, index: usize, text: String) -> Result<(), String> {
     let block = block_at(chapter_doc(project, href)?, index)?;
     match block {
-        Block::Paragraph { runs, .. } | Block::Heading { runs, .. } | Block::Quote { runs, .. } | Block::ListItem { runs, .. } => {
+        Block::Paragraph { runs, .. }
+        | Block::Heading { runs, .. }
+        | Block::Quote { runs, .. }
+        | Block::ListItem { runs, .. }
+        | Block::Cell { runs, .. } => {
             // Inline formatting in the block is replaced with the text.
             *runs = vec![Run::plain(text)];
             Ok(())
@@ -436,7 +443,11 @@ fn replace(project: &mut Project, href: &str, edit: impl Fn(&str) -> Option<(Str
     let mut total = 0;
     for block in &mut doc.blocks {
         match block {
-            Block::Paragraph { runs, .. } | Block::Heading { runs, .. } | Block::Quote { runs, .. } | Block::ListItem { runs, .. } => {
+            Block::Paragraph { runs, .. }
+            | Block::Heading { runs, .. }
+            | Block::Quote { runs, .. }
+            | Block::ListItem { runs, .. }
+            | Block::Cell { runs, .. } => {
                 for run in runs {
                     if let Some((text, n)) = edit(&run.text) {
                         run.text = text;

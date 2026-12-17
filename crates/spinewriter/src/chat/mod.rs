@@ -7,6 +7,7 @@
 //! transcript and feeds them the lines this module reads.
 
 pub mod events;
+pub mod history;
 pub mod transcript;
 
 use std::collections::VecDeque;
@@ -103,6 +104,8 @@ pub struct Launch<'a> {
     pub model: ChatModel,
     /// The session to continue, when the chat was stopped and is starting again.
     pub resume: Option<&'a str>,
+    /// Whether the resumed session is forked, so the new process starts its own copy of it.
+    pub fork: bool,
 }
 
 /// The arguments for the CLI. Print mode with stream-JSON in and out, every built-in
@@ -146,6 +149,9 @@ pub fn launch_args(launch: &Launch) -> Vec<String> {
     if let Some(id) = launch.resume {
         args.push("--resume".into());
         args.push(id.into());
+        if launch.fork {
+            args.push("--fork-session".into());
+        }
     }
     args
 }
@@ -291,7 +297,7 @@ mod tests {
     #[test]
     fn launch_args_turn_off_built_ins_and_allow_only_book_tools() {
         let config = Path::new("chat-mcp.json");
-        let args = launch_args(&Launch { mcp_config: config, model: ChatModel::Default, resume: None });
+        let args = launch_args(&Launch { mcp_config: config, model: ChatModel::Default, resume: None, fork: false });
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("missing {flag}"));
         assert_eq!(args[pos("--tools") + 1], "");
         assert!(args.contains(&"--strict-mcp-config".to_string()));
@@ -306,10 +312,20 @@ mod tests {
     #[test]
     fn model_and_resume_are_added_when_chosen() {
         let config = Path::new("c.json");
-        let args = launch_args(&Launch { mcp_config: config, model: ChatModel::Haiku, resume: Some("abc") });
+        let args = launch_args(&Launch { mcp_config: config, model: ChatModel::Haiku, resume: Some("abc"), fork: false });
         let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert_eq!(args[pos("--model") + 1], "haiku");
         assert_eq!(args[pos("--resume") + 1], "abc");
+        assert!(!args.contains(&"--fork-session".to_string()));
+    }
+
+    #[test]
+    fn a_fork_resumes_with_its_own_session() {
+        let config = Path::new("c.json");
+        let args = launch_args(&Launch { mcp_config: config, model: ChatModel::Default, resume: Some("abc"), fork: true });
+        assert!(args.contains(&"--fork-session".to_string()));
+        let fresh = launch_args(&Launch { mcp_config: config, model: ChatModel::Default, resume: None, fork: true });
+        assert!(!fresh.contains(&"--fork-session".to_string()), "a fork needs a session to fork from");
     }
 
     #[test]

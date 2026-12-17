@@ -6,7 +6,7 @@
 //! found in real books: HTML entities such as `&nbsp;` and void elements written
 //! without a slash (`<br>`) are accepted.
 
-use crate::model::{attr, normalize_runs, Attrs, Block, Document, Marks, Run};
+use crate::model::{attr, normalize_runs, Attrs, Block, Document, Marks, Run, ANCHOR_CHAR};
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -115,6 +115,12 @@ fn write_blocks(out: &mut String, blocks: &[Block]) {
                 write_runs(out, runs);
                 out.push_str("</li>\n");
             }
+            Block::Cell { header, runs, attrs } => {
+                let tag = if *header { "th" } else { "td" };
+                out.push_str(&format!("<{tag}{}>", attrs_str(attrs)));
+                write_runs(out, runs);
+                out.push_str(&format!("</{tag}>\n"));
+            }
             Block::Image { src, alt, attrs } => {
                 out.push_str(&format!(
                     "<img src=\"{}\" alt=\"{}\"{}/>\n",
@@ -146,6 +152,10 @@ fn write_runs(out: &mut String, runs: &[Run]) {
             continue;
         }
         let m = &run.marks;
+        if let (Some(attrs), true) = (&m.anchor, run.text == ANCHOR_CHAR.to_string()) {
+            out.push_str(&format!("<a{}></a>", attrs_str(attrs)));
+            continue;
+        }
         let mut closers: Vec<&str> = Vec::new();
         if let Some(href) = &m.link {
             out.push_str(&format!(
@@ -158,6 +168,10 @@ fn write_runs(out: &mut String, runs: &[Run]) {
         if let Some(attrs) = &m.span {
             out.push_str(&format!("<span{}>", attrs_str(attrs)));
             closers.push("</span>");
+        }
+        if let Some(attrs) = &m.anchor {
+            out.push_str(&format!("<a{}>", attrs_str(attrs)));
+            closers.push("</a>");
         }
         if m.bold {
             out.push_str("<strong>");
@@ -273,6 +287,10 @@ enum Tok {
     Text(String),
 }
 
+/// Elements that are usually written with content but may be self-closed (`<p/>`).
+/// They are read as an open and a close tag, so they become empty blocks or runs.
+const EXPANDED: [&str; 12] = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "td", "th", "tr", "a"];
+
 /// Elements that never have content. HTML writes them without a slash.
 const VOID: [&str; 14] = [
     "br", "hr", "img", "meta", "link", "input", "col", "wbr", "area", "base", "param", "source",
@@ -317,7 +335,16 @@ fn tokenize(xml: &str) -> Result<Vec<Tok>, ParseError> {
                     Tok::Open(name, attrs)
                 }
             }
-            Event::Empty(e) => Tok::Empty(name_of(e.name().as_ref()), attrs_of(&e)?),
+            Event::Empty(e) => {
+                let name = name_of(e.name().as_ref());
+                let attrs = attrs_of(&e)?;
+                if EXPANDED.contains(&name.as_str()) {
+                    toks.push(Tok::Open(name.clone(), attrs));
+                    Tok::Close(name)
+                } else {
+                    Tok::Empty(name, attrs)
+                }
+            }
             Event::End(e) => Tok::Close(name_of(e.name().as_ref())),
             Event::Text(t) => Tok::Text(t.unescape().map_err(err)?.into_owned()),
             Event::CData(c) => Tok::Text(String::from_utf8_lossy(&c).into_owned()),
@@ -498,6 +525,7 @@ impl Parser {
             "div" | "section" | "article" | "aside" | "figure" => self.group(name, attrs)?,
             "ul" | "ol" if attrs.is_empty() => self.list(name)?,
             "pre" if attrs.is_empty() => vec![self.code_block()?],
+            "table" => self.table(attrs)?,
             _ => return Ok(None),
         };
         Ok(Some(blocks))
@@ -560,6 +588,71 @@ impl Parser {
         Ok(out)
     }
 
+    /// A table, flattened into groups: `table` holds rows, or `thead`/`tbody`/`tfoot`
+    /// sections of rows, and each row holds cells. Captions, column groups, row spans,
+    /// and anything else a cell cannot hold make the whole table lossy (kept as raw).
+    fn table(&mut self, attrs: &RawAttrs) -> Result<Vec<Block>, ParseError> {
+        let mut out = vec![Block::GroupStart {
+            tag: "table".into(),
+            attrs: attrs.clone(),
+        }];
+        let mut cells = 0usize;
+        loop {
+            match self.next().ok_or_else(|| unclosed("table"))? {
+                Tok::Close(n) if n == "table" => break,
+                Tok::Text(t) if t.trim().is_empty() => {}
+                Tok::Open(n, a) if a.is_empty() && matches!(n.as_str(), "thead" | "tbody" | "tfoot") => {
+                    out.push(Block::GroupStart { tag: n.clone(), attrs: Vec::new() });
+                    loop {
+                        match self.next().ok_or_else(|| unclosed(&n))? {
+                            Tok::Close(end) if end == n => break,
+                            Tok::Text(t) if t.trim().is_empty() => {}
+                            Tok::Open(r, ra) if r == "tr" => self.row(&ra, &mut out, &mut cells)?,
+                            _ => self.lossy = true,
+                        }
+                    }
+                    out.push(Block::GroupEnd { tag: n });
+                }
+                Tok::Open(n, ra) if n == "tr" => self.row(&ra, &mut out, &mut cells)?,
+                _ => self.lossy = true,
+            }
+        }
+        if cells == 0 {
+            self.lossy = true; // an empty table would vanish on export
+        }
+        out.push(Block::GroupEnd { tag: "table".into() });
+        Ok(out)
+    }
+
+    /// One row: its cells, up to `</tr>`. A row span makes the table lossy.
+    fn row(&mut self, attrs: &RawAttrs, out: &mut Vec<Block>, cells: &mut usize) -> Result<(), ParseError> {
+        out.push(Block::GroupStart {
+            tag: "tr".into(),
+            attrs: attrs.clone(),
+        });
+        loop {
+            match self.next().ok_or_else(|| unclosed("tr"))? {
+                Tok::Close(n) if n == "tr" => break,
+                Tok::Text(t) if t.trim().is_empty() => {}
+                Tok::Open(n, a) if n == "td" || n == "th" => {
+                    if a.iter().any(|(k, _)| k == "rowspan") {
+                        self.lossy = true;
+                    }
+                    let runs = self.inline_until(&n, Marks::default())?;
+                    out.push(Block::Cell {
+                        header: n == "th",
+                        runs,
+                        attrs: a,
+                    });
+                    *cells += 1;
+                }
+                _ => self.lossy = true,
+            }
+        }
+        out.push(Block::GroupEnd { tag: "tr".into() });
+        Ok(())
+    }
+
     fn code_block(&mut self) -> Result<Block, ParseError> {
         let mut code = String::new();
         loop {
@@ -587,7 +680,16 @@ impl Parser {
                     if !known {
                         self.lossy = true;
                     }
-                    runs.extend(self.inline_until(&n, child)?);
+                    let inner = self.inline_until(&n, child.clone())?;
+                    if n == "a" && inner.is_empty() {
+                        if child.anchor.is_some() {
+                            runs.push(Run::with_marks(ANCHOR_CHAR.to_string(), child));
+                        } else {
+                            self.lossy = true; // an empty link would vanish on export
+                        }
+                    } else {
+                        runs.extend(inner);
+                    }
                 }
                 Tok::Close(n) if n == stop => break,
                 Tok::Close(_) => {}
@@ -658,13 +760,16 @@ fn apply_mark(mut m: Marks, name: &str, attrs: &RawAttrs) -> (Marks, bool) {
             m.span = Some(attrs.clone());
             true
         }
-        "a" if m.link.is_none() => match attr(attrs, "href") {
+        "a" if m.link.is_none() && m.anchor.is_none() => match attr(attrs, "href") {
             Some(href) => {
                 m.link = Some(href.to_string());
                 m.link_attrs = attrs.iter().filter(|(k, _)| k != "href").cloned().collect();
                 true
             }
-            None => false,
+            None => {
+                m.anchor = Some(attrs.clone());
+                true
+            }
         },
         _ => false,
     };
@@ -787,7 +892,7 @@ mod tests {
                 },
                 Block::HorizontalRule,
                 Block::CodeBlock("if a < b {\n  println!(\"&\");\n}".into()),
-                Block::Raw("<table><tr><td>x</td></tr></table>".into()),
+                Block::Raw("<svg><circle r=\"1\"/></svg>".into()),
             ],
             ..Default::default()
         }
@@ -820,12 +925,12 @@ mod tests {
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
 <head><title>Ch 2</title></head>
 <body>
-  <table><tr><td>cell</td></tr></table>
+  <svg><rect width="1"/></svg>
   <div><p>Inside div</p></div>
 </body></html>"#;
         let doc = from_xhtml(xml).unwrap();
         assert_eq!(doc.title, "Ch 2");
-        assert!(matches!(doc.blocks[0], Block::Raw(ref r) if r.starts_with("<table>")));
+        assert!(matches!(doc.blocks[0], Block::Raw(ref r) if r.starts_with("<svg>")));
         assert_eq!(doc.blocks[1], para(vec![Run::plain("Inside div")]));
     }
 
@@ -922,5 +1027,74 @@ mod tests {
             other => panic!("expected paragraph, got {other:?}"),
         };
         assert_eq!(text2, "Tom & Jerry &unknown; end");
+    }
+
+    #[test]
+    fn self_closed_blocks_are_empty_blocks() {
+        let xml = "<html><head><title>t</title></head><body><p/><h2/><ul><li/></ul></body></html>";
+        let doc = from_xhtml(xml).unwrap();
+        assert_eq!(doc.blocks[0], para(vec![]));
+        assert!(matches!(&doc.blocks[1], Block::Heading { level: 2, runs, .. } if runs.is_empty()));
+        assert!(matches!(&doc.blocks[2], Block::ListItem { runs, .. } if runs.is_empty()));
+        let out = to_xhtml(&doc);
+        assert!(out.contains("<p></p>"));
+        assert!(!out.contains("<p/>"));
+        assert_eq!(from_xhtml(&out).unwrap(), doc);
+    }
+
+    #[test]
+    fn anchors_are_marks_and_empty_anchors_are_placeholders() {
+        let xml = r#"<html><head><title>t</title></head><body>
+<p>See<a id="p5"/> here, <a id="n1" class="x">this</a> and <a href="a.html">that</a>.</p>
+</body></html>"#;
+        let doc = from_xhtml(xml).unwrap();
+        let runs = match &doc.blocks[0] {
+            Block::Paragraph { runs, .. } => runs.clone(),
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        let placeholder = runs.iter().find(|r| r.text == ANCHOR_CHAR.to_string()).expect("placeholder run");
+        assert_eq!(attr(placeholder.marks.anchor.as_ref().unwrap(), "id"), Some("p5"));
+        let anchored = runs.iter().find(|r| r.text == "this").unwrap();
+        assert_eq!(attr(anchored.marks.anchor.as_ref().unwrap(), "class"), Some("x"));
+        assert_eq!(runs.iter().find(|r| r.text == "that").unwrap().marks.link.as_deref(), Some("a.html"));
+        let out = to_xhtml(&doc);
+        assert!(out.contains("<a id=\"p5\"></a>"));
+        assert!(out.contains("<a id=\"n1\" class=\"x\">this</a>"));
+        assert!(!out.contains(ANCHOR_CHAR));
+        assert_eq!(from_xhtml(&out).unwrap(), doc);
+    }
+
+    #[test]
+    fn simple_tables_become_cells() {
+        let xml = r#"<html><head><title>t</title></head><body>
+<table class="grid"><thead><tr><th>A</th><th colspan="2">B</th></tr></thead>
+<tr><td>1</td><td/><td>x <em>y</em></td></tr></table>
+</body></html>"#;
+        let doc = from_xhtml(xml).unwrap();
+        assert!(matches!(&doc.blocks[0], Block::GroupStart { tag, .. } if tag == "table"));
+        assert!(matches!(&doc.blocks[1], Block::GroupStart { tag, .. } if tag == "thead"));
+        let cells = doc.blocks.iter().filter(|b| matches!(b, Block::Cell { .. })).count();
+        assert_eq!(cells, 5);
+        assert!(!doc.blocks.iter().any(|b| matches!(b, Block::Raw(_))));
+        let out = to_xhtml(&doc);
+        assert!(out.contains("<table class=\"grid\">"));
+        assert!(out.contains("<th colspan=\"2\">B</th>"));
+        assert!(out.contains("<td></td>"));
+        assert_eq!(from_xhtml(&out).unwrap(), doc);
+    }
+
+    #[test]
+    fn tables_the_cells_cannot_hold_stay_raw() {
+        for table in [
+            "<table><tr><td rowspan=\"2\">a</td></tr></table>",
+            "<table><caption>c</caption><tr><td>a</td></tr></table>",
+            "<table><tr><td><p>block</p></td></tr></table>",
+            "<table></table>",
+        ] {
+            let xml = format!("<html><head><title>t</title></head><body>{table}</body></html>");
+            let doc = from_xhtml(&xml).unwrap();
+            assert!(matches!(doc.blocks[0], Block::Raw(_)), "{table}");
+            assert_eq!(from_xhtml(&to_xhtml(&doc)).unwrap(), doc, "{table}");
+        }
     }
 }

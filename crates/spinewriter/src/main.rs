@@ -8,6 +8,7 @@ mod explorer;
 mod mcp;
 mod prefs;
 mod reader;
+mod recent;
 mod rename;
 mod scripts;
 mod templates;

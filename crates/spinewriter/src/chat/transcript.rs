@@ -1,16 +1,18 @@
 //! What the chat page shows: the messages, tool calls and errors of the conversation,
 //! built up from the events the CLI sends.
 
+use serde::{Deserialize, Serialize};
+
 use super::events::ChatEvent;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStatus {
     Running,
     Done,
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Item {
     /// A message the user sent.
     User(String),
@@ -24,7 +26,7 @@ pub enum Item {
     Notice(String),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transcript {
     pub items: Vec<Item>,
 }

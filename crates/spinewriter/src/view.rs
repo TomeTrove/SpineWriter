@@ -8,9 +8,10 @@ use gpui::{
     SharedString, Window,
     WindowControlArea,
 };
-use spine_doc::{BlockKind, Mark};
+use spine_doc::{BlockKind, Mark, TableEdit};
 
 use crate::chat;
+use crate::chat::history;
 use crate::chat::transcript::{Item, ToolStatus};
 use crate::contributors;
 use crate::editor::input::TextInput;
@@ -147,6 +148,7 @@ fn icon_badge(icon: Icon) -> (&'static str, u32) {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&self.window_title());
+        self.sync_chat_book();
         self.tick_toasts(cx);
         let mut root = div()
             .key_context("Workspace")
@@ -176,6 +178,7 @@ impl Render for Workspace {
                 // Escape also cancels a name being typed in the tree. The key reaches this
                 // binding before the text box's own key listener, so it is handled here.
                 this.menu_bar = None;
+                this.menu_sub = false;
                 if this.inline.is_some() {
                     this.cancel_inline(window, cx);
                 }
@@ -233,6 +236,7 @@ impl Render for Workspace {
                         MouseButton::Left,
                         cx.listener(|this, _: &MouseDownEvent, _, cx| {
                             this.menu_bar = None;
+                            this.menu_sub = false;
                             cx.notify();
                         }),
                     ),
@@ -540,12 +544,14 @@ impl Workspace {
                 .child(*name)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.menu_bar = if this.menu_bar == Some(i) { None } else { Some(i) };
+                    this.menu_sub = false;
                     cx.notify();
                 }))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     // Once one menu is open, hovering another title switches to it.
                     if *hovered && this.menu_bar.is_some() && this.menu_bar != Some(i) {
                         this.menu_bar = Some(i);
+                        this.menu_sub = false;
                         cx.notify();
                     }
                 }));
@@ -611,15 +617,130 @@ impl Workspace {
                     .hover(move |s| if disabled { s } else { s.bg(rgb(theme::ACCENT)) })
                     .child(name)
                     .child(div().text_color(rgb(theme::MUTED)).child(keys))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if *hovered && this.menu_sub {
+                            this.menu_sub = false;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         // Keep the click from reaching the menu title, which would reopen the menu.
                         cx.stop_propagation();
                         this.menu_bar = None;
+                        this.menu_sub = false;
+                        this.run(cmd.clone(), window, cx);
+                    })),
+            );
+            if index == 0 && j == 1 {
+                list = list.child(self.open_recent_row(cx));
+            }
+        }
+        deferred(list).with_priority(2)
+    }
+
+    /// File > Open Recent: hovering or clicking it shows the recent books beside it.
+    fn open_recent_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.recent.is_empty();
+        let mut row = div()
+            .id("menu-open-recent")
+            .relative()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .gap_6()
+            .px_3()
+            .py_1()
+            .cursor_pointer()
+            .text_color(rgb(if empty { theme::MUTED } else { theme::TEXT }))
+            .hover(move |s| if empty { s } else { s.bg(rgb(theme::ACCENT)) })
+            .child("Open Recent")
+            .child(div().text_color(rgb(theme::MUTED)).child("\u{25B8}"))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered && !this.menu_sub {
+                    this.menu_sub = true;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                // Keep the click from reaching the menu title, which would close the menu.
+                cx.stop_propagation();
+                this.menu_sub = true;
+                cx.notify();
+            }));
+        if self.menu_sub {
+            row = row.child(self.recent_panel(cx));
+        }
+        row
+    }
+
+    /// The recent books, listed beside File > Open Recent.
+    fn recent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = div()
+            .id("menu-recent")
+            .absolute()
+            .top(px(0.0))
+            .left(gpui::relative(1.0))
+            .min_w(px(280.0))
+            .py_1()
+            .bg(rgb(theme::MENU))
+            .border_1()
+            .border_color(rgb(theme::MENU_BORDER))
+            .rounded_sm()
+            .occlude();
+        if self.recent.is_empty() {
+            panel = panel.child(
+                div().px_3().py_1().text_color(rgb(theme::MUTED)).child("No recent books"),
+            );
+        }
+        for (n, path) in self.recent.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|file| file.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let folder = path.parent().map(|dir| dir.display().to_string()).unwrap_or_default();
+            let cmd = crate::workspace::Cmd::OpenRecent(path.clone());
+            panel = panel.child(
+                div()
+                    .id(("menu-recent-item", n))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .gap_6()
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .hover(|s| s.bg(rgb(theme::ACCENT)))
+                    .child(name)
+                    .child(div().text_color(rgb(theme::MUTED)).child(folder))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.menu_bar = None;
+                        this.menu_sub = false;
                         this.run(cmd.clone(), window, cx);
                     })),
             );
         }
-        deferred(list).with_priority(2)
+        if !self.recent.is_empty() {
+            panel = panel.child(div().h(px(1.0)).my_1().bg(rgb(theme::MENU_BORDER)));
+            panel = panel.child(
+                div()
+                    .id("menu-recent-clear")
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .hover(|s| s.bg(rgb(theme::ACCENT)))
+                    .child("Clear Recent")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.menu_bar = None;
+                        this.menu_sub = false;
+                        this.run(crate::workspace::Cmd::ClearRecent, window, cx);
+                    })),
+            );
+        }
+        panel
     }
 
     fn activity_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -797,6 +918,76 @@ impl Workspace {
                     })),
             );
         }
+        let mut history_list = div()
+            .id("chat-history")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_1();
+        // Only the chats of the open book show. A book with no identifier has none.
+        let visible = match self.book_key() {
+            Some(book) => history::for_book(&self.chat.history, &book),
+            None => Vec::new(),
+        };
+        if self.chat.book.is_none() && !self.chat.transcript.items.is_empty() {
+            history_list = history_list.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_color(rgb(theme::MUTED))
+                    .child("This chat is not saved. It is kept once a book is open."),
+            );
+        }
+        if visible.is_empty() {
+            let empty = if self.has_book { "No saved chats for this book yet." } else { "Open a book to see its chats." };
+            history_list = history_list.child(div().px_3().py_1().text_color(rgb(theme::MUTED)).child(empty));
+        }
+        for (i, summary) in visible.into_iter().enumerate() {
+            let selected = self.chat.current.as_deref() == Some(summary.id.as_str());
+            let open_id = summary.id.clone();
+            let delete_id = summary.id.clone();
+            history_list = history_list.child(
+                div()
+                    .id(("chat-history", i))
+                    .h(px(24.0))
+                    .pl_3()
+                    .pr_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .bg(rgb(if selected { theme::SELECTED } else { theme::BAR }))
+                    .hover(|s| s.bg(rgb(theme::HOVER)))
+                    .child(
+                        div()
+                            .id(("chat-open", i))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .cursor_pointer()
+                            .text_color(rgb(theme::TEXT))
+                            .child(summary.title.clone())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run(Cmd::ChatOpen(open_id.clone()), window, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("chat-delete", i))
+                            .px_1()
+                            .cursor_pointer()
+                            .text_color(rgb(theme::MUTED))
+                            .hover(|s| s.text_color(rgb(theme::ERROR)))
+                            .child("\u{2715}")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run(Cmd::ChatDelete(delete_id.clone()), window, cx)
+                            })),
+                    ),
+            );
+        }
         let (status, status_color) = if installed {
             ("Claude Code found. Chats use your Claude account.", theme::MUTED)
         } else {
@@ -824,6 +1015,15 @@ impl Workspace {
                     .mx_3()
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::ChatNew, window, cx))),
             )
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child("HISTORY"),
+            )
+            .child(history_list)
             .child(
                 div()
                     .px_3()
@@ -1670,6 +1870,15 @@ impl Workspace {
                             },
                         )));
                     }
+                    if pretty.read(cx).in_table() {
+                        for (id, label, edit) in table_buttons() {
+                            toolbar = toolbar.child(ui::button(id, label, false).on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.run(Cmd::Format(Format::TableEdit(edit)), window, cx)
+                                },
+                            )));
+                        }
+                    }
                 } else {
                     toolbar = toolbar.child(
                         div()
@@ -1889,10 +2098,11 @@ impl Workspace {
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (chapters, chars) = self.stats(cx);
-        let left: SharedString = match &self.message {
-            Some(message) => message.clone(),
-            None if !self.has_book => "No book open".into(),
-            None => format!(
+        let left: SharedString = match (&self.link_hint, &self.message) {
+            (Some(hint), _) => hint.clone().into(),
+            (None, Some(message)) => message.clone(),
+            (None, None) if !self.has_book => "No book open".into(),
+            (None, None) => format!(
                 "{chapters} chapters \u{00B7} {chars} characters{}",
                 if self.dirty { " \u{00B7} unsaved changes" } else { "" }
             )
@@ -1983,7 +2193,7 @@ fn rail_item(
         }))
 }
 
-fn format_buttons() -> [(&'static str, &'static str, Format); 14] {
+fn format_buttons() -> [(&'static str, &'static str, Format); 16] {
     [
         ("undo", "Undo", Format::Undo),
         ("redo", "Redo", Format::Redo),
@@ -1999,6 +2209,21 @@ fn format_buttons() -> [(&'static str, &'static str, Format); 14] {
         ("numbers", "1. List", Format::Toggle(BlockKind::ListItem { ordered: true })),
         ("quote", "Quote", Format::Toggle(BlockKind::Quote)),
         ("image", "Image", Format::Image),
+        ("link", "Link", Format::Link),
+        ("table", "Table", Format::Table),
+    ]
+}
+
+/// The row, column and table commands shown in the toolbar while the caret is in a table.
+fn table_buttons() -> [(&'static str, &'static str, TableEdit); 7] {
+    [
+        ("row-above", "+ Row above", TableEdit::RowAbove),
+        ("row-below", "+ Row below", TableEdit::RowBelow),
+        ("row-delete", "- Row", TableEdit::DeleteRow),
+        ("col-left", "+ Column left", TableEdit::ColLeft),
+        ("col-right", "+ Column right", TableEdit::ColRight),
+        ("col-delete", "- Column", TableEdit::DeleteCol),
+        ("table-delete", "Delete table", TableEdit::DeleteTable),
     ]
 }
 

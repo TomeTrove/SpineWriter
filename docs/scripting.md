@@ -67,7 +67,7 @@ Blocks are numbered from 0 in the order `blocks(path)` lists them.
 
 | Call | What it does |
 | --- | --- |
-| `blocks(path)` | Each block as `#{kind, level, text}`. Kinds: `paragraph`, `heading`, `quote`, `list`, `image`, `rule`, `code`, `group`, `raw`. |
+| `blocks(path)` | Each block as `#{kind, level, text}`. Kinds: `paragraph`, `heading`, `quote`, `list`, `cell` (a table cell), `image`, `rule`, `code`, `group`, `raw`. |
 | `set_block_text(path, n, text)` | Replaces a block's text. Inline bold, italic and links in that block are dropped. |
 | `insert_block(path, n, kind, text)` | Inserts a block. Kinds: `paragraph`, `heading1` to `heading6`, `quote`, `code`. |
 | `delete_block(path, n)` | Removes a block. |

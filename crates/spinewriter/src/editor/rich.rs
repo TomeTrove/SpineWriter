@@ -18,10 +18,11 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use spine_doc::{
-    self as doc, Block, BlockKind, Document, History, Mark, Marks, Run, Selection, OBJECT_CHAR,
+    self as doc, attr, Block, BlockKind, Document, History, Mark, Marks, Run, Selection, ANCHOR_CHAR,
+    OBJECT_CHAR,
 };
 
-use super::EditorChanged;
+use super::{EditorChanged, LinkHover, LinkRequest, OpenLink};
 
 actions!(
     rich,
@@ -56,6 +57,9 @@ actions!(
         ToggleBullets,
         ToggleNumbers,
         ToggleQuote,
+        NextCell,
+        PrevCell,
+        EditLink,
     ]
 );
 
@@ -94,6 +98,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-m", ToggleNumbers, ctx),
         KeyBinding::new("ctrl-shift-q", ToggleQuote, ctx),
         KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        KeyBinding::new("tab", NextCell, ctx),
+        KeyBinding::new("shift-tab", PrevCell, ctx),
+        KeyBinding::new("ctrl-k", EditLink, ctx),
     ]);
 }
 
@@ -124,6 +131,8 @@ enum Visual {
     Rule,
     Code,
     Raw,
+    /// A table cell. The flag is set for a header cell.
+    Cell(bool),
 }
 
 /// Where a block was laid out, relative to the canvas.
@@ -141,6 +150,10 @@ pub(crate) struct BlockLayout {
     /// The shaped text. Line breaks are shown as `↵`, which keeps the character count.
     display: String,
     lines: Vec<WrappedLine>,
+    /// Width the text wraps to. For a cell it is the cell's width less its padding.
+    text_width: Pixels,
+    /// The cell's box, relative to the canvas. `None` for blocks that are not cells.
+    cell: Option<Bounds<Pixels>>,
 }
 
 /// `(font px, margin above, margin below, indent)` for a block.
@@ -163,6 +176,7 @@ pub(crate) fn metrics(block: &Block) -> (f32, f32, f32, f32) {
         Block::HorizontalRule => (14.0, 12.0, 12.0, 0.0),
         Block::CodeBlock(_) => (14.0, 6.0, 12.0, 0.0),
         Block::GroupStart { .. } | Block::GroupEnd { .. } => (12.0, 4.0, 4.0, 0.0),
+        Block::Cell { .. } => (16.0, 0.0, 0.0, 0.0),
         Block::Raw(_) => (13.0, 6.0, 6.0, 0.0),
     }
 }
@@ -188,8 +202,15 @@ pub(crate) fn styled_runs(
         if run.text.is_empty() {
             continue;
         }
-        let shown = if show_breaks { run.text.replace('\n', "\u{21B5}") } else { run.text.clone() };
-        let m = &run.marks;
+            let m = &run.marks;
+        let glyph = m.anchor.is_some() && run.text == ANCHOR_CHAR.to_string();
+        let shown = if glyph {
+            "\u{25C7}".to_string()
+        } else if show_breaks {
+            run.text.replace('\n', "\u{21B5}")
+        } else {
+            run.text.clone()
+        };
         let mut f = if m.code { mono_font() } else { base.clone() };
         if m.bold || bold_all {
             f.weight = FontWeight::BOLD;
@@ -198,7 +219,13 @@ pub(crate) fn styled_runs(
             f.style = FontStyle::Italic;
         }
         let is_link = m.link.is_some();
-        let c: Hsla = if is_link { rgb(link).into() } else { color };
+        let c: Hsla = if is_link {
+            rgb(link).into()
+        } else if glyph {
+            rgb(MUTED).into()
+        } else {
+            color
+        };
         let underline = (m.underline || is_link).then(|| UnderlineStyle {
             color: Some(c),
             thickness: px(1.0),
@@ -240,8 +267,109 @@ fn text_height(lines: &[WrappedLine], line_height: Pixels) -> Pixels {
         .fold(px(0.0), |acc, l| acc + l.size(line_height).height)
 }
 
-/// Lays out every block for a canvas of `width`. Returns the blocks and the
-/// total height.
+/// Space between a table cell's border and its text, in pixels.
+const CELL_PAD: f32 = 6.0;
+/// Font size of table cells, in pixels.
+const CELL_FONT: f32 = 16.0;
+/// Space above and below a table, in pixels.
+const TABLE_MARGIN: f32 = 8.0;
+const HEADER_BG: u32 = 0x2a2d2e;
+
+/// Index of the `</tr>` that closes the row whose `<tr>` is at `first`.
+fn row_end(doc: &Document, first: usize) -> usize {
+    (first + 1..doc.blocks.len())
+        .find(|&j| matches!(&doc.blocks[j], Block::GroupEnd { tag } if tag == "tr"))
+        .unwrap_or(doc.blocks.len() - 1)
+}
+
+/// The number of columns of the table that holds block `at`.
+fn table_columns(doc: &Document, at: usize) -> usize {
+    match doc::table_span(doc, at) {
+        Some(table) => doc::cell_grid(doc, &table)
+            .iter()
+            .map(|c| c.col + c.span)
+            .max()
+            .unwrap_or(1)
+            .max(1),
+        None => 1,
+    }
+}
+
+/// Lays out one table row, whose `<tr>` is at `first` and `</tr>` at `last`, from `top`.
+/// Its cells sit side by side in equal columns and share the row's height. Returns the
+/// bottom of the row.
+fn layout_row(
+    window: &mut Window,
+    doc: &Document,
+    starts: &[usize],
+    first: usize,
+    last: usize,
+    width: Pixels,
+    top: Pixels,
+    out: &mut Vec<BlockLayout>,
+) -> Pixels {
+    let text_system = window.text_system().clone();
+    let base = window.text_style().font();
+    let color = window.text_style().color;
+    let col_w = width / (table_columns(doc, first) as f32);
+    let pad = px(CELL_PAD);
+    let font_size = px(CELL_FONT);
+    let line_height = font_size * LINE_RATIO;
+    let mut col = 0usize;
+    let mut content = line_height;
+    let mut placed = Vec::new();
+    for i in first + 1..last {
+        let Block::Cell { header, runs, attrs } = &doc.blocks[i] else {
+            continue;
+        };
+        let span = attr(attrs, "colspan")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let x = col_w * (col as f32);
+        let w = col_w * (span as f32);
+        let wrap = (w - pad * 2.0).max(px(40.0));
+        let (display, styled) = styled_runs(runs, &base, color, *header, true, LINK, CODE_BG);
+        let lines = if display.is_empty() {
+            Vec::new()
+        } else {
+            text_system
+                .shape_text(display.clone().into(), font_size, &styled, Some(wrap), None)
+                .map(|v| v.into_vec())
+                .unwrap_or_default()
+        };
+        let height = text_height(&lines, line_height);
+        content = content.max(height);
+        let len: usize = runs.iter().map(|r| r.text.chars().count()).sum();
+        placed.push(out.len());
+        out.push(BlockLayout {
+            start: starts[i],
+            len,
+            atomic: false,
+            visual: Visual::Cell(*header),
+            indent: x + pad,
+            top: top + pad,
+            height,
+            line_height,
+            display,
+            lines,
+            text_width: wrap,
+            cell: Some(Bounds::new(point(x, top), size(w, px(0.0)))),
+        });
+        col += span;
+    }
+    let bottom = top + content + pad * 2.0;
+    for index in placed {
+        if let Some(cell) = out[index].cell.as_mut() {
+            cell.size.height = bottom - top;
+        }
+    }
+    bottom
+}
+
+/// Lays out every block for a canvas of `width`. Returns the blocks and the total
+/// height. A table row lays out its cells side by side; the table's own markers take
+/// no space.
 fn layout_document(window: &mut Window, doc: &Document, width: Pixels) -> (Vec<BlockLayout>, Pixels) {
     let text_system = window.text_system().clone();
     let base = window.text_style().font();
@@ -252,124 +380,144 @@ fn layout_document(window: &mut Window, doc: &Document, width: Pixels) -> (Vec<B
     let mut number = 0usize;
     let mut prev_ordered = false;
 
-    for (i, block) in doc.blocks.iter().enumerate() {
-        let (font_px, margin_top, margin_bottom, indent) = metrics(block);
-        let font_size = px(font_px);
-        let line_height = font_size * LINE_RATIO;
-        let indent = px(indent);
-        let wrap = (width - indent).max(px(40.0));
+    let mut i = 0usize;
+    while i < doc.blocks.len() {
+        let block = &doc.blocks[i];
+        match block {
+            Block::GroupStart { tag, .. } if tag == "tr" => {
+                let end = row_end(doc, i);
+                y = layout_row(window, doc, &starts, i, end, width, y, &mut out);
+                i = end + 1;
+                continue;
+            }
+            Block::GroupStart { tag, .. } if tag == "table" => y += px(TABLE_MARGIN),
+            Block::GroupEnd { tag } if tag == "table" => y += px(TABLE_MARGIN),
+            Block::GroupStart { tag, .. } | Block::GroupEnd { tag }
+                if matches!(tag.as_str(), "thead" | "tbody" | "tfoot") => {}
+            _ => {
+                let (font_px, margin_top, margin_bottom, indent) = metrics(block);
+                let font_size = px(font_px);
+                let line_height = font_size * LINE_RATIO;
+                let indent = px(indent);
+                let wrap = (width - indent).max(px(40.0));
 
-        let (visual, display, lines, height, len, atomic) = match block {
-            Block::Paragraph { runs, .. }
-            | Block::Quote { runs, .. }
-            | Block::Heading { runs, .. }
-            | Block::ListItem { runs, .. } => {
-                let bold_all = matches!(block, Block::Heading { .. });
-                let (display, styled) = styled_runs(runs, &base, color, bold_all, true, LINK, CODE_BG);
-                let lines = if display.is_empty() {
-                    Vec::new()
-                } else {
-                    text_system
-                        .shape_text(display.clone().into(), font_size, &styled, Some(wrap), None)
-                        .map(|v| v.into_vec())
-                        .unwrap_or_default()
-                };
-                let height = text_height(&lines, line_height);
-                let visual = match block {
-                    Block::Quote { .. } => Visual::Quote,
-                    Block::ListItem { ordered: true, .. } => {
-                        number = if prev_ordered { number + 1 } else { 1 };
-                        Visual::Number(number)
+                let (visual, display, lines, height, len, atomic) = match block {
+                    Block::Paragraph { runs, .. }
+                    | Block::Quote { runs, .. }
+                    | Block::Heading { runs, .. }
+                    | Block::ListItem { runs, .. }
+                    | Block::Cell { runs, .. } => {
+                        let bold_all = matches!(block, Block::Heading { .. });
+                        let (display, styled) = styled_runs(runs, &base, color, bold_all, true, LINK, CODE_BG);
+                        let lines = if display.is_empty() {
+                            Vec::new()
+                        } else {
+                            text_system
+                                .shape_text(display.clone().into(), font_size, &styled, Some(wrap), None)
+                                .map(|v| v.into_vec())
+                                .unwrap_or_default()
+                        };
+                        let height = text_height(&lines, line_height);
+                        let visual = match block {
+                            Block::Quote { .. } => Visual::Quote,
+                            Block::ListItem { ordered: true, .. } => {
+                                number = if prev_ordered { number + 1 } else { 1 };
+                                Visual::Number(number)
+                            }
+                            Block::ListItem { ordered: false, .. } => Visual::Bullet,
+                            _ => Visual::Plain,
+                        };
+                        let len: usize = runs.iter().map(|r| r.text.chars().count()).sum();
+                        (visual, display, lines, height, len, false)
                     }
-                    Block::ListItem { ordered: false, .. } => Visual::Bullet,
-                    _ => Visual::Plain,
-                };
-                let len: usize = runs.iter().map(|r| r.text.chars().count()).sum();
-                (visual, display, lines, height, len, false)
-            }
-            Block::Image { src, alt, .. } => (
-                Visual::Image,
-                format!("Image: {alt}  ({src})"),
-                Vec::new(),
-                px(IMAGE_HEIGHT),
-                1,
-                true,
-            ),
-            Block::HorizontalRule => (Visual::Rule, String::new(), Vec::new(), px(1.0), 1, true),
-            Block::GroupStart { .. } | Block::GroupEnd { .. } => {
-                // Containers show as thin labelled markers; their content is ordinary blocks.
-                let label = match block {
-                    Block::GroupStart { tag, attrs } => {
-                        let shown: String = attrs
-                            .iter()
-                            .map(|(k, v)| format!(" {k}=\"{v}\""))
-                            .collect();
-                        format!("<{tag}{shown}>")
+                    Block::Image { src, alt, .. } => (
+                        Visual::Image,
+                        format!("Image: {alt}  ({src})"),
+                        Vec::new(),
+                        px(IMAGE_HEIGHT),
+                        1,
+                        true,
+                    ),
+                    Block::HorizontalRule => (Visual::Rule, String::new(), Vec::new(), px(1.0), 1, true),
+                    Block::GroupStart { .. } | Block::GroupEnd { .. } => {
+                        // Containers show as thin labelled markers; their content is ordinary blocks.
+                        let label = match block {
+                            Block::GroupStart { tag, attrs } => {
+                                let shown: String = attrs
+                                    .iter()
+                                    .map(|(k, v)| format!(" {k}=\"{v}\""))
+                                    .collect();
+                                format!("<{tag}{shown}>")
+                            }
+                            Block::GroupEnd { tag } => format!("</{tag}>"),
+                            _ => String::new(),
+                        };
+                        let muted: Hsla = rgb(MUTED).into();
+                        let lines = text_system
+                            .shape_text(
+                                label.clone().into(),
+                                font_size,
+                                &plain_runs(&label, mono_font(), muted),
+                                None,
+                                None,
+                            )
+                            .map(|v| v.into_vec())
+                            .unwrap_or_default();
+                        let height = text_height(&lines, line_height).max(line_height);
+                        (Visual::Raw, label, lines, height, 1, true)
                     }
-                    Block::GroupEnd { tag } => format!("</{tag}>"),
-                    _ => String::new(),
+                    Block::CodeBlock(code) => {
+                        let lines = text_system
+                            .shape_text(
+                                code.clone().into(),
+                                font_size,
+                                &plain_runs(code, mono_font(), color),
+                                None,
+                                None,
+                            )
+                            .map(|v| v.into_vec())
+                            .unwrap_or_default();
+                        let height = text_height(&lines, line_height).max(line_height);
+                        (Visual::Code, code.clone(), lines, height, 1, true)
+                    }
+                    Block::Raw(xml) => {
+                        let label: String = xml.chars().take(200).collect::<String>().replace('\n', " ");
+                        let muted: Hsla = rgb(MUTED).into();
+                        let lines = text_system
+                            .shape_text(
+                                label.clone().into(),
+                                font_size,
+                                &plain_runs(&label, mono_font(), muted),
+                                None,
+                                None,
+                            )
+                            .map(|v| v.into_vec())
+                            .unwrap_or_default();
+                        let height = text_height(&lines, line_height).max(line_height);
+                        (Visual::Raw, label, lines, height, 1, true)
+                    }
                 };
-                let muted: Hsla = rgb(MUTED).into();
-                let lines = text_system
-                    .shape_text(
-                        label.clone().into(),
-                        font_size,
-                        &plain_runs(&label, mono_font(), muted),
-                        None,
-                        None,
-                    )
-                    .map(|v| v.into_vec())
-                    .unwrap_or_default();
-                let height = text_height(&lines, line_height).max(line_height);
-                (Visual::Raw, label, lines, height, 1, true)
-            }
-            Block::CodeBlock(code) => {
-                let lines = text_system
-                    .shape_text(
-                        code.clone().into(),
-                        font_size,
-                        &plain_runs(code, mono_font(), color),
-                        None,
-                        None,
-                    )
-                    .map(|v| v.into_vec())
-                    .unwrap_or_default();
-                let height = text_height(&lines, line_height).max(line_height);
-                (Visual::Code, code.clone(), lines, height, 1, true)
-            }
-            Block::Raw(xml) => {
-                let label: String = xml.chars().take(200).collect::<String>().replace('\n', " ");
-                let muted: Hsla = rgb(MUTED).into();
-                let lines = text_system
-                    .shape_text(
-                        label.clone().into(),
-                        font_size,
-                        &plain_runs(&label, mono_font(), muted),
-                        None,
-                        None,
-                    )
-                    .map(|v| v.into_vec())
-                    .unwrap_or_default();
-                let height = text_height(&lines, line_height).max(line_height);
-                (Visual::Raw, label, lines, height, 1, true)
-            }
-        };
 
-        prev_ordered = matches!(block, Block::ListItem { ordered: true, .. });
-        y += px(margin_top);
-        out.push(BlockLayout {
-            start: starts[i],
-            len,
-            atomic,
-            visual,
-            indent,
-            top: y,
-            height,
-            line_height,
-            display,
-            lines,
-        });
-        y += height + px(margin_bottom);
+                prev_ordered = matches!(block, Block::ListItem { ordered: true, .. });
+                y += px(margin_top);
+                out.push(BlockLayout {
+                    start: starts[i],
+                    len,
+                    atomic,
+                    visual,
+                    indent,
+                    top: y,
+                    height,
+                    line_height,
+                    display,
+                    lines,
+                    text_width: wrap,
+                    cell: None,
+                });
+                y += height + px(margin_bottom);
+            }
+        }
+        i += 1;
     }
     (out, y)
 }
@@ -418,6 +566,9 @@ fn char_to_utf16(text: &str, chars: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 impl gpui::EventEmitter<EditorChanged> for RichEditor {}
+impl gpui::EventEmitter<OpenLink> for RichEditor {}
+impl gpui::EventEmitter<LinkHover> for RichEditor {}
+impl gpui::EventEmitter<LinkRequest> for RichEditor {}
 
 pub struct RichEditor {
     focus_handle: FocusHandle,
@@ -436,6 +587,8 @@ pub struct RichEditor {
     canvas_width: Pixels,
     /// Image files added to the chapter: `(href, bytes)`.
     assets: Vec<(String, Vec<u8>)>,
+    /// The link under the pointer, as last reported.
+    hover_link: Option<String>,
 }
 
 impl RichEditor {
@@ -455,6 +608,7 @@ impl RichEditor {
             origin: point(px(0.0), px(0.0)),
             canvas_width: px(0.0),
             assets: Vec::new(),
+            hover_link: None,
         }
     }
 
@@ -479,6 +633,60 @@ impl RichEditor {
     /// them to the project.
     pub fn take_assets(&mut self) -> Vec<(String, Vec<u8>)> {
         std::mem::take(&mut self.assets)
+    }
+
+    /// Whether the caret is in a table cell.
+    pub fn in_table(&self) -> bool {
+        doc::in_cell(&self.doc, self.sel.head)
+    }
+
+    /// The address of the link at the caret, if there is one.
+    pub fn link_target(&self) -> Option<String> {
+        doc::link_at(&self.doc, self.sel.head).map(|(href, _)| href)
+    }
+
+    /// Sets the link on the selection, or on the link at the caret. With neither, `href`
+    /// is inserted at the caret as linked text. `None` removes the link.
+    pub fn set_link(&mut self, href: Option<String>, cx: &mut Context<Self>) {
+        let sel = self.sel;
+        if !sel.is_empty() {
+            let r = sel.range();
+            self.edit(None, cx, |d, s| {
+                doc::set_link(d, r.start, r.end, href.clone());
+                s
+            });
+        } else if let Some((_, range)) = doc::link_at(&self.doc, sel.head) {
+            self.edit(None, cx, |d, s| {
+                doc::set_link(d, range.start, range.end, href.clone());
+                s
+            });
+        } else if let Some(href) = href {
+            let at = sel.head;
+            self.edit(None, cx, |d, _| {
+                let marks = Marks {
+                    link: Some(href.clone()),
+                    ..Default::default()
+                };
+                Selection::caret(doc::insert_text(d, at, &href, Some(marks)))
+            });
+        }
+    }
+
+    /// Inserts a table of `rows` by `cols` after the current block.
+    pub fn insert_table(&mut self, rows: usize, cols: usize, cx: &mut Context<Self>) {
+        self.edit(None, cx, |d, s| Selection::caret(doc::insert_table(d, s.head, rows, cols)));
+    }
+
+    /// Adds or removes rows and columns of the table at the caret.
+    pub fn edit_table(&mut self, edit: doc::TableEdit, cx: &mut Context<Self>) {
+        self.edit(None, cx, |d, s| Selection::caret(doc::table_edit(d, s.head, edit)));
+    }
+
+    /// Moves the caret to `pos` and scrolls it into view.
+    pub fn go_to(&mut self, pos: usize, cx: &mut Context<Self>) {
+        self.move_to(pos, false, cx);
+        self.scroll_pending = true;
+        cx.notify();
     }
 
     /// The kind of the block the caret is in.
@@ -662,7 +870,12 @@ impl RichEditor {
             return 0;
         }
         for b in &self.layout {
-            if y <= b.top + b.height {
+            if b.cell.map_or(y <= b.top + b.height, |cell| {
+                y >= cell.origin.y
+                    && y <= cell.origin.y + cell.size.height
+                    && x >= cell.origin.x
+                    && x < cell.origin.x + cell.size.width
+            }) {
                 if b.atomic {
                     let past_middle = x > self.canvas_width * 0.5;
                     return b.start + usize::from(past_middle);
@@ -754,6 +967,27 @@ impl RichEditor {
     fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
         let target = self.vertical_target(1.0);
         self.move_to(target, true, cx);
+    }
+
+    fn next_cell(&mut self, _: &NextCell, _: &mut Window, cx: &mut Context<Self>) {
+        let head = self.sel.head;
+        if let Some(p) = doc::adjacent_cell(&self.doc, head, true) {
+            self.move_to(p, false, cx);
+        } else if doc::in_cell(&self.doc, head) {
+            // Tab from the last cell adds a row, as in a word processor.
+            self.edit(None, cx, |d, s| Selection::caret(doc::add_row_for_tab(d, s.head)));
+        }
+    }
+
+    fn prev_cell(&mut self, _: &PrevCell, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = doc::adjacent_cell(&self.doc, self.sel.head, false) {
+            self.move_to(p, false, cx);
+        }
+    }
+
+    /// Ctrl+K: asks the workspace for a link address.
+    fn edit_link(&mut self, _: &EditLink, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(LinkRequest);
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -882,6 +1116,12 @@ impl RichEditor {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle);
         let idx = self.index_at(ev.position);
+        if ev.modifiers.control {
+            if let Some((href, _)) = doc::link_at(&self.doc, idx) {
+                cx.emit(OpenLink(href));
+                return;
+            }
+        }
         self.selecting = true;
         if ev.click_count == 2 {
             let w = self.word_range_at(idx);
@@ -900,9 +1140,16 @@ impl RichEditor {
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let idx = self.index_at(ev.position);
         if self.selecting {
-            self.sel.head = self.index_at(ev.position);
+            self.sel.head = idx;
             cx.notify();
+        } else {
+            let hover = doc::link_at(&self.doc, idx).map(|(href, _)| href);
+            if hover != self.hover_link {
+                self.hover_link = hover.clone();
+                cx.emit(LinkHover(hover));
+            }
         }
     }
 
@@ -958,6 +1205,9 @@ impl Render for RichEditor {
             .on_action(cx.listener(Self::toggle_bullets))
             .on_action(cx.listener(Self::toggle_numbers))
             .on_action(cx.listener(Self::toggle_quote))
+            .on_action(cx.listener(Self::next_cell))
+            .on_action(cx.listener(Self::prev_cell))
+            .on_action(cx.listener(Self::edit_link))
             .child(
                 div()
                     .id("rich-scroll")
@@ -969,6 +1219,12 @@ impl Render for RichEditor {
                     .py(px(24.0))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                     .on_mouse_move(cx.listener(Self::mouse_move))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        // Leaving the page clears the link hint, since no further move would.
+                        if !*hovered && this.hover_link.take().is_some() {
+                            cx.emit(LinkHover(None));
+                        }
+                    }))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
                     .child(Canvas {
@@ -1203,6 +1459,25 @@ fn paint_block(
             let bar = Bounds::new(point(left - px(12.0), top), size(px(3.0), b.height));
             window.paint_quad(fill(bar, rgb(QUOTE_BAR)));
         }
+        Visual::Cell(header) => {
+            if let Some(cell) = b.cell {
+                let x = origin.x + cell.origin.x;
+                let y = origin.y + cell.origin.y;
+                let (w, h) = (cell.size.width, cell.size.height);
+                if header {
+                    window.paint_quad(fill(Bounds::new(point(x, y), size(w, h)), rgb(HEADER_BG)));
+                }
+                let edges = [
+                    Bounds::new(point(x, y), size(w, px(1.0))),
+                    Bounds::new(point(x, y + h - px(1.0)), size(w, px(1.0))),
+                    Bounds::new(point(x, y), size(px(1.0), h)),
+                    Bounds::new(point(x + w - px(1.0), y), size(px(1.0), h)),
+                ];
+                for edge in edges {
+                    window.paint_quad(fill(edge, rgb(RULE)));
+                }
+            }
+        }
         Visual::Image => {
             let rect = Bounds::new(point(origin.x, top), size(width, b.height));
             window.paint_quad(fill(rect, rgb(IMAGE_BG)));
@@ -1233,7 +1508,7 @@ fn paint_block(
             let p2 = line
                 .position_for_index(byte_index(&b.display, hi), lh)
                 .unwrap_or(p1);
-            let text_width = width - b.indent;
+            let text_width = b.text_width;
             let mut y = p1.y;
             loop {
                 let x0 = if y == p1.y { p1.x } else { px(0.0) };

@@ -240,7 +240,8 @@ fn rewrite_document(doc: &mut Document, old_dir: &str, new_dir: &str, map: &Hash
             Block::Paragraph { runs, .. }
             | Block::Heading { runs, .. }
             | Block::Quote { runs, .. }
-            | Block::ListItem { runs, .. } => {
+            | Block::ListItem { runs, .. }
+            | Block::Cell { runs, .. } => {
                 for run in runs {
                     if let Some(link) = &mut run.marks.link {
                         fix(link);
@@ -453,6 +454,26 @@ mod tests {
         apply_moves(&mut project, &moves).unwrap();
         assert_eq!(project.toc[0].href, "text/b.xhtml#sec");
         let Block::Paragraph { runs, .. } = &project.chapters[0].document.blocks[0] else { panic!() };
+        assert_eq!(runs[0].marks.link.as_deref(), Some("b.xhtml#sec"));
+    }
+
+    #[test]
+    fn links_inside_table_cells_follow_a_chapter_rename() {
+        let mut doc = Document::default();
+        let mut link = Run::plain("me");
+        link.marks.link = Some("a.xhtml#sec".into());
+        doc.blocks.push(Block::GroupStart { tag: "table".into(), attrs: Vec::new() });
+        doc.blocks.push(Block::GroupStart { tag: "tr".into(), attrs: Vec::new() });
+        doc.blocks.push(Block::Cell { header: false, runs: vec![link], attrs: Vec::new() });
+        doc.blocks.push(Block::GroupEnd { tag: "tr".into() });
+        doc.blocks.push(Block::GroupEnd { tag: "table".into() });
+        let mut project = Project {
+            chapters: vec![chapter("text/a.xhtml", doc)],
+            ..Project::default()
+        };
+        let moves = plan_moves(&project, &Node::Chapter("text/a.xhtml".into()), "b").unwrap();
+        apply_moves(&mut project, &moves).unwrap();
+        let Block::Cell { runs, .. } = &project.chapters[0].document.blocks[2] else { panic!() };
         assert_eq!(runs[0].marks.link.as_deref(), Some("b.xhtml#sec"));
     }
 

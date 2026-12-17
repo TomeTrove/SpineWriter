@@ -98,15 +98,39 @@ The Chat rail tab is a conversation with Claude inside SpineWriter. It runs the
 Claude Code CLI, so you need Claude Code installed and signed in to your Claude
 account. Run `claude` once in a terminal to sign in.
 
-- Chat starts the MCP server if it is off, so the chat can reach the open book.
-  The setting itself does not change.
 - The model is chosen in the Chat sidebar: Default, Sonnet, Opus or Haiku.
 - The assistant has the book tools only. It has no shell, no file access and no
-  web access, and it cannot run anything but the book tools.
-- Changes show in the open tabs and in the book's unsaved marker, as they do for
-  any other client. Chat does not save the book.
+  web access.
 - Stop ends the reply in progress. The next message continues the same
   conversation. New chat starts over.
-- The chat's connection file, `chat-mcp.json`, is in the settings folder and holds
-  the token. On Windows it is not restricted to your account; keep the folder
-  private.
+- Changes show in the open tabs and in the book's unsaved marker, as they do for
+  any other client. Chat does not save the book.
+
+### Chats are kept per book
+
+- The sidebar lists only the chats of the open book, matched by the book's
+  `dc:identifier`. A book with no identifier gets one when you first chat, the
+  same one saving would give it, and the book is marked changed until you save.
+- With no book open, a chat is temporary. It is not saved, and it is lost when
+  the app closes. Once a book opens, the chat is filed under that book.
+- Opening a different book by hand gives a fresh page. The chat it leaves behind
+  is saved under its own book.
+
+### When the agent opens another book
+
+- If the agent opens another book mid-chat, the chat ends at that point under
+  the first book, with a note that another book was opened. A copy continues for
+  the new book, and it resumes the same conversation, so you can keep asking about
+  what came before.
+- If the agent later opens the first book again while you are in the copy, the
+  two merge. The first book keeps one copy of the chat, and the chat is listed
+  under both books.
+- Merging only happens when the first book's chat has not changed since the copy
+  was made. Otherwise the copy stays a separate chat.
+
+### Files
+
+Chats are saved as JSON in the `chats` folder of the settings folder. They
+include your messages and the book text the assistant read or changed. The
+chat's connection file, `chat-mcp.json`, is in the same settings folder and holds
+the token; keep that folder private.

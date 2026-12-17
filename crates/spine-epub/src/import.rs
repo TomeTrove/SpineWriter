@@ -816,7 +816,8 @@ fn rewrite_document(
             Block::Paragraph { runs, .. }
             | Block::Heading { runs, .. }
             | Block::Quote { runs, .. }
-            | Block::ListItem { runs, .. } => {
+            | Block::ListItem { runs, .. }
+            | Block::Cell { runs, .. } => {
                 for run in runs {
                     if let Some(link) = run.marks.link.as_mut() {
                         *link = fix(link.as_str());
