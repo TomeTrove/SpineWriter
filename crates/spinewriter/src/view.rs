@@ -3,7 +3,8 @@
 
 use gpui::{
     anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, Context, Entity,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Window,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    SharedString, Window,
     WindowControlArea,
 };
 use spine_doc::{BlockKind, Mark};
@@ -13,6 +14,7 @@ use crate::editor::input::TextInput;
 use crate::explorer::{self, Icon, Node, Row};
 use crate::toast::Level;
 use crate::workspace::InlineKind;
+use crate::workspace::{Drag, RAIL_W, STATUS_H};
 use crate::ui::{self, theme};
 use crate::workspace::{
     file_name, Choice, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, MetaView, PanelTab, Problem, Rail,
@@ -23,8 +25,6 @@ use crate::workspace::{
 pub(crate) const TITLE_H: f32 = 32.0;
 /// The hover colour of the close button, shared with the reader's title bar.
 pub(crate) const CLOSE_HOVER: u32 = 0xe81123;
-/// Height of the status bar at the bottom of the window.
-const STATUS_H: f32 = 22.0;
 
 /// The small glyph and its colour that stand for a kind of file in the explorer.
 fn icon_badge(icon: Icon) -> (&'static str, u32) {
@@ -92,6 +92,18 @@ impl Render for Workspace {
                     this.run(Cmd::CloseTab(i), window, cx)
                 }
             }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                this.drag_to(ev, window, cx)
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.end_drag(cx)
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.end_drag(cx)
+            }))
+            // While dragging, keep the resize cursor even over the editor or the panel.
+            .when(self.drag == Some(Drag::Sidebar), |root| root.cursor_col_resize())
+            .when(self.drag == Some(Drag::Panel), |root| root.cursor_row_resize())
             .child(self.title_bar(window, cx))
             .child(
                 div()
@@ -512,7 +524,7 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(48.0))
+            .w(px(RAIL_W))
             .h_full()
             .py_2()
             .gap_1()
@@ -529,11 +541,42 @@ impl Workspace {
 
     /// The sidebar: the explorer, or the panel the rail selected.
     fn sidebar_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.rail {
+        let body = match self.rail {
             Rail::Files => self.explorer_view(cx).into_any_element(),
             Rail::Scripts => self.scripts_view(cx),
             Rail::Settings => self.settings_sidebar(cx),
             panel => self.stub_sidebar(panel),
+        };
+        // The wrapper gives the panel its dragged width; the panels fill it.
+        div()
+            .relative()
+            .flex_none()
+            .h_full()
+            .w(px(self.sidebar_width))
+            .child(body)
+            .child(self.resize_handle(Drag::Sidebar, cx))
+            .into_any_element()
+    }
+
+    /// The thin strip on a resizable edge that drags it. A double-click restores the default size.
+    fn resize_handle(&self, drag: Drag, cx: &mut Context<Self>) -> impl IntoElement {
+        let handle = div()
+            .absolute()
+            .hover(|s| s.bg(rgb(theme::ACCENT)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if ev.click_count >= 2 {
+                        this.reset_size(drag, cx);
+                    } else {
+                        this.drag = Some(drag);
+                        cx.notify();
+                    }
+                }),
+            );
+        match drag {
+            Drag::Sidebar => handle.top_0().right_0().h_full().w(px(5.0)).cursor_col_resize(),
+            Drag::Panel => handle.top_0().left_0().w_full().h(px(5.0)).cursor_row_resize(),
         }
     }
 
@@ -563,7 +606,7 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(240.0))
+            .w_full()
             .min_h_0()
             .h_full()
             .bg(rgb(theme::BAR))
@@ -1535,12 +1578,14 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .h(px(180.0))
+            .relative()
+            .h(px(self.panel_height))
             .bg(rgb(theme::APP))
             .border_t_1()
             .border_color(rgb(theme::BORDER))
             .child(header)
             .child(body)
+            .child(self.resize_handle(Drag::Panel, cx))
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

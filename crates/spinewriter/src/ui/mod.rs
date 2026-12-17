@@ -56,7 +56,7 @@ pub fn sidebar_frame(title: &'static str, action: Option<AnyElement>) -> Div {
     div()
         .flex()
         .flex_col()
-        .w(px(240.0))
+        .w_full()
         .min_h_0()
         .h_full()
         .bg(rgb(theme::BAR))

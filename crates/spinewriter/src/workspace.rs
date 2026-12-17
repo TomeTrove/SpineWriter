@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use gpui::{
     actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
-    KeyBinding, Pixels, Point, ScrollHandle, SharedString, Subscription, Task, TitlebarOptions,
+    KeyBinding, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, Subscription,
+    Task, TitlebarOptions,
     Window, WindowBounds, WindowOptions,
 };
 use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark};
@@ -51,6 +52,36 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The package file that the `content.opf` tab edits.
 const OPF: &str = "OEBPS/content.opf";
+
+/// Width of the activity rail, which sits at the left edge beside the sidebar.
+pub(crate) const RAIL_W: f32 = 48.0;
+/// Height of the status bar at the bottom of the window.
+pub(crate) const STATUS_H: f32 = 22.0;
+/// The sidebar's width at start, and after a double-click on its edge.
+pub(crate) const SIDEBAR_W: f32 = 240.0;
+/// The bottom panel's height at start, and after a double-click on its edge.
+pub(crate) const PANEL_H: f32 = 180.0;
+
+/// The edge being dragged to resize.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drag {
+    Sidebar,
+    Panel,
+}
+
+/// The sidebar width for a pointer at `x` in a window `window_w` wide. The sidebar stays
+/// between 160 px and half the window (at most 600 px), so the editor keeps its room.
+pub fn sidebar_width_for(x: f32, window_w: f32) -> f32 {
+    let max = (window_w * 0.5).min(600.0).max(160.0);
+    (x - RAIL_W).clamp(160.0, max)
+}
+
+/// The bottom panel height for a pointer at `y` in a window `window_h` tall. The panel
+/// stays at least 60 px, and the editor keeps at least 120 px above it.
+pub fn panel_height_for(y: f32, window_h: f32) -> f32 {
+    let max = (window_h - crate::view::TITLE_H - 120.0 - STATUS_H).max(60.0);
+    (window_h - STATUS_H - y).clamp(60.0, max)
+}
 
 /// Which representation of a chapter is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -472,6 +503,12 @@ pub struct Workspace {
     pub settings_category: SettingsCategory,
     pub panel: bool,
     pub panel_tab: PanelTab,
+    /// Width of the sidebar in px. Set by dragging its right edge.
+    pub sidebar_width: f32,
+    /// Height of the bottom panel in px. Set by dragging its top edge.
+    pub panel_height: f32,
+    /// The edge being dragged to resize, while the mouse button is held.
+    pub drag: Option<Drag>,
     pub collapsed: HashSet<String>,
     /// The folder the user last selected in the explorer, by zip path. New files and
     /// folders go inside it.
@@ -526,6 +563,63 @@ fn parent_zip(node: &Node) -> String {
     match folder_of(rel) {
         "" => "OEBPS".to_string(),
         dir => format!("OEBPS/{dir}"),
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::{panel_height_for, sidebar_width_for, PANEL_H, RAIL_W, SIDEBAR_W};
+
+    #[test]
+    fn sidebar_follows_pointer_past_rail() {
+        assert_eq!(sidebar_width_for(300.0, 1600.0), 252.0);
+    }
+
+    #[test]
+    fn sidebar_has_a_minimum() {
+        assert_eq!(sidebar_width_for(60.0, 1600.0), 160.0);
+        assert_eq!(sidebar_width_for(-500.0, 1600.0), 160.0);
+    }
+
+    #[test]
+    fn sidebar_maximum_is_half_the_window_or_600() {
+        assert_eq!(sidebar_width_for(1500.0, 1600.0), 600.0);
+        assert_eq!(sidebar_width_for(900.0, 1000.0), 500.0);
+    }
+
+    #[test]
+    fn sidebar_keeps_minimum_in_a_tiny_window() {
+        assert_eq!(sidebar_width_for(400.0, 200.0), 160.0);
+    }
+
+    #[test]
+    fn sidebar_default_is_reachable() {
+        assert_eq!(sidebar_width_for(SIDEBAR_W + RAIL_W, 1600.0), SIDEBAR_W);
+    }
+
+    #[test]
+    fn panel_follows_pointer_above_status_bar() {
+        // 800 - 22 (status) - 500 = 278
+        assert_eq!(panel_height_for(500.0, 800.0), 278.0);
+    }
+
+    #[test]
+    fn panel_leaves_the_editor_room() {
+        // Largest panel: 800 - 32 (title) - 120 - 22 (status) = 626
+        assert_eq!(panel_height_for(0.0, 800.0), 626.0);
+        // Pointer near the bottom gives the minimum.
+        assert_eq!(panel_height_for(790.0, 800.0), 60.0);
+    }
+
+    #[test]
+    fn panel_keeps_minimum_in_a_tiny_window() {
+        assert_eq!(panel_height_for(100.0, 150.0), 60.0);
+    }
+
+    #[test]
+    fn panel_default_is_reachable() {
+        // Pointer at 800 - 22 - 180 = 598 gives the default height.
+        assert_eq!(panel_height_for(598.0, 800.0), PANEL_H);
     }
 }
 
@@ -604,6 +698,9 @@ impl Workspace {
             settings_category: SettingsCategory::Appearance,
             panel: true,
             panel_tab: PanelTab::Problems,
+            sidebar_width: SIDEBAR_W,
+            panel_height: PANEL_H,
+            drag: None,
             collapsed: HashSet::new(),
             selected_folder: None,
             empty_folders: BTreeSet::new(),
@@ -619,6 +716,39 @@ impl Workspace {
             toast_timer: None,
             reader: None,
         }
+    }
+
+    /// Follows a resize drag with the pointer. If the button came up outside the window,
+    /// no release reached us, so the drag ends here instead.
+    pub fn drag_to(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+        } else {
+            let viewport = window.viewport_size();
+            let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
+            match drag {
+                Drag::Sidebar => self.sidebar_width = sidebar_width_for(f32::from(ev.position.x), w),
+                Drag::Panel => self.panel_height = panel_height_for(f32::from(ev.position.y), h),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ends a resize drag when the button is released.
+    pub fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Restores an edge's default size.
+    pub fn reset_size(&mut self, drag: Drag, cx: &mut Context<Self>) {
+        match drag {
+            Drag::Sidebar => self.sidebar_width = SIDEBAR_W,
+            Drag::Panel => self.panel_height = PANEL_H,
+        }
+        cx.notify();
     }
 
     /// The window's title: the book, with a mark when there are unsaved changes.
