@@ -1184,6 +1184,15 @@ impl Workspace {
         else {
             return;
         };
+        self.import_epub_path(path, window, cx);
+    }
+
+    /// Imports the EPUB at `path`, replacing the open book. Used by File > Open
+    /// EPUB and by "Open with" (command-line argument or macOS open event).
+    pub fn import_epub_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty {
+            return self.fail("Save the book before opening another one");
+        }
         self.problems.clear();
         self.log(format!("Importing {}", path.display()));
         match spine_epub::import_epub(&path) {

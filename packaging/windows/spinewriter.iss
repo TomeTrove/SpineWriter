@@ -31,6 +31,7 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
+ChangesAssociations=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
@@ -41,3 +42,16 @@ Source: "{#SourceDir}\spinewriter.exe"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\SpineWriter"; Filename: "{app}\spinewriter.exe"
 Name: "{autodesktop}\SpineWriter"; Filename: "{app}\spinewriter.exe"; Tasks: desktopicon
+
+; "Open with" for .epub files. SpineWriter is offered in the list and is not
+; made the default, so the user's current default app is left alone.
+; HKA writes to HKLM for an all-users install and to HKCU for a per-user one.
+[Registry]
+Root: HKA; Subkey: "Software\Classes\SpineWriter.epub"; ValueType: string; ValueName: ""; ValueData: "EPUB Book"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SpineWriter.epub\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\spinewriter.exe"",0"
+Root: HKA; Subkey: "Software\Classes\SpineWriter.epub\shell\open"; ValueType: string; ValueName: ""; ValueData: "Open with SpineWriter"
+Root: HKA; Subkey: "Software\Classes\SpineWriter.epub\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\spinewriter.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.epub\OpenWithProgids"; ValueType: none; ValueName: "SpineWriter.epub"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\Applications\spinewriter.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "SpineWriter"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\spinewriter.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\spinewriter.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\Applications\spinewriter.exe\SupportedTypes"; ValueType: string; ValueName: ".epub"; ValueData: ""

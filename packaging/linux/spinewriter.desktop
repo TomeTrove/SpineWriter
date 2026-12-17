@@ -2,7 +2,8 @@
 Type=Application
 Name=SpineWriter
 Comment=Write and edit EPUB books
-Exec=spinewriter
+Exec=spinewriter %F
 Icon=spinewriter
 Terminal=false
 Categories=Office;Publishing;TextEditor;
+MimeType=application/epub+zip;
