@@ -65,6 +65,15 @@ pub fn write_epub<W: Write + Seek>(project: &Project, out: W) -> Result<W, EpubE
     Ok(zip.finish()?)
 }
 
+/// Gives the book a permanent identifier if it has none. Writing a book without
+/// one makes up a new UUID each time, so an editor that saves in place should call
+/// this first to keep the book's identity across saves.
+pub fn ensure_identifier(project: &mut Project) {
+    if project.metadata.identifier.is_none() {
+        project.metadata.identifier = Some(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+    }
+}
+
 /// Identifier shown in generated text while the book has none; the real one is
 /// assigned at export. Importing text that still has it keeps the book without one.
 pub(crate) const PENDING_ID: &str = "urn:uuid:assigned-at-export";
@@ -752,5 +761,23 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn saving_in_place_keeps_the_identifier() {
+        let mut project = Project {
+            metadata: Metadata {
+                title: "Keep me".into(),
+                ..Metadata::default()
+            },
+            ..Project::default()
+        };
+        assert!(project.metadata.identifier.is_none());
+        ensure_identifier(&mut project);
+        let first = project.metadata.identifier.clone().expect("identifier assigned");
+        assert!(first.starts_with("urn:uuid:"));
+        // A second call, and a second write, keep the same identifier.
+        ensure_identifier(&mut project);
+        assert_eq!(project.metadata.identifier.as_deref(), Some(first.as_str()));
     }
 }

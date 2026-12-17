@@ -5,10 +5,12 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use gpui::{
-    actions, App, AppContext, Context, Entity, Focusable, KeyBinding, Pixels, Point, SharedString,
-    Subscription, Window,
+    actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
+    KeyBinding, Pixels, Point, SharedString, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
 };
 use spine_doc::{from_xhtml, to_xhtml, Block, BlockKind, Document, Mark, Run};
 use spine_epub::{apply_package_file, package_file, Asset, Chapter, Metadata, Project};
@@ -17,20 +19,21 @@ use crate::editor::input::TextInput;
 use crate::editor::raw::RawEditor;
 use crate::editor::rich::RichEditor;
 use crate::editor::EditorChanged;
+use crate::toast::{Level, ToastQueue};
 
 actions!(
     workspace,
-    [SaveProject, OpenProject, ImportEpub, ExportEpub, ValidateBook, TogglePanelKey, CloseTabKey, CloseMenu]
+    [NewBook, OpenBook, SaveBook, SaveBookAs, ValidateBook, TogglePanelKey, CloseTabKey, CloseMenu]
 );
 
 /// Binds the workspace shortcuts. Call after the editors' bindings.
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("Workspace");
     cx.bind_keys([
-        KeyBinding::new("ctrl-s", SaveProject, ctx),
-        KeyBinding::new("ctrl-o", OpenProject, ctx),
-        KeyBinding::new("ctrl-shift-o", ImportEpub, ctx),
-        KeyBinding::new("ctrl-shift-e", ExportEpub, ctx),
+        KeyBinding::new("ctrl-n", NewBook, ctx),
+        KeyBinding::new("ctrl-o", OpenBook, ctx),
+        KeyBinding::new("ctrl-s", SaveBook, ctx),
+        KeyBinding::new("ctrl-shift-s", SaveBookAs, ctx),
         KeyBinding::new("f7", ValidateBook, ctx),
         KeyBinding::new("escape", CloseMenu, ctx),
         KeyBinding::new("ctrl-j", TogglePanelKey, ctx),
@@ -232,14 +235,37 @@ pub enum Cmd {
     ToggleSidebar,
     TogglePanel,
     PanelTab(PanelTab),
-    Save,
-    Open,
+    /// Creates an untitled book with one blank chapter.
+    NewEpub,
+    /// Opens an EPUB file with the file dialog.
     OpenEpub,
-    Export,
+    Save,
+    /// Saves to a new `.epub` file, leaving the open file alone.
+    SaveAs,
     Validate,
     GoToProblem(usize),
     Quit,
     ShowShortcuts,
+    /// Opens the Reader window on the book as it is in the editor.
+    OpenReader,
+}
+
+impl Cmd {
+    /// Whether the command runs with no book open. Everything else needs one.
+    pub fn needs_book(&self) -> bool {
+        !matches!(
+            self,
+            Cmd::NewEpub
+                | Cmd::OpenEpub
+                | Cmd::Quit
+                | Cmd::ShowShortcuts
+                | Cmd::ToggleSidebar
+                | Cmd::TogglePanel
+                | Cmd::PanelTab(_)
+                | Cmd::SelectRail(_)
+                | Cmd::SelectSettingsCategory(_)
+        )
+    }
 }
 
 pub enum PromptKind {
@@ -254,6 +280,36 @@ pub struct Prompt {
     pub title: &'static str,
     pub hint: &'static str,
     pub input: Entity<TextInput>,
+}
+
+/// An action that unsaved changes can hold up. It runs once the book is saved
+/// or the changes are discarded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pending {
+    NewEpub,
+    OpenEpub,
+    OpenPath(PathBuf),
+    Quit,
+    CloseWindow,
+}
+
+/// The answer to the "Save changes?" dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Whether the held-up action may go ahead. `dirty_after_save` is whether the
+/// book still has unsaved changes after a Save (a failed save or a cancelled
+/// Save As leaves them, so the action stays put).
+pub fn proceed_after(choice: Choice, dirty_after_save: bool) -> bool {
+    match choice {
+        Choice::Discard => true,
+        Choice::Cancel => false,
+        Choice::Save => !dirty_after_save,
+    }
 }
 
 /// A right-click menu, anchored at a window position.
@@ -295,7 +351,12 @@ pub enum TabKind {
 
 pub struct Workspace {
     pub project: Project,
-    pub folder: Option<PathBuf>,
+    /// Whether a book is open. False at start, when the editor shows the empty
+    /// state until New or Open runs.
+    pub has_book: bool,
+    /// The `.epub` file the book reads from and saves to. `None` for an untitled
+    /// book that has not been saved yet.
+    pub file: Option<PathBuf>,
     pub dirty: bool,
     pub tabs: Vec<TabKind>,
     pub active: Option<usize>,
@@ -315,96 +376,44 @@ pub struct Workspace {
     pub output: Vec<String>,
     /// A message for the status bar, replaced by the next command.
     pub message: Option<SharedString>,
-}
-
-/// A small book used when the app starts without a project.
-pub fn sample_project() -> Project {
-    Project {
-        metadata: Metadata {
-            title: "Sample Book".into(),
-            authors: vec!["Ada Writer".into()],
-            ..Metadata::default()
-        },
-        chapters: vec![
-            Chapter {
-                href: "text/chapter-1.xhtml".into(),
-                linear: true,
-                document: sample_document(),
-            },
-            Chapter {
-                href: "text/chapter-2.xhtml".into(),
-                linear: true,
-                document: Document {
-                    title: "Chapter Two".into(),
-                    blocks: vec![
-                        Block::Heading {
-                                attrs: Vec::new(),
-                            level: 1,
-                            runs: vec![Run::plain("Chapter Two")],
-                        },
-                        Block::para(vec![Run::plain("Start writing here.")]),
-                    ],
-                    ..Default::default()
-                },
-            },
-        ],
-        ..Project::default()
-    }
-}
-
-/// A short chapter that shows every block type.
-fn sample_document() -> Document {
-    Document {
-        title: "Sample chapter".into(),
-        blocks: vec![
-            Block::Heading {
-                    level: 1,
-                    attrs: Vec::new(),
-                runs: vec![Run::plain("Chapter One")],
-            },
-            Block::para(vec![Run::plain(
-                "This is a paragraph. Select some words and press Ctrl+B for bold, Ctrl+I for italics, Ctrl+U for underline or Ctrl+E for code.",
-            )]),
-            Block::para(vec![Run::plain(
-                "Press Enter to start a new paragraph. Long paragraphs wrap to the width of the window, so keep typing and the text flows onto new lines.",
-            )]),
-            Block::Heading {
-                    attrs: Vec::new(),
-                level: 2,
-                runs: vec![Run::plain("A list")],
-            },
-            Block::ListItem {
-                    attrs: Vec::new(),
-                ordered: false,
-                runs: vec![Run::plain("A bullet point")],
-            },
-            Block::ListItem {
-                    attrs: Vec::new(),
-                ordered: false,
-                runs: vec![Run::plain("Another bullet point")],
-            },
-            Block::ListItem {
-                    attrs: Vec::new(),
-                ordered: true,
-                runs: vec![Run::plain("A numbered point")],
-            },
-            Block::ListItem {
-                    attrs: Vec::new(),
-                ordered: true,
-                runs: vec![Run::plain("Another numbered point")],
-            },
-            Block::quote(vec![Run::plain("A quoted line.")]),
-            Block::CodeBlock("fn main() {\n    println!(\"code\");\n}".into()),
-            Block::HorizontalRule,
-            Block::para(vec![Run::plain("End of the sample.")]),
-        ],
-        ..Default::default()
-    }
+    /// Toast notices showing over the window.
+    pub toasts: ToastQueue,
+    /// Wakes the window when the next toast expires: the expiry it is set for, and the task.
+    pub toast_timer: Option<(Instant, Task<()>)>,
+    /// The Reader window, while it is open.
+    pub reader: Option<gpui::WindowHandle<crate::reader::Reader>>,
+    /// The action waiting on the "Save changes?" dialog, if it is showing.
+    pub confirm: Option<Pending>,
+    /// Takes the keyboard while the dialog is showing, so Enter and Escape reach it.
+    pub confirm_focus: FocusHandle,
 }
 
 /// The file name of an href, e.g. `chapter-1.xhtml`.
 pub fn file_name(href: &str) -> &str {
     href.rsplit('/').next().unwrap_or(href)
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::{proceed_after, Choice};
+
+    #[test]
+    fn discard_always_goes_ahead() {
+        assert!(proceed_after(Choice::Discard, true));
+        assert!(proceed_after(Choice::Discard, false));
+    }
+
+    #[test]
+    fn cancel_never_goes_ahead() {
+        assert!(!proceed_after(Choice::Cancel, false));
+        assert!(!proceed_after(Choice::Cancel, true));
+    }
+
+    #[test]
+    fn save_goes_ahead_only_when_the_book_is_now_clean() {
+        assert!(proceed_after(Choice::Save, false));
+        assert!(!proceed_after(Choice::Save, true));
+    }
 }
 
 /// The folder part of an href, without the trailing slash. Empty at the top level.
@@ -420,11 +429,35 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// The book New EPUB creates: untitled, with one blank chapter to type into.
+pub fn new_book_project() -> Project {
+    Project {
+        metadata: Metadata {
+            title: "Untitled book".into(),
+            ..Metadata::default()
+        },
+        chapters: vec![Chapter {
+            href: "text/chapter-1.xhtml".into(),
+            linear: true,
+            document: Document {
+                title: "Chapter 1".into(),
+                blocks: vec![Block::para(Vec::new())],
+                ..Default::default()
+            },
+        }],
+        ..Project::default()
+    }
+}
+
 impl Workspace {
-    pub fn new(project: Project, folder: Option<PathBuf>) -> Self {
+    /// The window's state before any book is open.
+    pub fn empty(cx: &mut Context<Self>) -> Self {
         Workspace {
-            project,
-            folder,
+            confirm: None,
+            confirm_focus: cx.focus_handle(),
+            project: Project::default(),
+            has_book: false,
+            file: None,
             dirty: false,
             tabs: Vec::new(),
             active: None,
@@ -440,12 +473,30 @@ impl Workspace {
             problems: Vec::new(),
             output: Vec::new(),
             message: None,
+            toasts: ToastQueue::default(),
+            toast_timer: None,
+            reader: None,
         }
     }
 
     /// The window's title: the book, with a mark when there are unsaved changes.
     pub fn window_title(&self) -> String {
+        if !self.has_book {
+            return "SpineWriter".into();
+        }
         format!("{}{} - SpineWriter", self.title(), if self.dirty { " *" } else { "" })
+    }
+
+    /// Replaces the open book. Clears the tabs and the per-book state.
+    fn load_book(&mut self, project: Project, file: Option<PathBuf>) {
+        self.project = project;
+        self.file = file;
+        self.has_book = true;
+        self.dirty = false;
+        self.tabs.clear();
+        self.active = None;
+        self.collapsed.clear();
+        self.problems.clear();
     }
 
     /// Writes the keyboard shortcuts to the Output panel.
@@ -482,14 +533,113 @@ impl Workspace {
         self.output.push(line.into());
     }
 
+    /// Reports something that went wrong: an error toast, the status bar, and a Problems entry.
     fn fail(&mut self, message: impl Into<String>) {
         let message = message.into();
+        self.toasts.push(Level::Error, message.clone(), Instant::now());
         self.message = Some(message.clone().into());
         self.problems.push(Problem {
             error: true,
             message,
             target: None,
             line: None,
+        });
+    }
+
+    /// Reports a refusal the user can act on: a warning toast and the status bar.
+    fn warn(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.toasts.push(Level::Warning, message.clone(), Instant::now());
+        self.message = Some(message.into());
+    }
+
+    /// Reports a successful step: a toast of `level` and the status bar.
+    fn say(&mut self, level: Level, message: impl Into<String>) {
+        let message = message.into();
+        self.toasts.push(level, message.clone(), Instant::now());
+        self.message = Some(message.into());
+    }
+
+    /// Drops expired toasts and queues a redraw for when the next one expires.
+    /// Called on each render, so a toast disappears without the mouse moving.
+    pub fn tick_toasts(&mut self, cx: &mut Context<Self>) {
+        self.toasts.prune(Instant::now());
+        let Some(next) = self.toasts.next_expiry() else {
+            self.toast_timer = None;
+            return;
+        };
+        if self.toast_timer.as_ref().is_some_and(|(at, _)| *at == next) {
+            return;
+        }
+        let wait = next.saturating_duration_since(Instant::now());
+        let task = cx.spawn(async move |this, cx| {
+            gpui::Timer::after(wait).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        });
+        self.toast_timer = Some((next, task));
+    }
+
+    /// A chapter as the editor has it now: the open editor's text when the chapter
+    /// is open, otherwise the project's copy. Unsaved edits are included.
+    pub fn live_document(&self, href: &str, cx: &App) -> Option<Document> {
+        for tab in &self.tabs {
+            if let TabKind::Chapter { href: open, pretty, raw, view, .. } = tab {
+                if open.as_str() == href {
+                    return match view {
+                        View::Pretty => Some(pretty.read(cx).document().clone()),
+                        View::Raw => from_xhtml(raw.read(cx).text())
+                            .ok()
+                            .or_else(|| self.project_document(href)),
+                    };
+                }
+            }
+        }
+        self.project_document(href)
+    }
+
+    fn project_document(&self, href: &str) -> Option<Document> {
+        self.project
+            .chapters
+            .iter()
+            .find(|c| c.href == href)
+            .map(|c| c.document.clone())
+    }
+
+    /// Book > Open Reader: a window that reads the book as it is in the editor.
+    /// Only one reader is open at a time; asking again brings it forward.
+    fn open_reader(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.reader {
+            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+            self.reader = None;
+        }
+        // Open the window after this update finishes. The reader renders as soon
+        // as it opens and reads this workspace, which is still leased here.
+        let workspace = cx.entity();
+        cx.defer(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), cx);
+            let reader_source = workspace.clone();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Reader".into()),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let reader = cx.new(|cx| crate::reader::Reader::live(reader_source, cx));
+                    window.focus(&reader.focus_handle(cx));
+                    reader
+                },
+            );
+            let _ = workspace.update(cx, |ws, _| match opened {
+                Ok(handle) => ws.reader = Some(handle),
+                Err(err) => ws.fail(format!("Could not open the reader: {err}")),
+            });
         });
     }
 
@@ -509,6 +659,11 @@ impl Workspace {
     pub fn run(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         self.message = None;
         self.menu = None;
+        if !self.has_book && cmd.needs_book() {
+            self.warn("Open or create an EPUB first");
+            cx.notify();
+            return;
+        }
         match cmd {
             Cmd::OpenChapter(href, view) => self.open_chapter(&href, view, window, cx),
             Cmd::OpenFile(path) => self.open_file(&path, window, cx),
@@ -597,13 +752,18 @@ impl Workspace {
                 self.panel = true;
                 cx.notify();
             }
+            Cmd::NewEpub => self.new_epub(window, cx),
+            Cmd::OpenEpub => self.open_epub(window, cx),
             Cmd::Save => self.save(cx),
-            Cmd::Open => self.open_project(window, cx),
-            Cmd::OpenEpub => self.import_epub(window, cx),
-            Cmd::Export => self.export(cx),
+            Cmd::SaveAs => self.save_as(cx),
             Cmd::Validate => self.validate(cx),
-            Cmd::Quit => cx.quit(),
+            Cmd::Quit => {
+                if self.guard(Pending::Quit, window, cx) {
+                    cx.quit();
+                }
+            }
             Cmd::ShowShortcuts => self.show_shortcuts(),
+            Cmd::OpenReader => self.open_reader(cx),
             Cmd::GoToProblem(index) => self.go_to_problem(index, window, cx),
         }
         cx.notify();
@@ -654,6 +814,8 @@ impl Workspace {
         let raw = cx.new(|cx| RawEditor::new(cx, raw_text));
         let subs = vec![
             cx.subscribe(&pretty, |this: &mut Workspace, _, _: &EditorChanged, cx| {
+                // Images inserted in the page become project assets now, so the reader can show them.
+                this.collect_assets(cx);
                 this.mark_dirty(cx)
             }),
             cx.subscribe(&raw, |this: &mut Workspace, _, _: &EditorChanged, cx| {
@@ -1147,36 +1309,124 @@ impl Workspace {
         cx.notify();
     }
 
-    // -- project files -------------------------------------------------------------
+    // -- unsaved changes -----------------------------------------------------------
 
+    /// Returns true when `pending` may run now. With unsaved changes it shows the
+    /// "Save changes?" dialog instead and returns false; the dialog runs `pending`
+    /// later if the user saves or discards.
+    pub fn guard(&mut self, pending: Pending, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        self.confirm = Some(pending);
+        window.focus(&self.confirm_focus);
+        cx.notify();
+        false
+    }
+
+    /// Answers the "Save changes?" dialog, then runs the held action if it may go ahead.
+    pub fn resolve_confirm(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.confirm.take() else {
+            return;
+        };
+        match choice {
+            Choice::Cancel => {}
+            Choice::Discard => {
+                self.dirty = false;
+                self.run_pending(pending, window, cx);
+            }
+            Choice::Save => {
+                // A failed save or a cancelled Save As leaves the book dirty: the
+                // action is dropped and the book stays open.
+                self.save(cx);
+                if proceed_after(choice, self.dirty) {
+                    self.run_pending(pending, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_pending(&mut self, pending: Pending, window: &mut Window, cx: &mut Context<Self>) {
+        match pending {
+            Pending::NewEpub => self.new_epub(window, cx),
+            Pending::OpenEpub => self.open_epub(window, cx),
+            Pending::OpenPath(path) => self.open_epub_path(path, window, cx),
+            Pending::Quit => cx.quit(),
+            Pending::CloseWindow => window.remove_window(),
+        }
+    }
+
+    // -- files ---------------------------------------------------------------------
+
+    /// Saves to the open `.epub`, or asks for a file when the book is untitled.
     fn save(&mut self, cx: &mut Context<Self>) {
+        match self.file.clone() {
+            Some(path) => self.write_to(path, cx),
+            None => self.save_as(cx),
+        }
+    }
+
+    /// Saves to a file the user picks. The open file is not changed unless the
+    /// save succeeds, and the dialog asks before replacing an existing file.
+    fn save_as(&mut self, cx: &mut Context<Self>) {
+        let mut dialog = rfd::FileDialog::new().add_filter("EPUB", &["epub"]);
+        match &self.file {
+            Some(file) => {
+                if let Some(dir) = file.parent() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(name) = file.file_name() {
+                    dialog = dialog.set_file_name(name.to_string_lossy().into_owned());
+                }
+            }
+            None => dialog = dialog.set_file_name(format!("{}.epub", slug(&self.title()))),
+        }
+        let Some(mut path) = dialog.save_file() else {
+            return;
+        };
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("epub")) {
+            path.set_extension("epub");
+        }
+        self.write_to(path, cx);
+    }
+
+    /// Writes the book to `path` and makes that file the open one.
+    fn write_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.problems.clear();
         if let Err(err) = self.sync_all(cx) {
             return self.fail(format!("Not saved: {err}"));
         }
-        let folder = match self.folder.clone() {
-            Some(folder) => folder,
-            None => match rfd::FileDialog::new().pick_folder() {
-                Some(folder) => folder,
-                None => return,
-            },
-        };
-        match spine_epub::save_folder(&self.project, &folder) {
+        // Keeps the book's identifier the same across saves.
+        spine_epub::ensure_identifier(&mut self.project);
+        match spine_epub::export_epub(&self.project, &path) {
             Ok(()) => {
-                self.log(format!("Saved project to {}", folder.display()));
-                self.folder = Some(folder);
+                self.log(format!("Saved {}", path.display()));
+                self.file = Some(path);
                 self.dirty = false;
-                self.message = Some("Saved".into());
+                self.say(Level::Success, "Saved");
             }
             Err(err) => self.fail(format!("Save failed: {err}")),
         }
     }
 
-    /// Imports any EPUB (EPUB 2 or 3) as an editable project. The result is
-    /// unsaved: Save asks for a folder.
-    fn import_epub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
-            return self.fail("Save the book before opening another one");
+    /// New EPUB: an untitled book with one blank chapter, opened for typing.
+    fn new_epub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(Pending::NewEpub, window, cx) {
+            return;
+        }
+        self.load_book(new_book_project(), None);
+        self.log("Created a new book");
+        self.say(Level::Success, "New book");
+        if let Some(first) = self.project.chapters.first().map(|c| c.href.clone()) {
+            self.open_chapter(&first, View::Pretty, window, cx);
+        }
+    }
+
+    /// Open EPUB: picks an EPUB (EPUB 2 or 3) with the file dialog.
+    fn open_epub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(Pending::OpenEpub, window, cx) {
+            return;
         }
         let Some(path) = rfd::FileDialog::new()
             .add_filter("EPUB", &["epub"])
@@ -1184,25 +1434,24 @@ impl Workspace {
         else {
             return;
         };
-        self.import_epub_path(path, window, cx);
+        self.open_epub_path(path, window, cx);
     }
 
-    /// Imports the EPUB at `path`, replacing the open book. Used by File > Open
-    /// EPUB and by "Open with" (command-line argument or macOS open event).
-    pub fn import_epub_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
-            return self.fail("Save the book before opening another one");
+    /// Opens the EPUB at `path`, replacing the open book. Used by Open EPUB and
+    /// by "Open with" (command-line argument or macOS open event).
+    pub fn open_epub_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard(Pending::OpenPath(path.clone()), window, cx) {
+            return;
         }
         self.problems.clear();
-        self.log(format!("Importing {}", path.display()));
+        self.log(format!("Opening {}", path.display()));
         match spine_epub::import_epub(&path) {
             Ok((project, report)) => {
-                self.project = project;
-                self.folder = None;
-                self.tabs.clear();
-                self.active = None;
-                self.collapsed.clear();
-                self.dirty = true;
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.load_book(project, Some(path));
                 for note in &report.notes {
                     self.log(note.clone());
                 }
@@ -1220,37 +1469,21 @@ impl Workspace {
                 } else {
                     PanelTab::Problems
                 };
-                self.message = Some(format!("Imported as EPUB 3 (from {})", report.source_version).into());
+                let mut message = format!("Opened {name}");
+                if !report.source_version.starts_with('3') {
+                    message.push_str(" (EPUB 2: Save writes EPUB 3; Save As keeps the original)");
+                }
+                let level = if report.source_version.starts_with('3') {
+                    Level::Success
+                } else {
+                    Level::Warning
+                };
+                self.say(level, message);
                 if let Some(first) = self.project.chapters.first().map(|c| c.href.clone()) {
                     self.open_chapter(&first, View::Pretty, window, cx);
                 }
             }
-            Err(err) => self.fail(format!("Import failed: {err}")),
-        }
-    }
-
-    fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty {
-            return self.fail("Save the book before opening another one");
-        }
-        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        match spine_epub::open_folder(&folder) {
-            Ok(project) => {
-                self.project = project;
-                self.folder = Some(folder.clone());
-                self.tabs.clear();
-                self.active = None;
-                self.collapsed.clear();
-                self.problems.clear();
-                self.dirty = false;
-                self.log(format!("Opened {}", folder.display()));
-                if let Some(first) = self.project.chapters.first().map(|c| c.href.clone()) {
-                    self.open_chapter(&first, View::Pretty, window, cx);
-                }
-            }
-            Err(err) => self.fail(format!("Could not open project: {err}")),
+            Err(err) => self.fail(format!("Could not open: {err}")),
         }
     }
 
@@ -1309,8 +1542,16 @@ impl Workspace {
                         line: issue.line,
                     });
                 }
-                self.message = Some(
-                    format!("epubcheck: {}, {}", plural(errors, "error"), plural(warnings, "warning")).into(),
+                let level = if errors > 0 {
+                    Level::Error
+                } else if warnings > 0 {
+                    Level::Warning
+                } else {
+                    Level::Success
+                };
+                self.say(
+                    level,
+                    format!("epubcheck: {}, {}", plural(errors, "error"), plural(warnings, "warning")),
                 );
             }
         }
@@ -1332,27 +1573,6 @@ impl Workspace {
             Some(line) => format!("Opened {href}, line {line}"),
             None => format!("Opened {href}"),
         }.into());
-    }
-
-    fn export(&mut self, cx: &mut Context<Self>) {
-        self.problems.clear();
-        if let Err(err) = self.sync_all(cx) {
-            return self.fail(format!("Not exported: {err}"));
-        }
-        let default_name = format!("{}.epub", slug(&self.title()));
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("EPUB", &["epub"])
-            .set_file_name(default_name)
-            .save_file()
-        else {
-            return;
-        };
-        self.log(format!("Exporting {}", path.display()));
-        match spine_epub::export_epub(&self.project, &path) {
-            Ok(()) => self.log(format!("Exported {}", path.display())),
-            Err(err) => self.fail(format!("Export failed: {err}")),
-        }
-        self.panel_tab = PanelTab::Output;
     }
 
     /// The number of chapter tabs and the characters in the project's chapters.
@@ -1425,10 +1645,10 @@ pub const MENUS: [&str; 5] = ["File", "Edit", "View", "Book", "Help"];
 pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
     match index {
         0 => vec![
-            ("Open Folder\tCtrl+O", Cmd::Open),
-            ("Open EPUB\tCtrl+Shift+O", Cmd::OpenEpub),
+            ("New EPUB\tCtrl+N", Cmd::NewEpub),
+            ("Open EPUB\tCtrl+O", Cmd::OpenEpub),
             ("Save\tCtrl+S", Cmd::Save),
-            ("Export EPUB\tCtrl+Shift+E", Cmd::Export),
+            ("Save As\u{2026}\tCtrl+Shift+S", Cmd::SaveAs),
             ("Quit\tCtrl+Q", Cmd::Quit),
         ],
         1 => vec![
@@ -1444,6 +1664,7 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
         3 => vec![
             ("New Chapter", Cmd::NewChapter),
             ("Metadata", Cmd::OpenMetadata),
+            ("Open Reader", Cmd::OpenReader),
             ("Validate with epubcheck\tF7", Cmd::Validate),
         ],
         4 => vec![("Keyboard Shortcuts", Cmd::ShowShortcuts)],
@@ -1452,10 +1673,10 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
 }
 
 const SHORTCUTS: &[&str] = &[
+    "Ctrl+N  New EPUB",
+    "Ctrl+O  Open EPUB",
     "Ctrl+S  Save",
-    "Ctrl+O  Open folder",
-    "Ctrl+Shift+O  Open EPUB",
-    "Ctrl+Shift+E  Export EPUB",
+    "Ctrl+Shift+S  Save As",
     "F7  Validate with epubcheck",
     "Ctrl+Z / Ctrl+Y  Undo / redo",
     "Ctrl+B / Ctrl+I / Ctrl+U  Bold / italic / underline",
@@ -1492,6 +1713,36 @@ mod menu_tests {
         }
         assert!(menu_items_for(MENUS.len()).is_empty());
         assert!(menu_items_for(0).contains(&("Quit\tCtrl+Q", Cmd::Quit)));
+        assert_eq!(menu_items_for(0)[0].1, Cmd::NewEpub);
+        assert!(!menu_items_for(0).iter().any(|(l, _)| l.contains("Folder")));
         assert!(menu_items_for(3).iter().any(|(l, c)| *c == Cmd::Validate && l.ends_with("F7")));
+    }
+}
+
+#[cfg(test)]
+mod book_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn only_file_and_app_commands_work_without_a_book() {
+        for cmd in [Cmd::NewEpub, Cmd::OpenEpub, Cmd::Quit, Cmd::ShowShortcuts, Cmd::TogglePanel] {
+            assert!(!cmd.needs_book(), "{cmd:?} should work without a book");
+        }
+        for cmd in [Cmd::Save, Cmd::SaveAs, Cmd::NewChapter, Cmd::Validate, Cmd::OpenMetadata] {
+            assert!(cmd.needs_book(), "{cmd:?} should need a book");
+        }
+    }
+
+    #[test]
+    fn a_new_book_is_a_valid_epub_that_reads_back() {
+        let project = new_book_project();
+        let bytes = spine_epub::write_epub(&project, Cursor::new(Vec::new()))
+            .expect("new book exports")
+            .into_inner();
+        let (book, _) = spine_epub::import_epub_bytes(&bytes).expect("new book imports");
+        assert_eq!(book.metadata.title, "Untitled book");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].href, "text/chapter-1.xhtml");
     }
 }

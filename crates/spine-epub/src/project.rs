@@ -41,11 +41,10 @@ impl Default for Metadata {
 
 /// One entry of the table of contents. Entries nest; `href` may carry a
 /// `#fragment` that points inside a chapter.
-#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TocEntry {
     pub label: String,
     pub href: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<TocEntry>,
 }
 

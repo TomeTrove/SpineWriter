@@ -4,6 +4,8 @@
 mod contributors;
 mod editor;
 mod explorer;
+mod reader;
+mod toast;
 mod ui;
 mod view;
 mod workspace;
@@ -14,12 +16,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::{
-    actions, px, size, App, AppContext, Application, Bounds, KeyBinding, TitlebarOptions, Timer,
-    WindowBounds, WindowOptions,
+    actions, px, size, App, AppContext, Application, Bounds, Focusable, KeyBinding, TitlebarOptions,
+    Timer, WindowBounds, WindowOptions,
 };
 
 use editor::{input, raw, rich};
-use workspace::{Cmd, View, Workspace};
+use workspace::{Cmd, Pending, Workspace};
 
 actions!(app, [Quit]);
 
@@ -98,7 +100,162 @@ mod open_tests {
     }
 }
 
+/// What the command line asks for.
+#[derive(Debug, PartialEq)]
+enum Launch {
+    /// The editor, opening this book when one is named.
+    Editor(Option<PathBuf>),
+    /// The reader alone, showing this book when one is named. `--reader` or `-r`.
+    Reader(Option<PathBuf>),
+}
+
+/// Reads the command line. The first `.epub` named opens; `--reader` or `-r`
+/// starts the reader instead of the editor.
+fn parse_launch(args: Vec<OsString>) -> Launch {
+    let reader = args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.to_str(), Some("--reader") | Some("-r")));
+    let file = epub_arg(args);
+    if reader {
+        Launch::Reader(file)
+    } else {
+        Launch::Editor(file)
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn editor_is_the_default() {
+        assert_eq!(parse_launch(args(&["spinewriter"])), Launch::Editor(None));
+        assert_eq!(
+            parse_launch(args(&["spinewriter", "book.epub"])),
+            Launch::Editor(Some(PathBuf::from("book.epub")))
+        );
+    }
+
+    #[test]
+    fn reader_flag_selects_the_reader_wherever_it_is() {
+        assert_eq!(parse_launch(args(&["spinewriter", "--reader"])), Launch::Reader(None));
+        assert_eq!(parse_launch(args(&["spinewriter", "-r"])), Launch::Reader(None));
+        assert_eq!(
+            parse_launch(args(&["spinewriter", "--reader", "book.epub"])),
+            Launch::Reader(Some(PathBuf::from("book.epub")))
+        );
+        assert_eq!(
+            parse_launch(args(&["spinewriter", "book.epub", "-r"])),
+            Launch::Reader(Some(PathBuf::from("book.epub")))
+        );
+    }
+
+    #[test]
+    fn the_program_name_is_never_a_flag() {
+        assert_eq!(parse_launch(args(&["-r"])), Launch::Editor(None));
+    }
+}
+
+/// Opens the editor window, with the book named on the command line if there is one.
+fn open_editor(file: Option<PathBuf>, open_rx: mpsc::Receiver<PathBuf>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+    let window = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // The menu bar and caption buttons are drawn in the window's own titlebar.
+                titlebar: Some(TitlebarOptions {
+                    title: Some("SpineWriter".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|cx| Workspace::empty(cx)),
+        )
+        .unwrap();
+
+    // Closing the window with unsaved changes asks first. The window stays open
+    // while the "Save changes?" dialog is showing.
+    window
+        .update(cx, |_, window, cx| {
+            let workspace = cx.entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                workspace.update(cx, |ws, cx| ws.guard(Pending::CloseWindow, window, cx))
+            });
+        })
+        .unwrap();
+
+    // Ctrl+Q is handled by the workspace (view.rs), so it goes through the unsaved-changes check.
+    cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+
+    // Start with the empty state unless an EPUB was named on the command line.
+    if let Some(path) = file {
+        window
+            .update(cx, |ws, window, cx| ws.open_epub_path(path, window, cx))
+            .unwrap();
+    }
+
+    // Books sent by macOS "Open with" arrive on `open_rx`; open each one in this window.
+    cx.spawn(async move |cx| loop {
+        Timer::after(Duration::from_millis(200)).await;
+        while let Ok(path) = open_rx.try_recv() {
+            let _ = window.update(cx, |ws, window, cx| ws.open_epub_path(path, window, cx));
+        }
+    })
+    .detach();
+
+    cx.activate(true);
+}
+
+/// Opens the reader alone, with the book named on the command line if there is one.
+/// Closing it ends the app, since there is no editor window to return to.
+fn open_standalone_reader(file: Option<PathBuf>, cx: &mut App) {
+    // There is no editor to check for unsaved changes, so Ctrl+Q just quits.
+    cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+
+    let (project, error) = match file {
+        None => (None, None),
+        Some(path) => match spine_epub::import_epub(&path) {
+            Ok((project, _)) => (Some(project), None),
+            Err(err) => (None, Some(format!("Could not open {}: {err}", path.display()))),
+        },
+    };
+    let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Reader".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let reader = cx.new(|cx| reader::Reader::own(project, error, cx));
+            window.focus(&reader.focus_handle(cx));
+            reader
+        },
+    )
+    .unwrap();
+    cx.on_window_closed(|cx| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+    cx.activate(true);
+}
+
 fn main() {
+    let launch = parse_launch(std::env::args_os().collect());
     let app = Application::new();
 
     // macOS delivers "Open with" and Finder opens as URLs. The handler runs
@@ -117,47 +274,10 @@ fn main() {
         rich::bind_keys(cx);
         raw::bind_keys(cx);
         workspace::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    // The menu bar and caption buttons are drawn in the window's own titlebar.
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("SpineWriter".into()),
-                        appears_transparent: true,
-                        traffic_light_position: None,
-                    }),
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|_| Workspace::new(workspace::sample_project(), None)),
-            )
-            .unwrap();
-
-        let launch_epub = epub_arg(std::env::args_os());
-        window
-            .update(cx, |ws, window, cx| match launch_epub {
-                Some(path) => ws.import_epub_path(path, window, cx),
-                None => {
-                    if let Some(first) = ws.project.chapters.first().map(|c| c.href.clone()) {
-                        ws.run(Cmd::OpenChapter(first, View::Pretty), window, cx);
-                    }
-                }
-            })
-            .unwrap();
-
-        // Books sent by macOS "Open with" arrive on `open_rx`; open each one in this window.
-        cx.spawn(async move |cx| loop {
-            Timer::after(Duration::from_millis(200)).await;
-            while let Ok(path) = open_rx.try_recv() {
-                let _ = window.update(cx, |ws, window, cx| ws.import_epub_path(path, window, cx));
-            }
-        })
-        .detach();
-
-        cx.activate(true);
+        match launch {
+            Launch::Editor(file) => open_editor(file, open_rx, cx),
+            Launch::Reader(file) => open_standalone_reader(file, cx),
+        }
     });
 }

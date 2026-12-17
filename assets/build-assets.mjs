@@ -157,6 +157,9 @@ write("apple-touch-icon-180.png", render("icon.svg", 180));
 write("icon-mono-16.png", render("icon-mono-small.svg", 16));
 write("icon-mono-32.png", render("icon-mono-small.svg", 32));
 
+// Quill only, no background, for use on dark surfaces such as the menu bar
+write("icon-mark-32.png", render("icon-mark.svg", 32));
+
 // Android maskable (full-bleed, mark inside the safe zone)
 write("icon-maskable-512.png", render("icon-maskable.svg", 512));
 

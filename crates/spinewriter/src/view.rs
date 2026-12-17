@@ -10,14 +10,17 @@ use spine_doc::{BlockKind, Mark};
 
 use crate::contributors;
 use crate::explorer::{self, Icon, Node, Row};
+use crate::toast::Level;
 use crate::ui::{self, theme};
 use crate::workspace::{
-    file_name, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, PanelTab, Problem, Rail, REPOSITORY,
-    SettingsCategory, TabKind, View, Workspace,
+    file_name, Choice, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, PanelTab, Problem, Rail,
+    REPOSITORY, SettingsCategory, TabKind, View, Workspace,
 };
 
 /// Height of the custom titlebar that holds the menu bar.
 const TITLE_H: f32 = 32.0;
+/// Height of the status bar at the bottom of the window.
+const STATUS_H: f32 = 22.0;
 
 /// The small glyph and its colour that stand for a kind of file in the explorer.
 fn icon_badge(icon: Icon) -> (&'static str, u32) {
@@ -37,6 +40,7 @@ fn icon_badge(icon: Icon) -> (&'static str, u32) {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&self.window_title());
+        self.tick_toasts(cx);
         let mut root = div()
             .key_context("Workspace")
             .flex()
@@ -45,14 +49,21 @@ impl Render for Workspace {
             .bg(rgb(theme::APP))
             .text_color(rgb(theme::TEXT))
             .text_size(px(13.0))
-            .on_action(cx.listener(|this, _: &crate::workspace::SaveProject, window, cx| {
+            .on_action(cx.listener(|this, _: &crate::workspace::NewBook, window, cx| {
+                this.run(Cmd::NewEpub, window, cx)
+            }))
+            // Ctrl+Q takes the same path as File > Quit, so unsaved changes are checked.
+            .on_action(cx.listener(|this, _: &crate::Quit, window, cx| {
+                this.run(Cmd::Quit, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::OpenBook, window, cx| {
+                this.run(Cmd::OpenEpub, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::SaveBook, window, cx| {
                 this.run(Cmd::Save, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &crate::workspace::OpenProject, window, cx| {
-                this.run(Cmd::Open, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &crate::workspace::ImportEpub, window, cx| {
-                this.run(Cmd::OpenEpub, window, cx)
+            .on_action(cx.listener(|this, _: &crate::workspace::SaveBookAs, window, cx| {
+                this.run(Cmd::SaveAs, window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::CloseMenu, _, cx| {
                 this.menu_bar = None;
@@ -60,9 +71,6 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::ValidateBook, window, cx| {
                 this.run(Cmd::Validate, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &crate::workspace::ExportEpub, window, cx| {
-                this.run(Cmd::Export, window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::workspace::TogglePanelKey, window, cx| {
                 this.run(Cmd::TogglePanel, window, cx)
@@ -210,8 +218,166 @@ impl Render for Workspace {
             ));
         }
 
+        if self.confirm.is_some() {
+            // Keep the keyboard on the dialog: an editor can take focus back after the
+            // command that opened it, and Enter and Escape would then miss the dialog.
+            if !self.confirm_focus.is_focused(window) {
+                window.focus(&self.confirm_focus);
+            }
+            root = root.child(self.confirm_overlay(cx));
+        }
+
+        root = root.child(self.toast_overlay(cx));
         root
     }
+}
+
+impl Workspace {
+    /// "Save changes?": shown before an action that would lose unsaved edits.
+    /// Enter saves, Escape cancels; the buttons are Cancel, Discard and Save.
+    fn confirm_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = format!("Save changes to {}?", self.title());
+        deferred(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .occlude()
+                .bg(rgba(0x00000080))
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&self.confirm_focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "enter" => this.resolve_confirm(Choice::Save, window, cx),
+                        "escape" => this.resolve_confirm(Choice::Cancel, window, cx),
+                        _ => {}
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w(px(440.0))
+                        .p_4()
+                        .bg(rgb(theme::BAR))
+                        .border_1()
+                        .border_color(rgb(theme::MENU_BORDER))
+                        .rounded_sm()
+                        .child(div().text_size(px(15.0)).child(title))
+                        .child(
+                            div()
+                                .text_color(rgb(theme::MUTED))
+                                .child("Your changes will be lost if you don't save them."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap_2()
+                                .child(ui::button("confirm-cancel", "Cancel", false).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.resolve_confirm(Choice::Cancel, window, cx)
+                                    }),
+                                ))
+                                .child(ui::button("confirm-discard", "Discard", false).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.resolve_confirm(Choice::Discard, window, cx)
+                                    }),
+                                ))
+                                .child(ui::button("confirm-save", "Save", true).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.resolve_confirm(Choice::Save, window, cx)
+                                    }),
+                                )),
+                        ),
+                ),
+        )
+        .with_priority(2)
+    }
+}
+
+/// The toasts: bottom-right, above the status bar, newest at the bottom. A
+/// toast goes away when clicked (its × is part of it) or when its time is up.
+fn toast_stack(toasts: &crate::toast::ToastQueue, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let mut stack = div().flex().flex_col().gap_2().items_end();
+    for toast in toasts.iter() {
+        let id = toast.id;
+        let bar = match toast.level {
+            Level::Success => theme::SUCCESS,
+            Level::Warning => theme::WARNING,
+            Level::Error => theme::ERROR,
+        };
+        stack = stack.child(
+            div()
+                .id(("toast", id as usize))
+                .flex()
+                .flex_row()
+                .w(px(340.0))
+                .bg(rgb(theme::MENU))
+                .border_1()
+                .border_color(rgb(theme::MENU_BORDER))
+                .rounded_sm()
+                .occlude()
+                .cursor_pointer()
+                .child(div().w(px(4.0)).bg(rgb(bar)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(13.0))
+                        .child(toast.text.clone()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_color(rgb(theme::MUTED))
+                        .child("\u{00D7}"),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toasts.dismiss(id);
+                    cx.notify();
+                })),
+        );
+    }
+    deferred(
+        div()
+            .absolute()
+            .right(px(12.0))
+            .bottom(px(STATUS_H + 10.0))
+            .child(stack),
+    )
+    .with_priority(3)
+}
+
+impl Workspace {
+    fn toast_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        toast_stack(&self.toasts, cx)
+    }
+}
+
+/// The app icon shown at the left of the menu bar: the quill on a transparent
+/// background. The PNG is embedded so the icon shows wherever the executable runs.
+fn app_icon() -> impl IntoElement {
+    static ICON: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
+    let icon = ICON.get_or_init(|| {
+        std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../../assets/dist/icon-mark-32.png").to_vec(),
+        ))
+    });
+    div()
+        .flex()
+        .items_center()
+        .px_2()
+        .child(gpui::img(icon.clone()).size(px(16.0)))
 }
 
 impl Workspace {
@@ -227,6 +393,7 @@ impl Workspace {
             .border_b_1()
             .border_color(rgb(theme::BORDER))
             .text_size(px(12.0));
+        bar = bar.child(app_icon());
         for (i, name) in crate::workspace::MENUS.iter().enumerate() {
             let is_open = open == Some(i);
             let mut title = div()
@@ -266,7 +433,11 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .window_control_area(WindowControlArea::Drag)
-                .child(format!("{}{}", self.title(), dirty)),
+                .child(if self.has_book {
+                    format!("{}{}", self.title(), dirty)
+                } else {
+                    "SpineWriter".to_string()
+                }),
         )
         .child(caption_button("cap-min", "\u{E921}", WindowControlArea::Min, false))
         .child(caption_button(
@@ -293,6 +464,8 @@ impl Workspace {
             .occlude();
         for (j, (label, cmd)) in crate::workspace::menu_items_for(index).into_iter().enumerate() {
             let (name, keys) = label.split_once('\t').unwrap_or((label, ""));
+            // Book commands look disabled until a book is open; running one shows why.
+            let disabled = !self.has_book && cmd.needs_book();
             list = list.child(
                 div()
                     .id(("menu-item", index * 100 + j))
@@ -303,7 +476,8 @@ impl Workspace {
                     .px_3()
                     .py_1()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::ACCENT)))
+                    .text_color(rgb(if disabled { theme::MUTED } else { theme::TEXT }))
+                    .hover(move |s| if disabled { s } else { s.bg(rgb(theme::ACCENT)) })
                     .child(name)
                     .child(div().text_color(rgb(theme::MUTED)).child(keys))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -441,7 +615,7 @@ impl Workspace {
             .child(
                 div().text_color(rgb(theme::TEXT)).child(
                     "A desktop writer for EPUB books: edit chapters, metadata and contents, \
-                     export and import EPUB 3, and check books with epubcheck.",
+                     read and write EPUB 3 files, and check books with epubcheck.",
                 ),
             )
             .child(
@@ -553,9 +727,22 @@ impl Workspace {
     }
 
     fn explorer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = explorer::rows(&self.project, &self.collapsed);
+        let rows = if self.has_book {
+            explorer::rows(&self.project, &self.collapsed)
+        } else {
+            Vec::new()
+        };
         let active = self.active.and_then(|i| self.tabs.get(i));
         let mut list = div().flex().flex_col().py_1();
+        if !self.has_book {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_color(rgb(theme::MUTED))
+                    .child("No book open"),
+            );
+        }
         for (i, row) in rows.iter().enumerate() {
             let selected = match (&row.node, active) {
                 (Node::Chapter(h), Some(TabKind::Chapter { href, .. })) => h == href,
@@ -800,9 +987,42 @@ impl Workspace {
         strip
     }
 
+    /// The editor area with no book open: says what is needed, with the two ways to start.
+    fn empty_book(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .text_color(rgb(theme::MUTED))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .text_color(rgb(theme::TEXT))
+                    .child("No book is open"),
+            )
+            .child("Create a new EPUB or open an existing one.")
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .mt_2()
+                    .child(ui::button("empty-new", "New EPUB", true).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.run(Cmd::NewEpub, window, cx),
+                    )))
+                    .child(ui::button("empty-open", "Open EPUB", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.run(Cmd::OpenEpub, window, cx),
+                    ))),
+            )
+    }
+
     fn editor_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.active.and_then(|i| self.tabs.get(i));
         match tab {
+            None if !self.has_book => self.empty_book(cx).into_any_element(),
             None => div()
                 .flex()
                 .flex_1()
@@ -1077,6 +1297,7 @@ impl Workspace {
         let (chapters, chars) = self.stats(cx);
         let left: SharedString = match &self.message {
             Some(message) => message.clone(),
+            None if !self.has_book => "No book open".into(),
             None => format!(
                 "{chapters} chapters \u{00B7} {chars} characters{}",
                 if self.dirty { " \u{00B7} unsaved changes" } else { "" }
@@ -1099,7 +1320,7 @@ impl Workspace {
             .flex_row()
             .items_center()
             .justify_between()
-            .h(px(22.0))
+            .h(px(STATUS_H))
             .px_3()
             .bg(rgb(theme::ACCENT))
             .text_color(white())

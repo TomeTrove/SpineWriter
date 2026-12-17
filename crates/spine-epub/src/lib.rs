@@ -1,15 +1,13 @@
 //! EPUB project, export, import and validation. UI-independent.
 
 mod export;
-mod folder;
 mod import;
 mod project;
 mod validate;
 
 use std::fmt;
 
-pub use export::{check_href, export_epub, package_file, write_epub};
-pub use folder::{open_folder, save_folder};
+pub use export::{check_href, ensure_identifier, export_epub, package_file, write_epub};
 pub use import::{apply_package_file, import_epub, import_epub_bytes, ImportReport};
 pub use project::{Asset, Chapter, Metadata, Project, TocEntry};
 pub use validate::{parse_line, validate_epub, Issue, Severity, ValidationReport};

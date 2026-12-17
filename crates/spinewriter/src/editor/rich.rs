@@ -101,14 +101,14 @@ pub fn bind_keys(cx: &mut App) {
 // Look
 // ---------------------------------------------------------------------------
 
-const TEXT: u32 = 0xd4d4d4;
-const LINK: u32 = 0x4fc1ff;
-const CODE_BG: u32 = 0x3c3c3c;
-const CODE_BLOCK_BG: u32 = 0x262626;
-const MUTED: u32 = 0x8a8a8a;
-const QUOTE_BAR: u32 = 0x5a5a5a;
+pub(crate) const TEXT: u32 = 0xd4d4d4;
+pub(crate) const LINK: u32 = 0x4fc1ff;
+pub(crate) const CODE_BG: u32 = 0x3c3c3c;
+pub(crate) const CODE_BLOCK_BG: u32 = 0x262626;
+pub(crate) const MUTED: u32 = 0x8a8a8a;
+pub(crate) const QUOTE_BAR: u32 = 0x5a5a5a;
 const IMAGE_BG: u32 = 0x2d2d2d;
-const RULE: u32 = 0x555555;
+pub(crate) const RULE: u32 = 0x555555;
 const CARET: u32 = 0x58a6ff;
 const SELECTION: u32 = 0x264f78;
 const LINE_RATIO: f32 = 1.5;
@@ -144,7 +144,7 @@ pub(crate) struct BlockLayout {
 }
 
 /// `(font px, margin above, margin below, indent)` for a block.
-fn metrics(block: &Block) -> (f32, f32, f32, f32) {
+pub(crate) fn metrics(block: &Block) -> (f32, f32, f32, f32) {
     match block {
         Block::Paragraph { .. } => (16.0, 0.0, 10.0, 0.0),
         Block::Heading { level, .. } => {
@@ -167,19 +167,19 @@ fn metrics(block: &Block) -> (f32, f32, f32, f32) {
     }
 }
 
-fn mono_font() -> Font {
+pub(crate) fn mono_font() -> Font {
     font("Consolas")
 }
 
 /// Shaped text and styled runs for a run list. `bold_all` is for headings.
-fn styled_runs(runs: &[Run], base: &Font, color: Hsla, bold_all: bool) -> (String, Vec<TextRun>) {
+pub(crate) fn styled_runs(runs: &[Run], base: &Font, color: Hsla, bold_all: bool, show_breaks: bool) -> (String, Vec<TextRun>) {
     let mut text = String::new();
     let mut out = Vec::new();
     for run in runs {
         if run.text.is_empty() {
             continue;
         }
-        let shown = run.text.replace('\n', "\u{21B5}");
+        let shown = if show_breaks { run.text.replace('\n', "\u{21B5}") } else { run.text.clone() };
         let m = &run.marks;
         let mut f = if m.code { mono_font() } else { base.clone() };
         if m.bold || bold_all {
@@ -256,7 +256,7 @@ fn layout_document(window: &mut Window, doc: &Document, width: Pixels) -> (Vec<B
             | Block::Heading { runs, .. }
             | Block::ListItem { runs, .. } => {
                 let bold_all = matches!(block, Block::Heading { .. });
-                let (display, styled) = styled_runs(runs, &base, color, bold_all);
+                let (display, styled) = styled_runs(runs, &base, color, bold_all, true);
                 let lines = if display.is_empty() {
                     Vec::new()
                 } else {

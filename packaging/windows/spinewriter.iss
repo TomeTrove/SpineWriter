@@ -41,6 +41,7 @@ Source: "{#SourceDir}\spinewriter.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\SpineWriter"; Filename: "{app}\spinewriter.exe"
+Name: "{group}\SpineWriter Reader"; Filename: "{app}\spinewriter.exe"; Parameters: "--reader"
 Name: "{autodesktop}\SpineWriter"; Filename: "{app}\spinewriter.exe"; Tasks: desktopicon
 
 ; "Open with" for .epub files. SpineWriter is offered in the list and is not

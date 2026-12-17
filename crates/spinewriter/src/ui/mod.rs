@@ -20,6 +20,7 @@ pub mod theme {
     pub const ACCENT: u32 = 0x007acc;
     pub const ERROR: u32 = 0xf48771;
     pub const WARNING: u32 = 0xcca700;
+    pub const SUCCESS: u32 = 0x89d185;
     pub const MENU: u32 = 0x252526;
     pub const MENU_BORDER: u32 = 0x454545;
 }
