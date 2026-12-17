@@ -55,6 +55,37 @@ impl Width {
     }
 }
 
+/// The model the chat asks Claude Code for. `Default` leaves the choice to the CLI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatModel {
+    #[default]
+    Default,
+    Sonnet,
+    Opus,
+    Haiku,
+}
+
+impl ChatModel {
+    /// The alias the `claude` CLI takes with `--model`, or `None` for its default.
+    pub fn alias(self) -> Option<&'static str> {
+        match self {
+            ChatModel::Default => None,
+            ChatModel::Sonnet => Some("sonnet"),
+            ChatModel::Opus => Some("opus"),
+            ChatModel::Haiku => Some("haiku"),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            ChatModel::Default => "default",
+            ChatModel::Sonnet => "sonnet",
+            ChatModel::Opus => "opus",
+            ChatModel::Haiku => "haiku",
+        }
+    }
+}
+
 /// All the reader's settings. The default is the look the reader has always had.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Prefs {
@@ -63,6 +94,8 @@ pub struct Prefs {
     pub width: Width,
     /// Whether the MCP server (for AI assistants) starts with the app. Off by default.
     pub mcp: bool,
+    /// The model the chat uses.
+    pub chat_model: ChatModel,
 }
 
 impl Prefs {
@@ -83,7 +116,8 @@ impl Prefs {
             Width::Wide => "wide",
         };
         let mcp = if self.mcp { "on" } else { "off" };
-        format!("theme={theme}\ntext={text}\nwidth={width}\nmcp={mcp}\n")
+        let chat_model = self.chat_model.key();
+        format!("theme={theme}\ntext={text}\nwidth={width}\nmcp={mcp}\nchat_model={chat_model}\n")
     }
 
     /// Reads the file text. Blank lines and `#` comments are skipped, unknown keys
@@ -109,6 +143,10 @@ impl Prefs {
                 ("width", "wide") => prefs.width = Width::Wide,
                 ("mcp", "on") => prefs.mcp = true,
                 ("mcp", "off") => prefs.mcp = false,
+                ("chat_model", "default") => prefs.chat_model = ChatModel::Default,
+                ("chat_model", "sonnet") => prefs.chat_model = ChatModel::Sonnet,
+                ("chat_model", "opus") => prefs.chat_model = ChatModel::Opus,
+                ("chat_model", "haiku") => prefs.chat_model = ChatModel::Haiku,
                 _ => {}
             }
         }
@@ -198,6 +236,7 @@ mod tests {
             text: TextSize::Large,
             width: Width::Wide,
             mcp: true,
+            chat_model: ChatModel::Opus,
         };
         assert_eq!(Prefs::from_text(&prefs.to_text()), prefs);
         assert_eq!(Prefs::from_text(&Prefs::default().to_text()), Prefs::default());

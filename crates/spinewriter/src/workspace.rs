@@ -18,6 +18,7 @@ use spine_epub::{apply_package_file, check_href, package_file, Asset, Chapter, M
 use spine_script::Request;
 
 use crate::editor::input::TextInput;
+use crate::prefs::ChatModel;
 use crate::editor::raw::RawEditor;
 use crate::editor::rich::RichEditor;
 use crate::editor::EditorChanged;
@@ -26,8 +27,10 @@ use crate::explorer::{self, Node};
 use crate::rename;
 use crate::templates;
 
+mod chat;
 mod llm;
 mod script;
+pub use chat::Chat;
 pub use script::ScriptRun;
 
 actions!(
@@ -105,6 +108,8 @@ pub enum Rail {
     Files,
     Search,
     Scripts,
+    /// The chat with Claude, on a full page like Settings.
+    Chat,
     Settings,
 }
 
@@ -325,6 +330,14 @@ pub enum Cmd {
     SetMcp(bool),
     /// Makes a new token for the MCP server and restarts it if it is running.
     RegenerateMcpToken,
+    /// Sends the text in the chat box to Claude.
+    ChatSend,
+    /// Stops the reply in progress. The next message continues the conversation.
+    ChatStop,
+    /// Clears the chat and starts a new conversation.
+    ChatNew,
+    /// Chooses the model the chat uses, and saves it.
+    SetChatModel(ChatModel),
 }
 
 impl Cmd {
@@ -347,6 +360,10 @@ impl Cmd {
                 | Cmd::TogglePanel
                 | Cmd::PanelTab(_)
                 | Cmd::StopScript
+                | Cmd::ChatSend
+                | Cmd::ChatStop
+                | Cmd::ChatNew
+                | Cmd::SetChatModel(_)
                 | Cmd::OpenScript(_)
                 | Cmd::ShowShortcuts
                 | Cmd::Quit
@@ -368,6 +385,10 @@ impl Cmd {
                 | Cmd::SelectSettingsCategory(_)
                 | Cmd::SetMcp(_)
                 | Cmd::RegenerateMcpToken
+                | Cmd::ChatSend
+                | Cmd::ChatStop
+                | Cmd::ChatNew
+                | Cmd::SetChatModel(_)
         )
     }
 }
@@ -557,6 +578,8 @@ pub struct Workspace {
     pub mcp: Option<crate::mcp::Server>,
     /// Brings the server's tool calls to this window. Dropping it ends the calls.
     pub mcp_task: Option<Task<()>>,
+    /// The chat with Claude, shown on the Chat page.
+    pub chat: Chat,
 }
 
 /// The file name of an href, e.g. `chapter-1.xhtml`.
@@ -704,6 +727,7 @@ impl Workspace {
             script: None,
             mcp: None,
             mcp_task: None,
+            chat: Chat::new(cx),
             project: Project::default(),
             has_book: false,
             file: None,
@@ -950,7 +974,7 @@ impl Workspace {
     /// Whether the bottom panel is shown. The Settings page has no panel; the
     /// panel's own state is kept for when another rail item is shown.
     pub fn panel_visible(&self) -> bool {
-        self.panel && self.rail != Rail::Settings
+        self.panel && !matches!(self.rail, Rail::Settings | Rail::Chat)
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
@@ -1048,6 +1072,10 @@ impl Workspace {
             }
             Cmd::SetMcp(on) => self.set_mcp(on, window, cx),
             Cmd::RegenerateMcpToken => self.regenerate_mcp_token(window, cx),
+            Cmd::ChatSend => self.chat_send(window, cx),
+            Cmd::ChatStop => self.chat_stop(cx),
+            Cmd::ChatNew => self.chat_new(cx),
+            Cmd::SetChatModel(model) => self.set_chat_model(model, cx),
             Cmd::Format(format) => self.format(format, cx),
             Cmd::ToggleSidebar => {
                 self.sidebar = !self.sidebar;

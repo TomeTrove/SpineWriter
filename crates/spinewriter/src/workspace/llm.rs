@@ -69,7 +69,7 @@ impl Workspace {
     }
 
     /// Starts the server, and the task that brings its calls to this window.
-    fn start_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mcp.is_some() {
             return;
         }

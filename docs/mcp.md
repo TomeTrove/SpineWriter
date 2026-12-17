@@ -91,3 +91,22 @@ changes unless the assistant is told to discard them.
   are not using it.
 - While a script runs, the assistant's changes to the book are refused, so two
   writers never change the book at once.
+
+## Chat in the app
+
+The Chat rail tab is a conversation with Claude inside SpineWriter. It runs the
+Claude Code CLI, so you need Claude Code installed and signed in to your Claude
+account. Run `claude` once in a terminal to sign in.
+
+- Chat starts the MCP server if it is off, so the chat can reach the open book.
+  The setting itself does not change.
+- The model is chosen in the Chat sidebar: Default, Sonnet, Opus or Haiku.
+- The assistant has the book tools only. It has no shell, no file access and no
+  web access, and it cannot run anything but the book tools.
+- Changes show in the open tabs and in the book's unsaved marker, as they do for
+  any other client. Chat does not save the book.
+- Stop ends the reply in progress. The next message continues the same
+  conversation. New chat starts over.
+- The chat's connection file, `chat-mcp.json`, is in the settings folder and holds
+  the token. On Windows it is not restricted to your account; keep the folder
+  private.

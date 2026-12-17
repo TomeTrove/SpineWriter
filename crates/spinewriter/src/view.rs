@@ -10,9 +10,12 @@ use gpui::{
 };
 use spine_doc::{BlockKind, Mark};
 
+use crate::chat;
+use crate::chat::transcript::{Item, ToolStatus};
 use crate::contributors;
 use crate::editor::input::TextInput;
 use crate::explorer::{self, Icon, Node, Row};
+use crate::prefs::{self, ChatModel};
 use crate::toast::Level;
 use crate::workspace::InlineKind;
 use crate::workspace::{Drag, RAIL_W, STATUS_H};
@@ -26,6 +29,92 @@ use crate::workspace::{
 pub(crate) const TITLE_H: f32 = 32.0;
 /// The hover colour of the close button, shared with the reader's title bar.
 pub(crate) const CLOSE_HOVER: u32 = 0xe81123;
+
+/// A button on the Chat page and in its sidebar. The caller adds the click handler.
+fn chat_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px_3()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(theme::BUTTON))
+        .hover(|s| s.bg(rgb(theme::BUTTON_HOVER)))
+        .cursor_pointer()
+        .text_color(rgb(theme::TEXT))
+        .child(label)
+}
+
+/// What the empty chat shows before the first message.
+fn chat_empty_state() -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_8()
+        .text_color(rgb(theme::MUTED))
+        .child(div().text_size(px(16.0)).text_color(rgb(theme::TEXT)).child("Ask Claude about your book"))
+        .child("Try \"List the chapters\", \"Check the spelling in chapter 1\", or \"Add a short introduction at the start of the book.\"")
+}
+
+/// One item of the transcript: a message, a tool call, an error or a notice.
+fn chat_item(i: usize, item: &Item) -> AnyElement {
+    match item {
+        Item::User(text) => div()
+            .id(("chat-item", i))
+            .flex()
+            .flex_row()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(px(560.0))
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(theme::SELECTED))
+                    .text_color(rgb(theme::TEXT))
+                    .child(text.clone()),
+            )
+            .into_any_element(),
+        Item::Assistant { text, .. } => div()
+            .id(("chat-item", i))
+            .max_w(px(680.0))
+            .text_color(rgb(theme::TEXT))
+            .child(text.clone())
+            .into_any_element(),
+        Item::Tool { name, summary, status, .. } => {
+            let (mark, color) = match status {
+                ToolStatus::Running => ("\u{2026}", theme::MUTED),
+                ToolStatus::Done => ("\u{2713}", theme::SUCCESS),
+                ToolStatus::Failed => ("\u{2717}", theme::ERROR),
+            };
+            let label = if summary.is_empty() { name.clone() } else { format!("{name}  {summary}") };
+            div()
+                .id(("chat-item", i))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.0))
+                .text_color(rgb(theme::MUTED))
+                .child(div().text_color(rgb(color)).child(mark))
+                .child(div().min_w_0().child(label))
+                .into_any_element()
+        }
+        Item::Error(text) => div()
+            .id(("chat-item", i))
+            .max_w(px(680.0))
+            .text_color(rgb(theme::ERROR))
+            .child(text.clone())
+            .into_any_element(),
+        Item::Notice(text) => div()
+            .id(("chat-item", i))
+            .text_size(px(12.0))
+            .text_color(rgb(theme::MUTED))
+            .child(text.clone())
+            .into_any_element(),
+    }
+}
 
 /// A button on the MCP page. The caller adds the click handler.
 fn mcp_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -549,6 +638,7 @@ impl Workspace {
             .child(rail_item("rail-files", "\u{E8B7}", "Files", shown(Rail::Files), Rail::Files, cx))
             .child(rail_item("rail-search", "\u{E721}", "Search", shown(Rail::Search), Rail::Search, cx))
             .child(rail_item("rail-scripts", "\u{E943}", "Scripts", shown(Rail::Scripts), Rail::Scripts, cx))
+            .child(rail_item("rail-chat", "\u{E8BD}", "Chat", shown(Rail::Chat), Rail::Chat, cx))
             .child(div().flex_1())
             .child(rail_item("rail-settings", "\u{E713}", "Settings", shown(Rail::Settings), Rail::Settings, cx))
     }
@@ -558,6 +648,7 @@ impl Workspace {
         let body = match self.rail {
             Rail::Files => self.explorer_view(cx).into_any_element(),
             Rail::Scripts => self.scripts_view(cx),
+            Rail::Chat => self.chat_sidebar(cx),
             Rail::Settings => self.settings_sidebar(cx),
             panel => self.stub_sidebar(panel),
         };
@@ -672,6 +763,143 @@ impl Workspace {
                     .child(div().text_color(rgb(theme::MUTED)).child(category.blurb()))
                     .child(body),
             )
+    }
+
+    /// The Chat sidebar: a new chat, the model it uses, and whether Claude Code is installed.
+    fn chat_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let model = prefs::current().chat_model;
+        let installed = chat::find_installed().is_some();
+        let mut models = div().flex().flex_col().py_1();
+        for (i, (choice, label)) in [
+            (ChatModel::Default, "Default"),
+            (ChatModel::Sonnet, "Sonnet"),
+            (ChatModel::Opus, "Opus"),
+            (ChatModel::Haiku, "Haiku"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = choice == model;
+            models = models.child(
+                div()
+                    .id(("chat-model", i))
+                    .h(px(22.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(if selected { theme::SELECTED } else { theme::BAR }))
+                    .hover(|s| s.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::SetChatModel(choice), window, cx)
+                    })),
+            );
+        }
+        let (status, status_color) = if installed {
+            ("Claude Code found. Chats use your Claude account.", theme::MUTED)
+        } else {
+            ("Claude Code was not found. Install it and sign in to chat.", theme::ERROR)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_h_0()
+            .h_full()
+            .bg(rgb(theme::BAR))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child("CHAT"),
+            )
+            .child(
+                chat_button("chat-new", "New chat")
+                    .mx_3()
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::ChatNew, window, cx))),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::MUTED))
+                    .child("MODEL"),
+            )
+            .child(models)
+            .child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .text_size(px(11.0))
+                    .text_color(rgb(status_color))
+                    .child(status),
+            )
+            .into_any_element()
+    }
+
+    /// The Chat page that replaces the editor area: the conversation, and the box to write in.
+    fn chat_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chat = &self.chat;
+        let mut transcript = div()
+            .id("chat-transcript")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&chat.scroll)
+            .px(px(48.0))
+            .py(px(16.0))
+            .gap_3();
+        if chat.transcript.items.is_empty() {
+            transcript = transcript.child(chat_empty_state());
+        }
+        for (i, item) in chat.transcript.items.iter().enumerate() {
+            transcript = transcript.child(chat_item(i, item));
+        }
+        if chat.busy && !chat.transcript.streaming() {
+            transcript = transcript.child(div().text_color(rgb(theme::MUTED)).child("Thinking\u{2026}"));
+        }
+        let button = if chat.busy {
+            chat_button("chat-stop", "Stop")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::ChatStop, window, cx)))
+        } else {
+            chat_button("chat-send", "Send")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::ChatSend, window, cx)))
+        };
+        let composer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::TAB))
+            // Enter sends. The text box does not use Enter, so the key reaches this listener.
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.as_str() == "enter" {
+                    this.run(Cmd::ChatSend, window, cx);
+                }
+            }))
+            .child(div().flex_1().min_w_0().child(chat.input.clone()))
+            .child(button);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(rgb(theme::APP))
+            .child(transcript)
+            .child(div().px(px(48.0)).pb(px(16.0)).child(composer))
     }
 
     /// The MCP server's page: whether it runs, where assistants reach it, and the setup command.
@@ -1153,6 +1381,9 @@ impl Workspace {
     fn main_area(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.rail == Rail::Settings {
             return self.settings_page(cx).into_any_element();
+        }
+        if self.rail == Rail::Chat {
+            return self.chat_page(cx).into_any_element();
         }
         let mut col = div()
             .flex()
@@ -1667,6 +1898,8 @@ impl Workspace {
         };
         let view = if self.rail == Rail::Settings {
             "Settings"
+        } else if self.rail == Rail::Chat {
+            "Chat"
         } else {
             match self.active.and_then(|i| self.tabs.get(i)) {
                 Some(TabKind::Chapter { view: View::Pretty, .. }) => "Pretty",

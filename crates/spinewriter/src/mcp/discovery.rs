@@ -71,13 +71,13 @@ pub fn write(dir: &Path, found: &Discovery) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn restrict(file: &Path) -> io::Result<()> {
+pub fn restrict(file: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(file, fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn restrict(_file: &Path) -> io::Result<()> {
+pub fn restrict(_file: &Path) -> io::Result<()> {
     Ok(())
 }
 
