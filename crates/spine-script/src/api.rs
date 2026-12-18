@@ -4,9 +4,12 @@
 //! Hrefs are relative to `OEBPS/`, as in the file browser: `text/chapter-1.xhtml`,
 //! `images/cover.png`.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::{alphabet, Engine as _};
 use regex::Regex;
 use spine_doc::{from_xhtml, to_xhtml, Block, Document, Run, ANCHOR_CHAR};
-use spine_epub::{check_href, Asset, Chapter, Project, TocEntry};
+use spine_epub::{apply_package_file, check_href, package_file, Asset, Chapter, Project, TocEntry};
 
 /// One call from a script, with its arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,8 +17,12 @@ pub enum Request {
     Files,
     Exists(String),
     ReadText(String),
+    /// Standard base64 of any file's bytes.
+    ReadBase64(String),
     /// Chapters are parsed as XHTML; other files are stored as UTF-8 bytes.
     WriteText(String, String),
+    /// Standard base64 in, bytes out. Works for any file, binary or text.
+    WriteBase64(String, String),
     /// A `.xhtml` href makes a new chapter; anything else a new asset.
     Create(String, String),
     Copy(String, String),
@@ -46,7 +53,9 @@ pub enum Reply {
     Meta(Vec<(String, String)>),
 }
 
-/// One file of the book: its href, and `"chapter"` or `"asset"`.
+/// One file of the book: its href, and its kind. `"chapter"` and `"asset"` are stored
+/// files; `"nav"` is nav.xhtml or toc.ncx and `"package"` is content.opf, which are
+/// generated from the book.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileEntry {
     pub path: String,
@@ -86,11 +95,16 @@ pub fn apply(project: &mut Project, request: Request) -> Result<(Reply, Vec<Chan
     let mut changes = Vec::new();
     let reply = match request {
         Request::Files => Reply::Files(files(project)),
-        Request::Exists(href) => Reply::Bool(chapter_index(project, &href).is_some() || asset_index(project, &href).is_some()),
+        Request::Exists(href) => Reply::Bool(taken(project, &href) || is_generated(&href)),
         Request::ReadText(href) => Reply::Text(read_text(project, &href)?),
+        Request::ReadBase64(href) => Reply::Text(read_base64(project, &href)?),
         Request::WriteText(href, text) => {
-            write_text(project, &href, text)?;
-            changes.push(Change::Changed(href));
+            changes.extend(write_file(project, &href, text.into_bytes())?);
+            Reply::Unit
+        }
+        Request::WriteBase64(href, data) => {
+            let bytes = decode_base64(&href, &data)?;
+            changes.extend(write_file(project, &href, bytes)?);
             Reply::Unit
         }
         Request::Create(href, text) => {
@@ -193,6 +207,7 @@ fn no_such(href: &str) -> String {
 /// A new href must be valid and unused.
 fn free_href(project: &Project, href: &str) -> Result<(), String> {
     check_href(href)?;
+    forbid_generated(href)?;
     if taken(project, href) {
         return Err(format!("{href} already exists"));
     }
@@ -203,15 +218,44 @@ fn is_chapter_href(href: &str) -> bool {
     href.ends_with(".xhtml")
 }
 
+/// The package files export generates at the root of `OEBPS/`. They have no stored
+/// bytes: they are read as the text export would write, and written through the model.
+const PACKAGE_FILE: &str = "content.opf";
+
+fn is_generated(href: &str) -> bool {
+    matches!(href, "content.opf" | "nav.xhtml" | "toc.ncx")
+}
+
+fn forbid_generated(href: &str) -> Result<(), String> {
+    if is_generated(href) {
+        Err(format!(
+            "{href} is generated from the book, so it cannot be created, copied, moved or deleted; read or write it instead"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 // -- files ----------------------------------------------------------------
 
 fn files(project: &Project) -> Vec<FileEntry> {
     let chapters = project.chapters.iter().map(|c| FileEntry { path: c.href.clone(), kind: "chapter" });
     let assets = project.assets.iter().map(|a| FileEntry { path: a.href.clone(), kind: "asset" });
-    chapters.chain(assets).collect()
+    let generated = ["nav.xhtml", "toc.ncx", PACKAGE_FILE].into_iter().map(|href| FileEntry {
+        path: href.to_string(),
+        kind: if href == PACKAGE_FILE { "package" } else { "nav" },
+    });
+    chapters.chain(assets).chain(generated).collect()
+}
+
+fn generated_text(project: &Project, href: &str) -> Result<String, String> {
+    package_file(project, &format!("OEBPS/{href}")).ok_or_else(|| no_such(href))
 }
 
 fn read_text(project: &Project, href: &str) -> Result<String, String> {
+    if is_generated(href) {
+        return generated_text(project, href);
+    }
     if let Some(i) = chapter_index(project, href) {
         return Ok(to_xhtml(&project.chapters[i].document));
     }
@@ -219,15 +263,70 @@ fn read_text(project: &Project, href: &str) -> Result<String, String> {
     String::from_utf8(project.assets[i].data.clone()).map_err(|_| format!("{href} is not a text file"))
 }
 
-fn write_text(project: &mut Project, href: &str, text: String) -> Result<(), String> {
+/// The bytes a file holds: a chapter's XHTML, a package file's generated text, or an asset.
+fn read_bytes(project: &Project, href: &str) -> Result<Vec<u8>, String> {
+    if is_generated(href) {
+        return generated_text(project, href).map(String::into_bytes);
+    }
     if let Some(i) = chapter_index(project, href) {
-        let doc = parse_chapter(href, &text)?;
-        project.chapters[i].document = doc;
-        return Ok(());
+        return Ok(to_xhtml(&project.chapters[i].document).into_bytes());
     }
     let i = asset_index(project, href).ok_or_else(|| no_such(href))?;
-    project.assets[i].data = text.into_bytes();
-    Ok(())
+    Ok(project.assets[i].data.clone())
+}
+
+fn read_base64(project: &Project, href: &str) -> Result<String, String> {
+    Ok(STANDARD.encode(read_bytes(project, href)?))
+}
+
+/// Largest file a script may write, in decoded bytes.
+const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decodes standard base64. Whitespace such as line breaks and missing padding are accepted.
+fn decode_base64(href: &str, data: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if cleaned.len() / 4 * 3 > MAX_FILE_BYTES {
+        return Err(format!("{href}: more than 64 MiB of data"));
+    }
+    lenient_engine()
+        .decode(cleaned)
+        .map_err(|e| format!("{href}: not valid base64 ({e})"))
+}
+
+fn lenient_engine() -> GeneralPurpose {
+    let config = GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    GeneralPurpose::new(&alphabet::STANDARD, config)
+}
+
+fn utf8_text(href: &str, bytes: Vec<u8>) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|_| format!("{href} must be text (UTF-8), not binary data"))
+}
+
+/// Replaces a file's content with `bytes` and says what changed. Nothing changes on error.
+fn write_file(project: &mut Project, href: &str, bytes: Vec<u8>) -> Result<Vec<Change>, String> {
+    if is_generated(href) {
+        let text = utf8_text(href, bytes)?;
+        apply_package_file(project, &format!("OEBPS/{href}"), &text).map_err(|e| format!("{href}: {e}"))?;
+        return Ok(generated_changes(href));
+    }
+    if let Some(i) = chapter_index(project, href) {
+        let text = utf8_text(href, bytes)?;
+        project.chapters[i].document = parse_chapter(href, &text)?;
+        return Ok(vec![Change::Changed(href.to_string())]);
+    }
+    let i = asset_index(project, href).ok_or_else(|| no_such(href))?;
+    project.assets[i].data = bytes;
+    Ok(vec![Change::Changed(href.to_string())])
+}
+
+/// nav.xhtml and toc.ncx both show the one contents list, so both open tabs follow
+/// a change to either. The OPF can change metadata and reading order.
+fn generated_changes(href: &str) -> Vec<Change> {
+    if href == PACKAGE_FILE {
+        vec![Change::Changed(href.to_string()), Change::Meta, Change::Reordered]
+    } else {
+        vec![Change::Changed("nav.xhtml".into()), Change::Changed("toc.ncx".into())]
+    }
 }
 
 fn parse_chapter(href: &str, text: &str) -> Result<Document, String> {
@@ -246,6 +345,7 @@ fn create(project: &mut Project, href: &str, text: String) -> Result<(), String>
 }
 
 fn copy(project: &mut Project, from: &str, to: &str) -> Result<(), String> {
+    forbid_generated(from)?;
     free_href(project, to)?;
     if let Some(i) = chapter_index(project, from) {
         let mut copy = project.chapters[i].clone();
@@ -264,6 +364,7 @@ fn copy(project: &mut Project, from: &str, to: &str) -> Result<(), String> {
 /// cover, the stylesheets and the table of contents. Links inside other chapters
 /// are not rewritten; a script can use `replace_text` for that.
 fn move_file(project: &mut Project, from: &str, to: &str) -> Result<(), String> {
+    forbid_generated(from)?;
     if from == to {
         return Ok(());
     }
@@ -299,6 +400,7 @@ fn retarget_toc(entries: &mut [TocEntry], from: &str, to: &str) {
 }
 
 fn delete(project: &mut Project, href: &str) -> Result<(), String> {
+    forbid_generated(href)?;
     if let Some(i) = chapter_index(project, href) {
         project.chapters.remove(i);
     } else if let Some(i) = asset_index(project, href) {

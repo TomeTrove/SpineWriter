@@ -201,6 +201,14 @@ fn register(engine: &mut Engine, tx: &Sender<Event>, cancel: &Arc<AtomicBool>) {
     });
 
     let t = tx.clone();
+    engine.register_fn("read_base64", move |path: &str| call_text(&t, Request::ReadBase64(path.into())));
+
+    let t = tx.clone();
+    engine.register_fn("write_base64", move |path: &str, data: &str| {
+        call_unit(&t, Request::WriteBase64(path.into(), data.into()))
+    });
+
+    let t = tx.clone();
     engine.register_fn("create", move |path: &str, text: &str| {
         call_unit(&t, Request::Create(path.into(), text.into()))
     });

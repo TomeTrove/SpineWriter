@@ -100,10 +100,13 @@ pub const TEMPLATE: &str = r#"// A SpineWriter script. It changes the open book,
 //   "text/chapter-1.xhtml", "images/cover.png"
 //
 // Files
-//   files()                       every file, as #{path, kind} ("chapter" or "asset")
+//   files()                       every file, as #{path, kind}: "chapter", "asset",
+//                                 "nav" (nav.xhtml, toc.ncx) or "package" (content.opf)
 //   exists(path)                  true or false
 //   read_text(path)               the file as text (a chapter as its XHTML)
 //   write_text(path, text)        replace a file's content
+//   read_base64(path)             the file's bytes as base64 (any file)
+//   write_base64(path, data)      replace the file's bytes from base64
 //   create(path, text)            new chapter if the name ends in .xhtml, otherwise a new asset
 //   copy(from, to)  move(from, to)  delete(path)
 //   move_chapter(path, position)  change a chapter's place in reading order

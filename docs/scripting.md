@@ -45,10 +45,12 @@ a chapter; anything else is a book file such as an image or stylesheet.
 
 | Call | What it does |
 | --- | --- |
-| `files()` | Every file, chapters first in reading order, as `#{path, kind}` where kind is `"chapter"` or `"asset"`. |
-| `exists(path)` | `true` if the book has that file. |
-| `read_text(path)` | The file's text. A chapter comes back as its XHTML. |
+| `files()` | Every file, chapters first in reading order, then assets, then the package files. Each is `#{path, kind}`, where kind is `"chapter"`, `"asset"`, `"nav"` (`nav.xhtml` and `toc.ncx`) or `"package"` (`content.opf`). |
+| `exists(path)` | `true` if the book has that file, including the package files. |
+| `read_text(path)` | The file's text. A chapter comes back as its XHTML. Text files such as `.css`, `.txt` and `.md` work too; binary files such as images and fonts do not (use `read_base64`). |
 | `write_text(path, text)` | Replaces a file's content. A chapter's text must be valid XHTML. |
+| `read_base64(path)` | The file's bytes as standard base64. Works for every file, binary or text. |
+| `write_base64(path, data)` | Replaces a file's bytes from standard base64. Line breaks and missing padding are accepted. Up to 64 MiB. |
 | `create(path, text)` | Adds a file. A `.xhtml` path makes a chapter (appended to the reading order). |
 | `copy(from, to)` | Copies a file to a new name. |
 | `move(from, to)` | Renames or moves a file. The cover, stylesheets and contents follow it. |
@@ -60,6 +62,24 @@ Creating, copying or moving onto an existing name is an error.
 
 Moving a file does not rewrite links to it inside other chapters. Use
 `replace_text` for that.
+
+To add an image or font, make the file and then fill it in:
+`create("images/logo.png", "")` followed by
+`write_base64("images/logo.png", data)`.
+
+## Package files
+
+`nav.xhtml`, `toc.ncx` and `content.opf` are generated from the book when it is
+saved. They can be read and written, but not created, copied, moved or deleted.
+
+- `nav.xhtml` and `toc.ncx` are two views of one contents list. Writing either
+  replaces the whole list, and the other file follows. Entries that point at
+  something other than a chapter are dropped.
+- `content.opf` holds the metadata, cover and reading order. Writing it updates
+  those. Parts the book does not model are not kept, as when the file is edited in
+  the explorer.
+- Text comes back in the form the book would save, so reading a file after writing
+  it may show different spacing or attribute order.
 
 ## Chapter contents
 

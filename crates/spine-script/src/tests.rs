@@ -83,6 +83,9 @@ fn files_lists_chapters_then_assets() {
             ("text/two.xhtml", "chapter"),
             ("images/a.png", "asset"),
             ("styles/s.css", "asset"),
+            ("nav.xhtml", "nav"),
+            ("toc.ncx", "nav"),
+            ("content.opf", "package"),
         ]
     );
 }
@@ -176,6 +179,137 @@ fn metadata_round_trip_and_unknown_fields() {
     assert_eq!(p.metadata.publisher, None);
     assert!(apply(&mut p, Request::SetMeta("isbn".into(), "1".into())).is_err());
     assert!(apply(&mut p, Request::SetMeta("language".into(), " ".into())).is_err());
+}
+
+// -- package files and binary files ------------------------------------------
+
+fn text_of(p: &mut Project, href: &str) -> String {
+    let (reply, _) = apply(p, Request::ReadText(href.into())).unwrap();
+    let Reply::Text(text) = reply else { panic!("expected text") };
+    text
+}
+
+#[test]
+fn package_files_are_found_and_read() {
+    let mut p = book();
+    for href in ["nav.xhtml", "toc.ncx", "content.opf"] {
+        let (reply, _) = apply(&mut p, Request::Exists(href.into())).unwrap();
+        assert_eq!(reply, Reply::Bool(true), "{href} exists");
+    }
+    let (reply, _) = apply(&mut p, Request::Exists("text/nav.xhtml".into())).unwrap();
+    assert_eq!(reply, Reply::Bool(false), "only the root file is the package's");
+    assert!(text_of(&mut p, "nav.xhtml").contains("epub:type=\"toc\""));
+    assert!(text_of(&mut p, "toc.ncx").contains("<navMap>"));
+    assert!(text_of(&mut p, "content.opf").contains("Test book"));
+}
+
+#[test]
+fn nav_and_ncx_share_one_contents_list() {
+    let mut p = book();
+    let nav = text_of(&mut p, "nav.xhtml");
+    let (_, changes) =
+        apply(&mut p, Request::WriteText("nav.xhtml".into(), nav.replace("One</a>", "Intro</a>"))).unwrap();
+    assert_eq!(p.toc[0].label, "Intro");
+    assert_eq!(p.toc[0].href, "text/one.xhtml#top", "the link target is kept");
+    assert_eq!(changes, vec![Change::Changed("nav.xhtml".into()), Change::Changed("toc.ncx".into())]);
+    assert!(text_of(&mut p, "toc.ncx").contains("<text>Intro</text>"));
+}
+
+#[test]
+fn a_bad_nav_is_refused_and_changes_nothing() {
+    let mut p = book();
+    assert!(apply(&mut p, Request::WriteText("nav.xhtml".into(), "<html><nav></html>".into())).is_err());
+    assert_eq!(p.toc[0].label, "One");
+}
+
+#[test]
+fn content_opf_changes_metadata() {
+    let mut p = book();
+    let opf = text_of(&mut p, "content.opf");
+    let (_, changes) =
+        apply(&mut p, Request::WriteText("content.opf".into(), opf.replace("Test book", "Renamed book"))).unwrap();
+    assert_eq!(p.metadata.title, "Renamed book");
+    assert!(changes.contains(&Change::Meta));
+    assert!(changes.contains(&Change::Reordered));
+}
+
+#[test]
+fn package_files_cannot_be_created_copied_moved_or_deleted() {
+    let mut p = book();
+    for href in ["nav.xhtml", "toc.ncx", "content.opf"] {
+        assert!(apply(&mut p, Request::Create(href.into(), String::new())).is_err(), "create {href}");
+        assert!(apply(&mut p, Request::Copy(href.into(), "x/copy.xhtml".into())).is_err(), "copy {href}");
+        assert!(apply(&mut p, Request::Move(href.into(), "x/moved.xhtml".into())).is_err(), "move {href}");
+        assert!(apply(&mut p, Request::Delete(href.into())).is_err(), "delete {href}");
+    }
+    assert_eq!(href_list(&p), vec!["text/one.xhtml", "text/two.xhtml"]);
+    assert_eq!(p.toc.len(), 1);
+}
+
+#[test]
+fn base64_reads_and_writes_binary_assets() {
+    let mut p = book();
+    let (reply, _) = apply(&mut p, Request::ReadBase64("images/a.png".into())).unwrap();
+    assert_eq!(reply, Reply::Text("AQID".into()));
+
+    apply(&mut p, Request::WriteBase64("images/a.png".into(), "/9g=\n".into())).unwrap();
+    assert_eq!(p.assets[0].data, vec![0xff, 0xd8], "line breaks are ignored");
+
+    apply(&mut p, Request::WriteBase64("images/a.png".into(), "AQI".into())).unwrap();
+    assert_eq!(p.assets[0].data, vec![1, 2], "padding is optional");
+
+    assert!(apply(&mut p, Request::WriteBase64("images/a.png".into(), "!!!".into())).is_err());
+    assert_eq!(p.assets[0].data, vec![1, 2], "bad data changes nothing");
+}
+
+#[test]
+fn base64_on_chapters_and_package_files_uses_their_text() {
+    use base64::Engine as _;
+    let mut p = book();
+    let nav = text_of(&mut p, "nav.xhtml");
+    let (reply, _) = apply(&mut p, Request::ReadBase64("nav.xhtml".into())).unwrap();
+    assert_eq!(reply, Reply::Text(base64::engine::general_purpose::STANDARD.encode(nav)));
+
+    // Bytes that are not UTF-8 cannot become chapter or package text.
+    assert!(apply(&mut p, Request::WriteBase64("text/one.xhtml".into(), "/w==".into())).is_err());
+    assert!(apply(&mut p, Request::WriteBase64("nav.xhtml".into(), "/w==".into())).is_err());
+}
+
+#[test]
+fn a_script_edits_the_nav_document() {
+    let mut p = book();
+    ok(
+        &mut p,
+        r#"
+        let nav = read_text("nav.xhtml");
+        nav.replace("One</a>", "Intro</a>");   // replace() changes the string in place
+        write_text("nav.xhtml", nav);
+        "#,
+    );
+    assert_eq!(p.toc[0].label, "Intro");
+}
+
+#[test]
+fn a_script_copies_a_binary_asset_with_base64() {
+    let mut p = book();
+    ok(
+        &mut p,
+        r#"
+        create("images/copy.png", "");
+        write_base64("images/copy.png", read_base64("images/a.png"));
+        "#,
+    );
+    assert_eq!(p.assets.iter().find(|a| a.href == "images/copy.png").unwrap().data, vec![1, 2, 3]);
+}
+
+#[test]
+fn read_text_still_refuses_binary_assets() {
+    let mut p = book();
+    apply(&mut p, Request::WriteBase64("images/a.png".into(), "/w==".into())).unwrap();
+    let err = apply(&mut p, Request::ReadText("images/a.png".into())).unwrap_err();
+    assert!(err.contains("not a text file"));
+    let (reply, _) = apply(&mut p, Request::ReadBase64("images/a.png".into())).unwrap();
+    assert_eq!(reply, Reply::Text("/w==".into()), "the bytes are still there");
 }
 
 // -- scripts ----------------------------------------------------------------
