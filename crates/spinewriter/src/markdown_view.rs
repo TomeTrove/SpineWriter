@@ -5,8 +5,8 @@
 use std::ops::Range;
 
 use gpui::{
-    div, font, prelude::*, px, rgb, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Font,
-    FontStyle, FontWeight, Hsla, InteractiveText, SharedString, Stateful, StrikethroughStyle, StyledText, TextRun,
+    div, font, prelude::*, px, rgb, AnyElement, App, ClickEvent, ClipboardItem, Context, Font,
+    FontStyle, FontWeight, Hsla, InteractiveText, SharedString, StrikethroughStyle, StyledText, TextRun,
     UnderlineStyle,
 };
 

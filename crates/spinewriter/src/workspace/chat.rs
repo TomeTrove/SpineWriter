@@ -74,7 +74,7 @@ impl Chat {
         let history = chat_store().map(|dir| history::list(&dir)).unwrap_or_default();
         Chat {
             transcript: Transcript::default(),
-            input: cx.new(|cx| TextInput::new(cx, "Ask about your book, or ask for a change")),
+            input: cx.new(|cx| TextInput::new_multiline(cx, "Ask about your book, or ask for a change")),
             scroll: ScrollHandle::new(),
             busy: false,
             hovered: None,

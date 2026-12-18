@@ -1127,17 +1127,18 @@ impl Workspace {
         let composer = div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_end()
             .gap_2()
             .p_2()
             .border_1()
             .border_color(rgb(theme::BORDER))
             .bg(rgb(theme::TAB))
-            // Shift+Enter sends; plain Enter does nothing. The text box does not use Enter,
-            // so the key reaches this listener.
+            // Enter sends; Shift+Enter starts a new line in the text box. Enter that confirms
+            // an IME composition is left alone.
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let mods = &ev.keystroke.modifiers;
-                if ev.keystroke.key.as_str() == "enter" && mods.shift && !mods.control && !mods.alt && !mods.platform {
+                let plain = !mods.shift && !mods.control && !mods.alt && !mods.platform;
+                if ev.keystroke.key.as_str() == "enter" && plain && !this.chat.input.read(cx).is_composing() {
                     this.run(Cmd::ChatSend, window, cx);
                 }
             }))
