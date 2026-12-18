@@ -8,6 +8,7 @@
 
 pub mod events;
 pub mod history;
+pub mod markdown;
 pub mod transcript;
 
 use std::collections::VecDeque;

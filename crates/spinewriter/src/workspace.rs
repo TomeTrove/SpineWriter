@@ -928,7 +928,7 @@ impl Workspace {
     }
 
     /// Reports a successful step: a toast of `level` and the status bar.
-    fn say(&mut self, level: Level, message: impl Into<String>) {
+    pub(crate) fn say(&mut self, level: Level, message: impl Into<String>) {
         let message = message.into();
         self.toasts.push(level, message.clone(), Instant::now());
         self.message = Some(message.into());

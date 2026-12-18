@@ -5,6 +5,7 @@ mod chat;
 mod contributors;
 mod editor;
 mod explorer;
+mod markdown_view;
 mod mcp;
 mod prefs;
 mod reader;

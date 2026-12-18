@@ -30,6 +30,8 @@ pub struct Chat {
     pub scroll: ScrollHandle,
     /// Whether a reply is being written.
     pub busy: bool,
+    /// The message the pointer is over. Its Copy button is shown and clickable only then.
+    pub hovered: Option<usize>,
     /// The saved conversation on screen, by id. `None` until it is first saved.
     pub current: Option<String>,
     /// The `dc:identifier` of the open book the page is showing. `None` when no book has one.
@@ -58,6 +60,16 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// Notes that the pointer entered (`over`) or left message `i`. Returns whether anything changed.
+    pub fn hover(&mut self, i: usize, over: bool) -> bool {
+        set_hover(&mut self.hovered, i, over)
+    }
+
+    /// Forgets the message under the pointer. Used when the transcript scrolls under a still pointer.
+    pub fn clear_hover(&mut self) -> bool {
+        self.hovered.take().is_some()
+    }
+
     pub fn new(cx: &mut App) -> Chat {
         let history = chat_store().map(|dir| history::list(&dir)).unwrap_or_default();
         Chat {
@@ -65,6 +77,7 @@ impl Chat {
             input: cx.new(|cx| TextInput::new(cx, "Ask about your book, or ask for a change")),
             scroll: ScrollHandle::new(),
             busy: false,
+            hovered: None,
             current: None,
             book: None,
             record_book: None,
@@ -546,6 +559,24 @@ fn explain_exit(tail: &str) -> String {
     }
 }
 
+/// Records that the pointer entered (`over`) or left message `i`. Leaving clears only when
+/// `i` is the message shown, so entering the next message before leaving this one is kept.
+/// Returns whether the state changed.
+pub fn set_hover(hovered: &mut Option<usize>, i: usize, over: bool) -> bool {
+    if over {
+        if *hovered == Some(i) {
+            return false;
+        }
+        *hovered = Some(i);
+        true
+    } else if *hovered == Some(i) {
+        *hovered = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +586,25 @@ mod tests {
         assert!(explain_exit("Error: Not logged in. Run /login").starts_with("Claude Code is not signed in"));
         assert_eq!(explain_exit("  \n"), "Claude Code stopped without a reply.");
         assert_eq!(explain_exit("warning\nboom happened\n"), "Claude Code stopped: boom happened");
+    }
+
+    #[test]
+    fn entering_the_next_message_before_leaving_the_first_keeps_the_next() {
+        let mut hovered = None;
+        assert!(set_hover(&mut hovered, 2, true));
+        assert!(set_hover(&mut hovered, 3, true));
+        assert!(!set_hover(&mut hovered, 2, false));
+        assert_eq!(hovered, Some(3));
+        assert!(set_hover(&mut hovered, 3, false));
+        assert_eq!(hovered, None);
+    }
+
+    #[test]
+    fn repeated_enter_or_leave_reports_no_change() {
+        let mut hovered = None;
+        assert!(set_hover(&mut hovered, 1, true));
+        assert!(!set_hover(&mut hovered, 1, true));
+        assert!(!set_hover(&mut hovered, 4, false));
+        assert_eq!(hovered, Some(1));
     }
 }

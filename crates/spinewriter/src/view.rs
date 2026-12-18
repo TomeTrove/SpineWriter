@@ -5,7 +5,7 @@ use gpui::{
     anchored, deferred, div, prelude::*, px, rgb, rgba, white, AnyElement, ClickEvent, ClipboardItem, Context,
     Entity,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    SharedString, Window,
+    ScrollWheelEvent, SharedString, Window,
     WindowControlArea,
 };
 use spine_doc::{BlockKind, Mark, TableEdit};
@@ -14,6 +14,7 @@ use crate::chat;
 use crate::chat::history;
 use crate::chat::transcript::{Item, ToolStatus};
 use crate::contributors;
+use crate::markdown_view;
 use crate::editor::input::TextInput;
 use crate::explorer::{self, Icon, Node, Row};
 use crate::prefs::{self, ChatModel, FormatIndent, FormatInline, FormatSetting};
@@ -59,30 +60,57 @@ fn chat_empty_state() -> impl IntoElement {
         .child("Try \"List the chapters\", \"Check the spelling in chapter 1\", or \"Does [plot point] contradict anything i've already written?\"")
 }
 
-/// One item of the transcript: a message, a tool call, an error or a notice.
-fn chat_item(i: usize, item: &Item) -> AnyElement {
+/// The Copy button for a message. It is a real button only while `shown` (the pointer is
+/// over the message); otherwise it is a blank square of the same size, so nothing is
+/// clickable out of sight and the layout does not move.
+fn copy_message(i: usize, text: &str, shown: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    if !shown {
+        return div().w(px(28.0)).h(px(28.0)).flex_none().into_any_element();
+    }
+    let copy_text = text.to_string();
+    ui::icon_button(SharedString::from(format!("chat-copy-{i}")), markdown_view::COPY_GLYPH, "Copy message", false)
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+            this.say(Level::Success, "Copied");
+        }))
+        .into_any_element()
+}
+
+/// One item of the transcript: a message, a tool call, an error or a notice. A message
+/// shows its Copy button while `shown`; a reply is drawn as Markdown.
+fn chat_item(i: usize, item: &Item, shown: bool, cx: &mut Context<Workspace>) -> AnyElement {
     match item {
-        Item::User(text) => div()
-            .id(("chat-item", i))
-            .flex()
-            .flex_row()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(px(560.0))
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(theme::SELECTED))
-                    .text_color(rgb(theme::TEXT))
-                    .child(text.clone()),
-            )
-            .into_any_element(),
-        Item::Assistant { text, .. } => div()
-            .id(("chat-item", i))
-            .max_w(px(680.0))
-            .text_color(rgb(theme::TEXT))
-            .child(text.clone())
-            .into_any_element(),
+        Item::User(text) => {
+            let copy = copy_message(i, text, shown, cx);
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .child(copy)
+                .child(
+                    div()
+                        .max_w(px(560.0))
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(theme::SELECTED))
+                        .text_color(rgb(theme::TEXT))
+                        .child(text.clone()),
+                )
+                .into_any_element()
+        }
+        Item::Assistant { text, .. } => {
+            let copy = copy_message(i, text, shown, cx);
+            div()
+                .w(px(680.0))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_none().w_full().child(markdown_view::markdown(&chat::markdown::parse(text), i, cx)))
+                .child(div().flex_none().flex().flex_row().justify_end().child(copy))
+                .into_any_element()
+        }
         Item::Tool { name, summary, status, .. } => {
             let (mark, color) = match status {
                 ToolStatus::Running => ("\u{2026}", theme::MUTED),
@@ -1059,18 +1087,36 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&chat.scroll)
+            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
+                if this.chat.clear_hover() {
+                    cx.notify();
+                }
+            }))
             .px(px(48.0))
-            .py(px(16.0))
-            .gap_3();
+            .pt(px(16.0));
         if chat.transcript.items.is_empty() {
-            transcript = transcript.child(chat_empty_state());
+            transcript = transcript.child(div().flex_none().py(px(6.0)).child(chat_empty_state()));
         }
         for (i, item) in chat.transcript.items.iter().enumerate() {
-            transcript = transcript.child(chat_item(i, item));
+            let shown = chat.hovered == Some(i);
+            transcript = transcript.child(
+                div()
+                    .id(("chat-row", i))
+                    .flex_none()
+                    .py(px(6.0))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if this.chat.hover(i, *over) {
+                            cx.notify();
+                        }
+                    }))
+                    .child(chat_item(i, item, shown, cx)),
+            );
         }
         if chat.busy && !chat.transcript.streaming() {
-            transcript = transcript.child(div().text_color(rgb(theme::MUTED)).child("Thinking\u{2026}"));
+            transcript = transcript.child(div().flex_none().py(px(6.0)).text_color(rgb(theme::MUTED)).child("Thinking\u{2026}"));
         }
+        // Scrolling ignores padding at the end, so room below the last message is a spacer.
+        transcript = transcript.child(div().h(px(160.0)).flex_none());
         let button = if chat.busy {
             chat_button("chat-stop", "Stop")
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::ChatStop, window, cx)))
