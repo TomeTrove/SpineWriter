@@ -75,6 +75,15 @@ saved. They can be read and written, but not created, copied, moved or deleted.
 - `nav.xhtml` and `toc.ncx` are two views of one contents list. Writing either
   replaces the whole list, and the other file follows. Entries that point at
   something other than a chapter are dropped.
+- A nested `<ol>` makes nested entries. A `<span>` heading with no link, such as
+  `<li><span>Part One</span><ol>...</ol></li>`, is a section: it groups the entries
+  under it and keeps its place in nav.xhtml. `toc.ncx` cannot hold a section, so
+  it uses the first linked entry under the section instead, and a section with no
+  linked entries is left out of it. Writing `toc.ncx` therefore turns sections into
+  links, so edit `nav.xhtml` to keep them.
+- A list item with text and no link, such as `<li>Part Two<ol>...</ol></li>`, is a
+  section too, labelled with that text. An empty list item is kept as a section with
+  no label.
 - `content.opf` holds the metadata, cover and reading order. Writing it updates
   those. Parts the book does not model are not kept, as when the file is edited in
   the explorer.

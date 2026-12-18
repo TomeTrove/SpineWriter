@@ -8,7 +8,7 @@ spine-doc.workspace = true
 spine-format.workspace = true
 spine-epub.workspace = true
 spine-script.workspace = true
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 async-channel = "2"
 regex = "1"
 gpui = "0.2"

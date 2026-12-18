@@ -32,6 +32,7 @@ use crate::templates;
 mod chat;
 mod llm;
 mod script;
+pub mod search;
 pub use chat::Chat;
 pub use script::ScriptRun;
 
@@ -361,6 +362,20 @@ pub enum Cmd {
     ChatOpen(String),
     /// Deletes a saved conversation, by id.
     ChatDelete(String),
+    /// Turns one of the Search rail's switches on or off.
+    SearchToggle(search::Opt),
+    /// Searches the book again and rebuilds the Search rail's list.
+    SearchRefresh,
+    /// Opens a search result: the file in its source view, with the match at this index selected.
+    SearchOpen(search::Target, usize),
+    /// Replaces one match in the list, by its index in the file.
+    SearchReplaceOne(search::Target, usize),
+    /// Replaces every match in one file.
+    SearchReplaceFile(search::Target),
+    /// Replaces every match in every file.
+    SearchReplaceAll,
+    /// Shows or hides one file's matches in the Search rail, by its shown name.
+    SearchToggleFile(String),
 }
 
 impl Cmd {
@@ -391,6 +406,10 @@ impl Cmd {
                 | Cmd::ChatOpen(_)
                 | Cmd::ChatDelete(_)
                 | Cmd::OpenScript(_)
+                | Cmd::SearchToggle(_)
+                | Cmd::SearchRefresh
+                | Cmd::SearchOpen(..)
+                | Cmd::SearchToggleFile(_)
                 | Cmd::ShowShortcuts
                 | Cmd::Quit
         )
@@ -536,6 +555,11 @@ pub enum TabKind {
         base: String,
         _subs: Vec<Subscription>,
     },
+    /// An image of the book, shown as a picture. Read-only.
+    Image {
+        href: String,
+        image: std::sync::Arc<gpui::Image>,
+    },
     /// The `content.opf` tab: the book's details as a form, or the package XML as source.
     Metadata {
         raw: Entity<RawEditor>,
@@ -610,6 +634,8 @@ pub struct Workspace {
     pub toast_timer: Option<(Instant, Task<()>)>,
     /// The Reader window, while it is open.
     pub reader: Option<gpui::WindowHandle<crate::reader::Reader>>,
+    /// The window this workspace is shown in, for opening tabs on the reader's behalf.
+    pub editor_window: Option<gpui::AnyWindowHandle>,
     /// The action waiting on the "Save changes?" dialog, if it is showing.
     pub confirm: Option<Pending>,
     /// Takes the keyboard while the dialog is showing, so Enter and Escape reach it.
@@ -624,6 +650,8 @@ pub struct Workspace {
     pub mcp_task: Option<Task<()>>,
     /// The chat with Claude, shown on the Chat page.
     pub chat: Chat,
+    /// The Search rail: the find and replace boxes, the switches and the last results.
+    pub search: search::SearchState,
 }
 
 /// The file name of an href, e.g. `chapter-1.xhtml`.
@@ -634,6 +662,17 @@ pub fn file_name(href: &str) -> &str {
 /// A path for the log: the zip path without its `OEBPS/` prefix.
 fn shown_path(path: &str) -> &str {
     path.strip_prefix("OEBPS/").unwrap_or(path)
+}
+
+/// The text of a generated package file as the source editor shows it: formatted with
+/// the user's formatter settings. The saved file is not formatted. `None` when `path`
+/// is not a package file.
+fn package_source(project: &Project, path: &str, opts: &spine_format::Options) -> Option<String> {
+    let text = package_file(project, path)?;
+    Some(match spine_format::language_of(path) {
+        Some(language) => spine_format::format(language, &text, opts),
+        None => text,
+    })
 }
 
 /// The zip path of the folder that holds the file or folder `node` names.
@@ -772,6 +811,7 @@ impl Workspace {
             mcp: None,
             mcp_task: None,
             chat: Chat::new(cx),
+            search: search::SearchState::new(cx),
             project: Project::default(),
             has_book: false,
             file: None,
@@ -803,6 +843,7 @@ impl Workspace {
             toasts: ToastQueue::default(),
             toast_timer: None,
             reader: None,
+            editor_window: None,
         }
     }
 
@@ -883,6 +924,18 @@ impl Workspace {
     }
 
     /// The editor of the active tab, when it is a chapter shown as a page.
+    /// The source editor the active tab shows as text: an XHTML source view, a file,
+    /// content.opf's XML, or a script. `None` for page views and the Form.
+    fn active_source_editor(&self) -> Option<Entity<RawEditor>> {
+        match self.tabs.get(self.active?)? {
+            TabKind::Chapter { raw, view: View::Raw, .. }
+            | TabKind::File { raw, .. }
+            | TabKind::Metadata { raw, view: MetaView::Source, .. }
+            | TabKind::Script { raw, .. } => Some(raw.clone()),
+            _ => None,
+        }
+    }
+
     fn active_pretty(&self) -> Option<Entity<RichEditor>> {
         match self.tabs.get(self.active?)? {
             TabKind::Chapter {
@@ -981,7 +1034,8 @@ impl Workspace {
 
     /// Book > Open Reader: a window that reads the book as it is in the editor.
     /// Only one reader is open at a time; asking again brings it forward.
-    fn open_reader(&mut self, cx: &mut Context<Self>) {
+    fn open_reader(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.editor_window = Some(window.window_handle());
         if let Some(handle) = self.reader {
             if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
                 return;
@@ -1014,6 +1068,53 @@ impl Workspace {
             let _ = workspace.update(cx, |ws, _| match opened {
                 Ok(handle) => ws.reader = Some(handle),
                 Err(err) => ws.fail(format!("Could not open the reader: {err}")),
+            });
+        });
+    }
+
+    /// What the reader should show for the editor's active tab. Read from the live text,
+    /// so unsaved edits show. `None` for a script tab or when nothing is open.
+    pub fn reader_view(&self, cx: &App) -> Option<crate::preview::Shown> {
+        use crate::preview::{shows, Shown, Shows};
+        let tab = self.active.and_then(|i| self.tabs.get(i))?;
+        Some(match tab {
+            TabKind::Chapter { href, .. } => Shown::Chapter(href.clone()),
+            TabKind::File { path, raw, .. } => {
+                let name = file_name(path).to_string();
+                let text = raw.read(cx).text().to_string();
+                let base = path.strip_prefix("OEBPS/").unwrap_or(path).to_string();
+                match shows(path) {
+                    Shows::Markdown => Shown::Page { name, base, text, markdown: true },
+                    Shows::Html => Shown::Page { name, base, text, markdown: false },
+                    Shows::Svg => Shown::Svg { name, text },
+                    Shows::Image | Shows::Raw => Shown::Raw { name, text },
+                }
+            }
+            TabKind::Image { href, .. } => Shown::Image {
+                name: file_name(href).to_string(),
+                href: href.clone(),
+            },
+            // The tab's own XML is kept in step with the book, so it is read here rather than
+            // regenerated (generating it again would restamp the modified date on every frame).
+            TabKind::Metadata { raw, .. } => Shown::Raw {
+                name: "content.opf".into(),
+                text: raw.read(cx).text().to_string(),
+            },
+            TabKind::Script { .. } => return None,
+        })
+    }
+
+    /// Opens a chapter's tab in the editor, for the reader's contents. The tab is opened
+    /// in the editor's own window, since that needs the window.
+    pub fn reader_open_chapter(&mut self, href: &str, cx: &mut Context<Self>) {
+        let Some(handle) = self.editor_window else {
+            return;
+        };
+        let href = href.to_string();
+        let workspace = cx.entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_chapter(&href, View::Pretty, window, cx));
             });
         });
     }
@@ -1051,6 +1152,13 @@ impl Workspace {
             Cmd::OpenScript(name) => self.open_script(&name, window, cx),
             Cmd::RenameScript(name) => self.begin_script_rename(&name, window, cx),
             Cmd::OpenChapter(href, view) => self.open_chapter(&href, view, window, cx),
+            Cmd::SearchToggle(opt) => self.search_toggle(opt, cx),
+            Cmd::SearchRefresh => self.search_refresh(cx),
+            Cmd::SearchOpen(target, index) => self.search_open(&target, index, window, cx),
+            Cmd::SearchReplaceOne(target, index) => self.search_replace_one(&target, index, cx),
+            Cmd::SearchReplaceFile(target) => self.search_replace_file(&target, cx),
+            Cmd::SearchReplaceAll => self.search_replace_all(cx),
+            Cmd::SearchToggleFile(shown) => self.search_toggle_file(&shown, cx),
             Cmd::OpenFile(path) => self.open_file(&path, window, cx),
             Cmd::OpenMetadata => self.open_metadata(MetaView::Form, window, cx),
             Cmd::SetMetaView(view) => {
@@ -1135,6 +1243,10 @@ impl Workspace {
             }
             Cmd::SelectRail(rail) => {
                 (self.rail, self.sidebar) = next_sidebar(self.rail, self.sidebar, rail);
+                if self.rail == Rail::Search {
+                    // The list is rebuilt when the rail opens, so it shows the book as it is now.
+                    self.search_refresh(cx);
+                }
                 cx.notify();
             }
             Cmd::SelectSettingsCategory(category) => {
@@ -1175,7 +1287,7 @@ impl Workspace {
                 }
             }
             Cmd::ShowShortcuts => self.show_shortcuts(),
-            Cmd::OpenReader => self.open_reader(cx),
+            Cmd::OpenReader => self.open_reader(window, cx),
             Cmd::GoToProblem(index) => self.go_to_problem(index, window, cx),
         }
         cx.notify();
@@ -1210,6 +1322,7 @@ impl Workspace {
             },
             TabKind::Metadata { raw, view: MetaView::Source, .. } => Target::Source(raw.clone(), Language::Xml),
             TabKind::Metadata { .. } => Target::Refuse("Switch to Source to format the package file".into()),
+            TabKind::Image { .. } => Target::Refuse("Images are not formatted".into()),
             TabKind::Script { .. } => Target::Refuse("Scripts are not formatted".into()),
         };
         let (raw, language) = match target {
@@ -1228,6 +1341,13 @@ impl Workspace {
     }
 
     fn format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+        // Undo in a source view undoes that editor's text; page views keep their own history.
+        if matches!(format, Format::Undo) {
+            if let Some(raw) = self.active_source_editor() {
+                raw.update(cx, |r, cx| r.undo(cx));
+                return;
+            }
+        }
         let Some(pretty) = self.active_pretty() else {
             return;
         };
@@ -1319,7 +1439,12 @@ impl Workspace {
     /// Opens a generated package file or a text asset as source text.
     fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         if path == OPF {
-            return self.open_metadata(MetaView::Source, window, cx);
+            return self.open_metadata(MetaView::Form, window, cx);
+        }
+        if let Some(href) = path.strip_prefix("OEBPS/") {
+            if crate::preview::shows(href) == crate::preview::Shows::Image {
+                return self.open_image(href, window, cx);
+            }
         }
         if let Some(i) = self
             .tabs
@@ -1347,9 +1472,31 @@ impl Workspace {
         self.activate(i, window, cx);
     }
 
+    /// Opens an image of the book as a picture. A tab already open is shown again.
+    fn open_image(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, TabKind::Image { href: h, .. } if h == href)) {
+            self.activate(i, window, cx);
+            return;
+        }
+        let Some(image) = self.image_of(href) else {
+            return self.fail(format!("{href} cannot be shown as an image"));
+        };
+        self.tabs.push(TabKind::Image { href: href.to_string(), image });
+        let i = self.tabs.len() - 1;
+        self.activate(i, window, cx);
+    }
+
+    /// The picture of an image asset, decoded by its file type. `None` if the asset is
+    /// missing or is not an image GPUI can show.
+    fn image_of(&self, href: &str) -> Option<std::sync::Arc<gpui::Image>> {
+        let format = crate::reader::format_for(href)?;
+        let asset = self.project.assets.iter().find(|a| a.href == href)?;
+        Some(std::sync::Arc::new(gpui::Image::from_bytes(format, asset.data.clone())))
+    }
+
     /// The text of a generated file, or of a text asset, as its source editor shows it.
     fn file_text(&self, path: &str) -> Option<String> {
-        if let Some(text) = package_file(&self.project, path) {
+        if let Some(text) = package_source(&self.project, path, &prefs::current().format_options()) {
             return Some(text);
         }
         let href = path.strip_prefix("OEBPS/")?;
@@ -1372,7 +1519,7 @@ impl Workspace {
         if fresh == base {
             return;
         }
-        raw.update(cx, |r, cx| r.set_text(fresh.clone(), cx));
+        raw.update(cx, |r, cx| r.set_text_in_place(fresh.clone(), cx));
         self.set_file_tab_base(i, fresh);
     }
 
@@ -1594,7 +1741,7 @@ impl Workspace {
         }
         // Show the text as it now is: generated files are written again from the model.
         let fresh = self.file_text(&path).unwrap_or(text);
-        raw.update(cx, |r, cx| r.set_text(fresh.clone(), cx));
+        raw.update(cx, |r, cx| r.set_text_in_place(fresh.clone(), cx));
         self.set_file_tab_base(i, fresh);
         Ok(())
     }
@@ -1767,6 +1914,7 @@ impl Workspace {
         } else {
             match self.active.and_then(|i| self.tabs.get(i)) {
                 Some(TabKind::Chapter { href, .. }) => Some(Node::Chapter(href.clone())),
+                Some(TabKind::Image { href, .. }) => Some(Node::Asset(href.clone())),
                 Some(TabKind::File { path, .. }) if package_file(&self.project, path).is_some() => {
                     Some(Node::Generated(path.clone()))
                 }
@@ -1823,6 +1971,7 @@ impl Workspace {
             | TabKind::Script { raw, .. }
             | TabKind::Metadata { raw, view: MetaView::Source, .. } => raw.focus_handle(cx),
             TabKind::Metadata { .. } => self.meta_focus.clone(),
+            TabKind::Image { .. } => return,
         };
         window.focus(&focus);
     }
@@ -2419,9 +2568,8 @@ impl Workspace {
                     Level::Warning
                 };
                 self.say(level, message);
-                if let Some(first) = self.project.chapters.first().map(|c| c.href.clone()) {
-                    self.open_chapter(&first, View::Pretty, window, cx);
-                }
+                // A newly opened book starts on its package file, shown as the book's details.
+                self.open_metadata(MetaView::Form, window, cx);
             }
             Err(err) => {
                 // A file that is gone is dropped from the list, so it stops being offered.
@@ -2654,6 +2802,74 @@ mod table_size_tests {
         assert_eq!(parse_table_size("21x2"), None);
         assert_eq!(parse_table_size("3"), None);
         assert_eq!(parse_table_size("axb"), None);
+    }
+}
+
+#[cfg(test)]
+mod package_source_tests {
+    use super::*;
+    use spine_epub::{apply_package_file, package_file, TocEntry};
+
+    /// The starter book, with a section that groups its first chapter.
+    fn book_with_section() -> Project {
+        let mut p = new_book_project();
+        let first = p.chapters[0].href.clone();
+        p.toc = vec![TocEntry {
+            label: "Part One".into(),
+            href: String::new(),
+            children: vec![TocEntry { label: "Start".into(), href: first, children: vec![] }],
+        }];
+        p
+    }
+
+    #[test]
+    fn nav_is_shown_formatted_and_reads_back_to_the_same_contents() {
+        let p = book_with_section();
+        let generated = package_file(&p, "OEBPS/nav.xhtml").unwrap();
+        let shown = package_source(&p, "OEBPS/nav.xhtml", &spine_format::Options::default()).unwrap();
+        assert_ne!(shown, generated);
+        assert!(shown.lines().any(|line| line.starts_with("  ")));
+
+        let mut back = new_book_project();
+        apply_package_file(&mut back, "OEBPS/nav.xhtml", &shown).unwrap();
+        assert_eq!(back.toc, p.toc);
+    }
+
+    #[test]
+    fn opf_and_ncx_are_shown_formatted_and_apply_back() {
+        let p = book_with_section();
+        for path in ["OEBPS/content.opf", "OEBPS/toc.ncx"] {
+            let generated = package_file(&p, path).unwrap();
+            let shown = package_source(&p, path, &spine_format::Options::default()).unwrap();
+            assert_ne!(shown, generated, "{path} is not formatted");
+            let mut back = new_book_project();
+            apply_package_file(&mut back, path, &shown).unwrap();
+            assert_eq!(back.metadata.title, p.metadata.title, "{path}");
+        }
+    }
+
+    #[test]
+    fn bare_items_survive_a_formatted_round_trip() {
+        let mut p = new_book_project();
+        let first = p.chapters[0].href.clone();
+        let nav = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol><li>Part Two<ol><li><a href="{first}">Start</a></li></ol></li><li></li></ol></nav>
+</body></html>"#
+        );
+        apply_package_file(&mut p, "OEBPS/nav.xhtml", &nav).unwrap();
+        let shown = package_source(&p, "OEBPS/nav.xhtml", &spine_format::Options::default()).unwrap();
+        let mut back = new_book_project();
+        apply_package_file(&mut back, "OEBPS/nav.xhtml", &shown).unwrap();
+        assert_eq!(back.toc, p.toc);
+        assert_eq!(p.toc.len(), 2);
+    }
+
+    #[test]
+    fn only_package_files_have_a_formatted_source() {
+        let p = book_with_section();
+        assert!(package_source(&p, "OEBPS/text/nothing.xhtml", &spine_format::Options::default()).is_none());
     }
 }
 

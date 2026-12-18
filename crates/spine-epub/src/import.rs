@@ -618,12 +618,15 @@ struct RawToc {
     children: Vec<RawToc>,
 }
 
-/// EPUB 3 `<nav epub:type="toc">`, nested `<ol>`/`<li>`/`<a>`.
+/// EPUB 3 `<nav epub:type="toc">`, nested `<ol>`/`<li>`/`<a>`. An item with text
+/// but no link takes that text as its label, so it becomes a section.
 fn parse_nav(xml: &str) -> Vec<RawToc> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut root = Vec::new();
     let mut stack: Vec<RawToc> = Vec::new();
+    // The text directly inside each open item, outside any link or heading.
+    let mut bare: Vec<String> = Vec::new();
     let mut in_toc = false;
     let mut label: Option<String> = None;
     loop {
@@ -637,23 +640,41 @@ fn parse_nav(xml: &str) -> Vec<RawToc> {
                         in_toc = attr(e, "epub:type")
                             .is_some_and(|t| t.split_whitespace().any(|x| x == "toc"));
                     }
-                    b"li" if in_toc && start => stack.push(RawToc::default()),
+                    b"li" if in_toc && start => {
+                        stack.push(RawToc::default());
+                        bare.push(String::new());
+                    }
                     b"a" if in_toc && start => {
                         if let Some(top) = stack.last_mut() {
                             top.href = attr(e, "href").unwrap_or_default();
                         }
                         label = Some(String::new());
                     }
+                    // A heading with no link: a section grouping the entries under it.
+                    b"span" if in_toc && start => label = Some(String::new()),
                     _ => {}
                 }
             }
             Event::Text(t) => {
-                if let (Some(buf), Ok(text)) = (label.as_mut(), t.unescape()) {
-                    buf.push_str(&text);
+                if let Ok(text) = t.unescape() {
+                    match label.as_mut() {
+                        Some(buf) => buf.push_str(&text),
+                        None => {
+                            // Text in an item with no link. Pieces are joined with a space,
+                            // since trimming removed the spaces around them.
+                            let text = text.trim();
+                            if let (Some(buf), false) = (bare.last_mut(), text.is_empty()) {
+                                if !buf.is_empty() {
+                                    buf.push(' ');
+                                }
+                                buf.push_str(text);
+                            }
+                        }
+                    }
                 }
             }
             Event::End(e) => match e.local_name().as_ref() {
-                b"a" => {
+                b"a" | b"span" => {
                     if let Some(text) = label.take() {
                         if let Some(top) = stack.last_mut() {
                             top.label = collapse(&text);
@@ -661,7 +682,11 @@ fn parse_nav(xml: &str) -> Vec<RawToc> {
                     }
                 }
                 b"li" if in_toc => {
-                    if let Some(done) = stack.pop() {
+                    let text = bare.pop().unwrap_or_default();
+                    if let Some(mut done) = stack.pop() {
+                        if done.label.is_empty() {
+                            done.label = collapse(&text);
+                        }
                         attach(&mut stack, &mut root, done);
                     }
                 }
@@ -731,7 +756,8 @@ fn attach(stack: &mut [RawToc], root: &mut Vec<RawToc>, done: RawToc) {
 }
 
 /// Maps raw contents entries onto chapters. Entries that point at anything else
-/// are dropped, keeping their children, and counted in `dropped`.
+/// are dropped, keeping their children, and counted in `dropped`. Entries with no
+/// link are sections: they are kept, even with no label, with their children.
 fn convert_toc(
     entries: Vec<RawToc>,
     base: &str,
@@ -741,6 +767,15 @@ fn convert_toc(
     let mut out = Vec::new();
     for entry in entries {
         let children = convert_toc(entry.children, base, chapters, dropped);
+        if entry.href.is_empty() {
+            // A section: it has no target, but keeps its label and entries.
+            out.push(TocEntry {
+                label: entry.label,
+                href: String::new(),
+                children,
+            });
+            continue;
+        }
         match resolve_toc_href(&entry.href, base, chapters) {
             Some(href) => {
                 let label = if entry.label.is_empty() {
@@ -1437,6 +1472,125 @@ mod tests {
             ("EPUB/text/c1.xhtml", EPUB3_CHAPTER.as_bytes()),
             ("shared/logo.png", b"\x89PNG"),
         ])
+    }
+
+    #[test]
+    fn nav_sections_are_kept_and_stray_links_are_dropped() {
+        let nav = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+<h1>Contents</h1>
+<nav epub:type="toc"><ol>
+<li><span>Part One</span><ol><li><a href="text/c1.xhtml">Sub</a></li></ol></li>
+<li><a href="styles/site.css">Stray</a><ol><li><a href="text/c1.xhtml">Kept</a></li></ol></li>
+<li><span></span></li>
+</ol></nav>
+</body></html>"#;
+        let bytes = make_epub(&[
+            ("mimetype", b"application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                br#"<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ),
+            ("EPUB/package.opf", EPUB3_OPF.as_bytes()),
+            ("EPUB/nav.xhtml", nav.as_bytes()),
+            ("EPUB/text/c1.xhtml", EPUB3_CHAPTER.as_bytes()),
+            ("shared/logo.png", b"\x89PNG"),
+        ]);
+        let (project, report) = import_epub_bytes(&bytes).unwrap();
+        assert_eq!(
+            project.toc,
+            [
+                TocEntry {
+                    label: "Part One".into(),
+                    href: String::new(),
+                    children: vec![TocEntry {
+                        label: "Sub".into(),
+                        href: "EPUB/text/c1.xhtml".into(),
+                        children: vec![],
+                    }],
+                },
+                TocEntry {
+                    label: "Kept".into(),
+                    href: "EPUB/text/c1.xhtml".into(),
+                    children: vec![],
+                },
+                TocEntry {
+                    label: String::new(),
+                    href: String::new(),
+                    children: vec![],
+                },
+            ]
+        );
+        assert!(report.warnings.iter().any(|w| w.starts_with("1 contents entry")));
+    }
+
+    #[test]
+    fn bare_list_items_are_kept_as_sections() {
+        let (mut project, _) = import_epub_bytes(&epub3()).unwrap();
+        let chapter = project.chapters[0].href.clone();
+        let nav = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol>
+<li>Part Two<ol><li><a href="{chapter}">Start</a></li></ol></li>
+<li><b>Bold</b> heading</li>
+<li></li>
+<li><ol></ol></li>
+</ol></nav></body></html>"#
+        );
+        apply_package_file(&mut project, "OEBPS/nav.xhtml", &nav).unwrap();
+        assert_eq!(
+            project.toc,
+            [
+                TocEntry {
+                    label: "Part Two".into(),
+                    href: String::new(),
+                    children: vec![TocEntry {
+                        label: "Start".into(),
+                        href: chapter,
+                        children: vec![],
+                    }],
+                },
+                TocEntry {
+                    label: "Bold heading".into(),
+                    href: String::new(),
+                    children: vec![],
+                },
+                TocEntry {
+                    label: String::new(),
+                    href: String::new(),
+                    children: vec![],
+                },
+                TocEntry {
+                    label: String::new(),
+                    href: String::new(),
+                    children: vec![],
+                },
+            ]
+        );
+
+        let bytes = write_epub(&project, std::io::Cursor::new(Vec::new())).unwrap().into_inner();
+        let (back, _) = import_epub_bytes(&bytes).unwrap();
+        assert_eq!(back.toc, project.toc);
+    }
+
+    #[test]
+    fn sections_survive_a_write_and_read_back() {
+        let (mut project, _) = import_epub_bytes(&epub3()).unwrap();
+        let chapter = project.chapters[0].href.clone();
+        project.toc = vec![TocEntry {
+            label: "Part One".into(),
+            href: String::new(),
+            children: vec![TocEntry {
+                label: "Intro".into(),
+                href: chapter,
+                children: vec![],
+            }],
+        }];
+        let bytes = write_epub(&project, std::io::Cursor::new(Vec::new())).unwrap().into_inner();
+        let (back, _) = import_epub_bytes(&bytes).unwrap();
+        assert_eq!(back.toc, project.toc);
     }
 
     #[test]

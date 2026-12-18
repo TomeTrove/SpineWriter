@@ -340,12 +340,20 @@ fn nav_list(entries: &[TocEntry]) -> String {
     }
     let mut s = String::from("<ol>\n");
     for entry in entries {
-        s.push_str(&format!(
-            "<li><a href=\"{}\">{}</a>{}</li>\n",
-            esc(&entry.href),
-            esc(&entry.label),
-            nav_list(&entry.children)
-        ));
+        if entry.href.is_empty() {
+            s.push_str(&format!(
+                "<li><span>{}</span>{}</li>\n",
+                esc(&entry.label),
+                nav_list(&entry.children)
+            ));
+        } else {
+            s.push_str(&format!(
+                "<li><a href=\"{}\">{}</a>{}</li>\n",
+                esc(&entry.href),
+                esc(&entry.label),
+                nav_list(&entry.children)
+            ));
+        }
     }
     s.push_str("</ol>\n");
     s
@@ -370,16 +378,35 @@ fn toc_ncx(project: &Project, identifier: &str) -> String {
 
 fn ncx_points(entries: &[TocEntry], order: &mut usize, out: &mut String) {
     for entry in entries {
+        // An NCX point needs a target, so a section takes its first linked descendant's.
+        // A section with no linked descendants has nowhere to point and is left out.
+        let target = if entry.href.is_empty() {
+            first_target(&entry.children)
+        } else {
+            Some(entry.href.as_str())
+        };
+        let Some(target) = target else { continue };
         *order += 1;
         let n = *order;
         out.push_str(&format!(
             "<navPoint id=\"navpoint-{n}\" playOrder=\"{n}\">\n<navLabel><text>{}</text></navLabel>\n<content src=\"{}\"/>\n",
             esc(&entry.label),
-            esc(&entry.href)
+            esc(target)
         ));
         ncx_points(&entry.children, order, out);
         out.push_str("</navPoint>\n");
     }
+}
+
+/// The first chapter link found in these entries or their children, depth first.
+fn first_target(entries: &[TocEntry]) -> Option<&str> {
+    entries.iter().find_map(|e| {
+        if e.href.is_empty() {
+            first_target(&e.children)
+        } else {
+            Some(e.href.as_str())
+        }
+    })
 }
 
 fn toc_depth(entries: &[TocEntry]) -> usize {
@@ -525,9 +552,12 @@ fn check(p: &Project) -> Result<(), String> {
 /// Every table-of-contents entry must point at a chapter in the book.
 fn check_toc(entries: &[TocEntry], p: &Project) -> Result<(), String> {
     for entry in entries {
-        let file = entry.href.split('#').next().unwrap_or("");
-        if !p.chapters.iter().any(|c| c.href == file) {
-            return Err(format!("contents entry points outside the chapters: {}", entry.href));
+        // A section has no target of its own, so there is nothing to check.
+        if !entry.href.is_empty() {
+            let file = entry.href.split('#').next().unwrap_or("");
+            if !p.chapters.iter().any(|c| c.href == file) {
+                return Err(format!("contents entry points outside the chapters: {}", entry.href));
+            }
         }
         check_toc(&entry.children, p)?;
     }
@@ -743,6 +773,49 @@ mod tests {
         let ncx = read_entry(&mut zip, "OEBPS/toc.ncx");
         assert!(ncx.contains("dtb:depth\" content=\"2\""));
         assert!(ncx.contains("playOrder=\"2\""));
+    }
+
+    #[test]
+    fn sections_are_written_without_a_link_and_the_ncx_uses_their_first_chapter() {
+        let mut p = project();
+        p.toc = vec![
+            TocEntry {
+                label: "Part & One".into(),
+                href: String::new(),
+                children: vec![TocEntry {
+                    label: "Two".into(),
+                    href: "text/chapter-2.xhtml".into(),
+                    children: vec![],
+                }],
+            },
+            TocEntry {
+                label: "Empty".into(),
+                href: String::new(),
+                children: vec![],
+            },
+        ];
+        let bytes = write_epub(&p, Cursor::new(Vec::new())).unwrap().into_inner();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+
+        let nav = read_entry(&mut zip, "OEBPS/nav.xhtml");
+        assert!(nav.contains(
+            "<li><span>Part &amp; One</span><ol>\n<li><a href=\"text/chapter-2.xhtml\">Two</a></li>"
+        ));
+        assert!(nav.contains("<li><span>Empty</span></li>"));
+
+        let ncx = read_entry(&mut zip, "OEBPS/toc.ncx");
+        assert!(ncx.contains(
+            "<navLabel><text>Part &amp; One</text></navLabel>\n<content src=\"text/chapter-2.xhtml\"/>"
+        ));
+        assert!(!ncx.contains("Empty"));
+
+        let mut bad = project();
+        bad.toc = vec![TocEntry {
+            label: "Nowhere".into(),
+            href: "text/nowhere.xhtml".into(),
+            children: vec![],
+        }];
+        assert!(write_epub(&bad, Cursor::new(Vec::new())).is_err());
     }
 
     #[test]

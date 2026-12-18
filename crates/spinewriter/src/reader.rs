@@ -24,6 +24,8 @@ use crate::view::{caption_button, CLOSE_HOVER, TITLE_H};
 use crate::workspace::{file_name, Workspace, LICENSE_NAME, REPOSITORY};
 
 /// Width of the contents list on the left.
+use crate::preview::Shown;
+
 const SIDEBAR_W: f32 = 240.0;
 
 // ---------------------------------------------------------------------------
@@ -69,6 +71,40 @@ pub fn step(len: usize, current: usize, delta: isize) -> usize {
         return 0;
     }
     (current as isize + delta).clamp(0, len as isize - 1) as usize
+}
+
+/// What is on screen, for telling when the view changed: a chapter, or a file by name.
+fn shown_key(content: &Option<Shown>, current: &str) -> String {
+    match content {
+        None | Some(Shown::Chapter(_)) => format!("chapter:{current}"),
+        Some(Shown::Page { name, .. }) | Some(Shown::Svg { name, .. }) | Some(Shown::Raw { name, .. }) => {
+            format!("file:{name}")
+        }
+        Some(Shown::Image { href, .. }) => format!("image:{href}"),
+    }
+}
+
+/// The name of a file on screen, for the toolbar.
+fn shown_name(shown: &Shown) -> String {
+    match shown {
+        Shown::Chapter(href) => href.clone(),
+        Shown::Page { name, .. } | Shown::Image { name, .. } | Shown::Svg { name, .. } | Shown::Raw { name, .. } => {
+            name.clone()
+        }
+    }
+}
+
+/// A picture filling the page, centred.
+fn picture(image: Arc<Image>) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(gpui::img(image).max_w_full().max_h_full())
+        .into_any_element()
 }
 
 /// A line in the contents list.
@@ -131,7 +167,7 @@ fn plain(runs: &[Run]) -> String {
 }
 
 /// The image format GPUI should decode for a file name, by its extension.
-fn format_for(href: &str) -> Option<ImageFormat> {
+pub(crate) fn format_for(href: &str) -> Option<ImageFormat> {
     let ext = href.rsplit('.').next()?.to_ascii_lowercase();
     match ext.as_str() {
         "png" => Some(ImageFormat::Png),
@@ -324,6 +360,12 @@ pub struct Reader {
     /// Keeps the reader in step with the editor. Only set for a live reader, and
     /// dropped once the reader opens a file of its own.
     _observe: Option<Subscription>,
+    /// What a live reader shows: the editor's active tab as of the last render.
+    shown: Option<Shown>,
+    /// What was on screen last, so the scroll resets when it changes.
+    shown_key: String,
+    /// The SVG last decoded, kept while its text is unchanged.
+    svg: Option<(String, Arc<Image>)>,
 }
 
 impl Reader {
@@ -362,6 +404,9 @@ impl Reader {
             menu_open: None,
             dialog: None,
             _observe: None,
+            shown: None,
+            shown_key: String::new(),
+            svg: None,
         }
     }
 
@@ -468,6 +513,18 @@ impl Reader {
         }
     }
 
+    /// Shows a chapter the reader was asked for. A live reader opens its tab in the
+    /// editor, which then shows it here; the standalone reader shows it directly.
+    fn choose(&mut self, href: &str, cx: &mut Context<Self>) {
+        match &self.source {
+            Source::Live(workspace) => {
+                let workspace = workspace.clone();
+                workspace.update(cx, |ws, cx| ws.reader_open_chapter(href, cx));
+            }
+            Source::Own { .. } => self.select(href, cx),
+        }
+    }
+
     fn go(&mut self, delta: isize, cx: &mut Context<Self>) {
         let hrefs = self.chapter_hrefs(cx);
         let here = self
@@ -476,7 +533,7 @@ impl Reader {
             .and_then(|c| hrefs.iter().position(|h| h == c))
             .unwrap_or(0);
         if let Some(next) = hrefs.get(step(hrefs.len(), here, delta)).cloned() {
-            self.select(&next, cx);
+            self.choose(&next, cx);
         }
     }
 
@@ -688,7 +745,6 @@ impl Reader {
 
     /// The page of the current chapter.
     fn page(&mut self, href: &str, window: &Window, look: Look, cx: &mut Context<Self>) -> AnyElement {
-        let base = window.text_style().font();
         let Some(doc) = self.doc_of(href, cx) else {
             return div()
                 .p_6()
@@ -696,6 +752,13 @@ impl Reader {
                 .child("This chapter is not in the book.")
                 .into_any_element();
         };
+        self.page_for(href, doc, window, look, cx)
+    }
+
+    /// A document laid out as a page. `href` is where it sits in the book, so its
+    /// images resolve from there.
+    fn page_for(&mut self, href: &str, doc: Document, window: &Window, look: Look, cx: &App) -> AnyElement {
+        let base = window.text_style().font();
         let mut blocks = Vec::with_capacity(doc.blocks.len());
         let mut ordinal = 0usize;
         let mut prev_ordered = false;
@@ -738,6 +801,71 @@ impl Reader {
                             .children(blocks),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// A file the editor shows, drawn in the reader: a page, a picture, or plain text.
+    fn shown_page(&mut self, shown: &Shown, window: &Window, look: Look, cx: &mut Context<Self>) -> AnyElement {
+        match shown {
+            Shown::Chapter(href) => self.page(href, window, look, cx),
+            Shown::Page { base, text, markdown, .. } => {
+                let doc = if *markdown {
+                    crate::preview::markdown_to_document(text)
+                } else {
+                    crate::preview::html_to_document(text)
+                };
+                // A page with an element the reader cannot draw (such as a nav's <nav>, kept as
+                // a raw block) shows its source, as a file the reader cannot render does.
+                match doc {
+                    Some(doc) if !doc.blocks.iter().any(|b| matches!(b, Block::Raw(_))) => {
+                        self.page_for(base, doc, window, look, cx)
+                    }
+                    _ => self.raw_view(text, look),
+                }
+            }
+            Shown::Image { href, .. } => match self.image_for(href, cx) {
+                Some(image) => picture(image),
+                None => div()
+                    .p_6()
+                    .text_color(rgb(look.pal.muted))
+                    .child("This image cannot be shown.")
+                    .into_any_element(),
+            },
+            Shown::Svg { text, .. } => {
+                let image = match &self.svg {
+                    Some((known, image)) if known == text => image.clone(),
+                    _ => {
+                        let image = Arc::new(Image::from_bytes(ImageFormat::Svg, text.clone().into_bytes()));
+                        self.svg = Some((text.clone(), image.clone()));
+                        image
+                    }
+                };
+                picture(image)
+            }
+            Shown::Raw { text, .. } => self.raw_view(text, look),
+        }
+    }
+
+    /// Plain text, one line per row, in a box that scrolls.
+    fn raw_view(&self, text: &str, look: Look) -> AnyElement {
+        let mut lines = div()
+            .flex()
+            .flex_col()
+            .p_6()
+            .font(rich::mono_font())
+            .text_size(px(13.0 * look.scale))
+            .text_color(rgb(look.pal.body_text));
+        for line in text.lines() {
+            let line = if line.is_empty() { " ".to_string() } else { line.to_string() };
+            lines = lines.child(div().child(line));
+        }
+        div()
+            .id("reader-raw")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(lines)
             .into_any_element()
     }
 
@@ -1174,6 +1302,17 @@ impl Render for Reader {
 
         let bar = self.title_bar(&bar_title, look, window, cx);
         let hrefs = self.chapter_hrefs(cx);
+        // A live reader shows the editor's active tab. While the editor has nothing of the
+        // book active (such as a script), the last thing shown stays.
+        if let Source::Live(workspace) = &self.source {
+            if let Some(shown) = workspace.read(cx).reader_view(cx) {
+                self.shown = Some(shown);
+            }
+        }
+        let content = self.shown.clone();
+        if let Some(Shown::Chapter(href)) = &content {
+            self.current = Some(href.clone());
+        }
         let body = if title.is_none() || hrefs.is_empty() {
             self.empty_state(look, cx)
         } else {
@@ -1185,24 +1324,29 @@ impl Render for Reader {
             let index = hrefs.iter().position(|h| *h == current).unwrap_or(0);
             let contents = self.contents(cx);
             let pal = look.pal;
+            let chapter_shown = matches!(content, None | Some(Shown::Chapter(_)));
 
             // Contents list.
             let mut list = div().flex().flex_col().py_2();
             for (i, row) in contents.iter().enumerate() {
-                let active = row.href == current;
+                let active = chapter_shown && row.href == current;
                 let href = row.href.clone();
-                list = list.child(
-                    div()
-                        .id(("reader-toc", i))
-                        .pl(px(12.0 + 12.0 * row.depth as f32))
-                        .pr_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .bg(rgb(if active { pal.selected } else { pal.sidebar }))
+                let item = div()
+                    .id(("reader-toc", i))
+                    .pl(px(12.0 + 12.0 * row.depth as f32))
+                    .pr_3()
+                    .py_1()
+                    .bg(rgb(if active { pal.selected } else { pal.sidebar }))
+                    .child(row.label.clone());
+                // A section has no chapter of its own, so it is a heading that does not respond to clicks.
+                let item = if href.is_empty() {
+                    item
+                } else {
+                    item.cursor_pointer()
                         .hover(move |s| s.bg(rgb(pal.hover)))
-                        .child(row.label.clone())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(&href, cx))),
-                );
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose(&href, cx)))
+                };
+                list = list.child(item);
             }
             // The sidebar is only built while it is shown; the page then takes the full width.
             let sidebar = self.sidebar.then(|| {
@@ -1224,6 +1368,11 @@ impl Render for Reader {
                 .find(|row| row.href == current)
                 .map(|row| row.label.clone())
                 .unwrap_or_default();
+            let position = if chapter_shown {
+                format!("{label}  \u{00B7}  {} of {}", index + 1, hrefs.len())
+            } else {
+                content.as_ref().map(shown_name).unwrap_or_default()
+            };
             let toolbar = div()
                 .flex()
                 .flex_row()
@@ -1246,14 +1395,22 @@ impl Render for Reader {
                         .min_w_0()
                         .text_center()
                         .overflow_hidden()
-                        .child(format!("{label}  \u{00B7}  {} of {}", index + 1, hrefs.len())),
+                        .child(position),
                 )
                 .child(
                     pbutton("reader-next", "Next", false, pal)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(ReaderCmd::NextChapter, window, cx))),
                 );
 
-            let page = self.page(&current, window, look, cx);
+            let key = shown_key(&content, &current);
+            if key != self.shown_key {
+                self.shown_key = key;
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+            }
+            let page = match content {
+                Some(shown) if !chapter_shown => self.shown_page(&shown, window, look, cx),
+                _ => self.page(&current, window, look, cx),
+            };
             div()
                 .flex()
                 .flex_col()
@@ -1333,6 +1490,28 @@ mod tests {
             rows,
             vec![
                 TocRow { depth: 0, label: "Part one".into(), href: "text/a.xhtml".into() },
+                TocRow { depth: 1, label: "Start".into(), href: "text/b.xhtml".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_section_is_a_heading_with_no_chapter() {
+        let toc = vec![TocEntry {
+            label: "Part One".into(),
+            href: String::new(),
+            children: vec![TocEntry {
+                label: "Start".into(),
+                href: "text/b.xhtml".into(),
+                children: vec![],
+            }],
+        }];
+        let chapters = vec![("text/a.xhtml".to_string(), "A".to_string())];
+        let rows = toc_rows(&toc, &chapters);
+        assert_eq!(
+            rows,
+            [
+                TocRow { depth: 0, label: "Part One".into(), href: String::new() },
                 TocRow { depth: 1, label: "Start".into(), href: "text/b.xhtml".into() },
             ]
         );

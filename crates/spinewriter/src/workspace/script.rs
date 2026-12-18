@@ -197,6 +197,15 @@ impl Workspace {
     /// Shows a changed chapter or asset in its open tabs. A chapter's editors are
     /// refreshed without counting as an edit; undo history for that tab is reset.
     pub(super) fn refresh_tabs_for(&mut self, href: &str, cx: &mut Context<Self>) {
+        if let Some(fresh) = self.image_of(href) {
+            for tab in &mut self.tabs {
+                if let TabKind::Image { href: shown, image } = tab {
+                    if shown.as_str() == href {
+                        *image = fresh.clone();
+                    }
+                }
+            }
+        }
         let file_path = file_path_of(href);
         let doc = self.project.chapters.iter().find(|c| c.href == href).map(|c| c.document.clone());
         let mut chapter_editors = Vec::new();
@@ -231,6 +240,7 @@ impl Workspace {
             let gone = match &self.tabs[i] {
                 TabKind::Chapter { href: h, .. } => h == href,
                 TabKind::File { path, .. } => *path == file_path,
+                TabKind::Image { href: h, .. } => h == href,
                 _ => false,
             };
             if gone {
@@ -251,6 +261,7 @@ impl Workspace {
         for tab in &mut self.tabs {
             match tab {
                 TabKind::Chapter { href, .. } if href == from => *href = to.to_string(),
+                TabKind::Image { href, .. } if href == from => *href = to.to_string(),
                 TabKind::File { path, .. } if *path == from_path => *path = file_path_of(to),
                 _ => {}
             }

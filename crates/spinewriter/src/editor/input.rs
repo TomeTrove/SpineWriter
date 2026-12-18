@@ -146,6 +146,7 @@ impl TextInput {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
+        cx.emit(InputChanged);
         cx.notify();
     }
 
@@ -398,6 +399,11 @@ impl TextInput {
     }
 }
 
+/// Emitted after the text changes, by typing, pasting, deleting or `set_text`.
+pub struct InputChanged;
+
+impl gpui::EventEmitter<InputChanged> for TextInput {}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -447,6 +453,7 @@ impl EntityInputHandler for TextInput {
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        cx.emit(InputChanged);
         cx.notify();
     }
 
@@ -471,6 +478,7 @@ impl EntityInputHandler for TextInput {
             .map(|r| self.range_from_utf16(r))
             .map(|r| r.start + range.start..r.end + range.start)
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        cx.emit(InputChanged);
         cx.notify();
     }
 

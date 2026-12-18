@@ -40,7 +40,8 @@ impl Default for Metadata {
 }
 
 /// One entry of the table of contents. Entries nest; `href` may carry a
-/// `#fragment` that points inside a chapter.
+/// `#fragment` that points inside a chapter. An empty `href` makes a section:
+/// a heading with no target of its own that groups the entries under it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TocEntry {
     pub label: String,

@@ -140,6 +140,23 @@ impl RawEditor {
         cx.notify();
     }
 
+    /// Replaces the text with a copy made outside the editor, such as the book's own
+    /// text after a save. The scroll position stays put, and the caret keeps its line
+    /// and column where that line still exists. Undo history is cleared, since it no
+    /// longer matches the text.
+    pub fn set_text_in_place(&mut self, text: String, cx: &mut Context<Self>) {
+        if text == self.text {
+            return;
+        }
+        let head = place_after_replace(&self.text, self.head, &text);
+        self.text = text;
+        self.anchor = head;
+        self.head = head;
+        self.goal_x = None;
+        self.undo.clear();
+        cx.notify();
+    }
+
     /// Replaces the whole text as one edit. It can be undone, and it marks the tab
     /// changed. The caret stays on the same line when the line still exists.
     pub fn replace_all(&mut self, text: String, cx: &mut Context<Self>) {
@@ -153,6 +170,23 @@ impl RawEditor {
         self.replace(0..end, &text, cx);
         self.anchor = caret;
         self.head = caret;
+    }
+
+    /// Selects `range` (byte offsets) and scrolls it into view. Out-of-range
+    /// offsets are clamped to the text, and moved back to a character boundary.
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let clamp = |mut at: usize| {
+            at = at.min(self.text.len());
+            while !self.text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        self.anchor = clamp(range.start);
+        self.head = clamp(range.end);
+        self.goal_x = None;
+        self.scroll_pending = true;
+        cx.notify();
     }
 
     fn line_count(&self) -> usize {
@@ -348,6 +382,11 @@ impl RawEditor {
     }
 
     fn undo_edit(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.undo(cx);
+    }
+
+    /// Undoes the last edit, as Ctrl+Z does. Also run by Edit > Undo for a source view.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some((text, anchor, head)) = self.undo.pop() {
             self.text = text;
             self.anchor = anchor;
@@ -499,6 +538,25 @@ impl EntityInputHandler for RawEditor {
 // ---------------------------------------------------------------------------
 
 /// Splits a line into pieces: `(byte range, is_tag)`. Tags are `<...>`.
+/// Where the caret goes when the text changes from `old` to `new` from outside the
+/// editor: the same line and column when that line still exists, otherwise the end.
+fn place_after_replace(old: &str, head: usize, new: &str) -> usize {
+    let head = head.min(old.len());
+    let line = old[..head].matches('\n').count();
+    let column = head - old[..head].rfind('\n').map_or(0, |i| i + 1);
+    let lines: Vec<&str> = new.split_inclusive('\n').collect();
+    if line >= lines.len() {
+        return new.len();
+    }
+    let start: usize = lines[..line].iter().map(|l| l.len()).sum();
+    let body = lines[line].trim_end_matches('\n');
+    let mut at = start + column.min(body.len());
+    while !new.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 fn segments(line: &str) -> Vec<(Range<usize>, bool)> {
     let mut out: Vec<(Range<usize>, bool)> = Vec::new();
     let mut in_tag = false;
@@ -778,5 +836,38 @@ impl Render for RawEditor {
                         editor: cx.entity(),
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::place_after_replace;
+
+    #[test]
+    fn keeps_line_and_column_when_the_line_is_still_there() {
+        let old = "one\ntwo words\nthree\n";
+        let head = old.find("words").unwrap();
+        assert_eq!(place_after_replace(old, head, "zero\nalpha beta\nomega\n"), 9);
+    }
+
+    #[test]
+    fn clamps_to_a_shorter_line() {
+        let old = "one\nlong line here\n";
+        let head = 4 + 10;
+        assert_eq!(place_after_replace(old, head, "one\nhi\n"), 4 + 2);
+    }
+
+    #[test]
+    fn goes_to_the_end_when_the_line_is_gone() {
+        let old = "a\nb\nc\n";
+        let head = old.find('c').unwrap();
+        assert_eq!(place_after_replace(old, head, "a\n"), 2);
+        assert_eq!(place_after_replace(old, head, ""), 0);
+    }
+
+    #[test]
+    fn unchanged_text_keeps_the_place() {
+        let text = "x\ny";
+        assert_eq!(place_after_replace(text, 2, text), 2);
     }
 }

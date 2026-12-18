@@ -290,6 +290,23 @@ fn a_script_edits_the_nav_document() {
 }
 
 #[test]
+fn a_section_survives_deleting_a_chapter_under_it() {
+    let mut p = book();
+    let nav = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol><li><span>Part</span><ol>
+<li><a href="text/one.xhtml">One</a></li><li><a href="text/two.xhtml">Two</a></li>
+</ol></li></ol></nav></body></html>"#;
+    apply(&mut p, Request::WriteText("nav.xhtml".into(), nav.into())).unwrap();
+    ok(&mut p, r#"delete("text/one.xhtml");"#);
+    assert_eq!(p.toc.len(), 1);
+    assert_eq!(p.toc[0].label, "Part");
+    assert_eq!(p.toc[0].href, "");
+    assert_eq!(p.toc[0].children.len(), 1);
+    assert_eq!(p.toc[0].children[0].href, "text/two.xhtml");
+}
+
+#[test]
 fn a_script_copies_a_binary_asset_with_base64() {
     let mut p = book();
     ok(

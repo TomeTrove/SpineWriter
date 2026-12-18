@@ -802,7 +802,7 @@ impl Workspace {
             Rail::Scripts => self.scripts_view(cx),
             Rail::Chat => self.chat_sidebar(cx),
             Rail::Settings => self.settings_sidebar(cx),
-            panel => self.stub_sidebar(panel),
+            Rail::Search => self.search_sidebar(cx),
         };
         // The wrapper gives the panel its dragged width; the panels fill it.
         div()
@@ -1435,19 +1435,247 @@ impl Workspace {
     }
 
     /// A sidebar panel that has no content yet.
-    fn stub_sidebar(&self, panel: Rail) -> AnyElement {
-        let (title, hint) = match panel {
-            Rail::Search => ("SEARCH", "Search the book's text will appear here."),
-            _ => ("SETTINGS", "Settings will appear here."),
+    /// The Search rail: find and replace over the book's source, as in VS Code. The
+    /// matches are listed by file, each with a Replace button.
+    fn search_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::workspace::search::Opt;
+        let s = &self.search;
+        let toolbar = self.has_book.then(|| {
+            ui::icon_button("search-refresh", "\u{E72C}", "Refresh", false)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.run(Cmd::SearchRefresh, window, cx)))
+                .into_any_element()
+        });
+        // An option switch: outlined and tinted while it is on.
+        let toggle = |id: &'static str, label: &'static str, tip: &'static str, on: bool, opt: Opt| {
+            div()
+                .id(id)
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(if on { theme::ACCENT } else { theme::BAR }))
+                .bg(rgb(if on { theme::SELECTED } else { theme::BAR }))
+                .text_size(px(11.0))
+                .text_color(rgb(if on { theme::TEXT } else { theme::MUTED }))
+                .hover(|h| h.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)))
+                .cursor_pointer()
+                .tooltip(ui::tooltip(tip))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.run(Cmd::SearchToggle(opt), window, cx)
+                }))
         };
-        ui::sidebar_frame(title, None)
+        let find_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(div().flex_1().min_w_0().child(s.find.clone()))
+            .child(toggle("search-case", "Aa", "Match Case", s.case, Opt::Case))
+            .child(toggle("search-word", "ab", "Match Whole Word", s.word, Opt::Word))
+            .child(toggle("search-regex", ".*", "Use Regular Expression", s.regex, Opt::Regex));
+        let replace_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pb_1()
+            .child(div().flex_1().min_w_0().child(s.replace.clone()))
+            .child(toggle("search-preserve", "AB", "Preserve Case", s.preserve, Opt::Preserve))
             .child(
                 div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(12.0))
-                    .text_color(rgb(theme::MUTED))
-                    .child(hint),
+                    .id("search-replace-all")
+                    .h(px(22.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .rounded_sm()
+                    .bg(rgb(theme::BUTTON))
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT))
+                    .hover(|h| h.bg(rgb(theme::BUTTON_HOVER)))
+                    .cursor_pointer()
+                    .child("Replace All")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.run(Cmd::SearchReplaceAll, window, cx)
+                    })),
+            );
+        // The line under the boxes: the regex error, the count, or nothing before a search.
+        let status = if let Some(err) = &s.error {
+            Some((err.clone(), theme::ERROR))
+        } else if s.find.read(cx).text().is_empty() {
+            None
+        } else if s.total == 0 {
+            Some(("No results".to_string(), theme::MUTED))
+        } else {
+            let more = if s.truncated {
+                format!(", showing the first {}", crate::search::LIMIT)
+            } else {
+                String::new()
+            };
+            Some((format!("{} results in {} files{more}", s.total, s.files.len()), theme::MUTED))
+        };
+        let mut list = div().flex().flex_col().pb_2();
+        for (fi, file) in s.files.iter().enumerate() {
+            let shown = file.target.shown();
+            let open = !s.collapsed.contains(&shown);
+            let caret = if open { "\u{25BE}" } else { "\u{25B8}" };
+            let fold = Cmd::SearchToggleFile(shown.clone());
+            let replace_file = Cmd::SearchReplaceFile(file.target.clone());
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(px(22.0))
+                    .pr_2()
+                    .bg(rgb(theme::BAR))
+                    .hover(|h| h.bg(rgb(theme::HOVER)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("search-file-{fi}")))
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .cursor_pointer()
+                            .overflow_hidden()
+                            .child(div().flex_none().w(px(10.0)).text_color(rgb(theme::MUTED)).child(caret))
+                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(rgb(theme::TEXT)).child(shown.clone()))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run(fold.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme::MUTED))
+                            .child(file.hits.len().to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("search-file-replace-{fi}")))
+                            .h(px(18.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .rounded_sm()
+                            .bg(rgb(theme::BUTTON))
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme::TEXT))
+                            .hover(|h| h.bg(rgb(theme::BUTTON_HOVER)))
+                            .cursor_pointer()
+                            .child("Replace All")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.run(replace_file.clone(), window, cx)
+                            })),
+                    ),
+            );
+            if !open {
+                continue;
+            }
+            for hit in &file.hits {
+                let open_hit = Cmd::SearchOpen(file.target.clone(), hit.index);
+                let replace_hit = Cmd::SearchReplaceOne(file.target.clone(), hit.index);
+                let matched = hit.matched.replace('\n', "\u{21B5}");
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(22.0))
+                        .pl(px(20.0))
+                        .pr_2()
+                        .hover(|h| h.bg(rgb(theme::HOVER)))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("search-hit-{fi}-{}", hit.index)))
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(22.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(hit.line.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .whitespace_nowrap()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(hit.before.clone())
+                                        .child(
+                                            div()
+                                                .bg(rgb(0x613214))
+                                                .text_color(rgb(theme::TEXT))
+                                                .child(matched),
+                                        )
+                                        .child(hit.after.clone()),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.run(open_hit.clone(), window, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("search-hit-replace-{fi}-{}", hit.index)))
+                                .h(px(18.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .flex_none()
+                                .rounded_sm()
+                                .bg(rgb(theme::BUTTON))
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme::TEXT))
+                                .hover(|h| h.bg(rgb(theme::BUTTON_HOVER)))
+                                .cursor_pointer()
+                                .child("Replace")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.run(replace_hit.clone(), window, cx)
+                                })),
+                        ),
+                );
+            }
+        }
+        ui::sidebar_frame("SEARCH", toolbar)
+            .child(div().flex().flex_col().pt_1().child(find_row).child(replace_row))
+            .children(status.map(|(text, color)| {
+                div().px_2().pb_1().text_size(px(11.0)).text_color(rgb(color)).child(text)
+            }))
+            .child(
+                div()
+                    .id("search-results")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
             )
             .into_any_element()
     }
@@ -1490,6 +1718,7 @@ impl Workspace {
                 _ if self.selected_folder.is_some() => false,
                 (Node::Chapter(h), Some(TabKind::Chapter { href, .. })) => h == href,
                 (Node::Asset(h), Some(TabKind::File { path, .. })) => format!("OEBPS/{h}") == *path,
+                (Node::Asset(h), Some(TabKind::Image { href, .. })) => h == href,
                 (Node::Generated(p), Some(TabKind::File { path, .. })) => p == path,
                 (Node::Generated(p), Some(TabKind::Metadata { .. })) => p == "OEBPS/content.opf",
                 _ => false,
@@ -1609,7 +1838,9 @@ impl Workspace {
             Node::Folder(path) => Some(Cmd::ToggleFolder(path.clone())),
             Node::Chapter(href) => Some(Cmd::OpenChapter(href.clone(), View::Pretty)),
             Node::Generated(path) => Some(Cmd::OpenFile(path.clone())),
-            Node::Asset(href) if row.icon.is_text() => Some(Cmd::OpenFile(format!("OEBPS/{href}"))),
+            Node::Asset(href) if row.icon.is_text() || row.icon == explorer::Icon::Image => {
+                Some(Cmd::OpenFile(format!("OEBPS/{href}")))
+            }
             Node::Asset(_) => None,
         };
         let color = if click.is_none() { theme::MUTED } else { theme::TEXT };
@@ -1705,7 +1936,8 @@ impl Workspace {
             }
             Some(Node::Asset(href)) => {
                 let mut items = Vec::new();
-                if explorer::icon_for(href).is_text() {
+                let icon = explorer::icon_for(href);
+                if icon.is_text() || icon == explorer::Icon::Image {
                     items.push(item("Open", Cmd::OpenFile(format!("OEBPS/{href}"))));
                 }
                 if is_image(href) && self.project.cover.as_deref() != Some(href.as_str()) {
@@ -1768,6 +2000,7 @@ impl Workspace {
             let label = match tab {
                 TabKind::Chapter { href, .. } => file_name(href).trim_end_matches(".xhtml").to_string(),
                 TabKind::File { path, .. } => file_name(path).to_string(),
+                TabKind::Image { href, .. } => file_name(href).to_string(),
                 TabKind::Script { path, .. } => path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -1970,6 +2203,33 @@ impl Workspace {
                         .child(path.display().to_string()),
                 )
                 .child(raw.clone())
+                .into_any_element(),
+            Some(TabKind::Image { href, image }) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(theme::BAR))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme::MUTED))
+                        .child(format!("OEBPS/{href}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .child(gpui::img(image.clone()).max_w_full().max_h_full()),
+                )
                 .into_any_element(),
             Some(TabKind::File { path, raw, .. }) => div()
                 .flex()
@@ -2264,6 +2524,7 @@ impl Workspace {
                 Some(TabKind::Metadata { view: MetaView::Form, .. }) => "Metadata",
                 Some(TabKind::Metadata { .. }) => "Source",
                 Some(TabKind::File { .. }) => "Source",
+                Some(TabKind::Image { .. }) => "Image",
                 Some(TabKind::Script { .. }) => "Script",
                 None => "",
             }
