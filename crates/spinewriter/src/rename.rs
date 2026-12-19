@@ -211,13 +211,13 @@ pub fn apply_moves(project: &mut Project, moves: &[(String, String)]) -> Result<
         if !asset.href.ends_with(".css") {
             continue;
         }
-        let Ok(text) = std::str::from_utf8(&asset.data) else {
+        let Some(text) = asset.bytes().ok().and_then(|b| String::from_utf8(b.into_owned()).ok()) else {
             continue;
         };
         let old = original(&asset.href);
-        let rewritten = rewrite_css(text, dir_of(&old), dir_of(&asset.href), &map);
+        let rewritten = rewrite_css(&text, dir_of(&old), dir_of(&asset.href), &map);
         if rewritten != text {
-            asset.data = rewritten.into_bytes();
+            asset.set_bytes(rewritten.into_bytes());
             changed.push(asset.href.clone());
         }
     }
@@ -494,7 +494,8 @@ mod tests {
         moves.sort();
         let changed = apply_moves(&mut project, &moves).unwrap();
         assert!(changed.contains(&"theme/book.css".to_string()));
-        let css = std::str::from_utf8(&project.assets.iter().find(|a| a.href == "theme/book.css").unwrap().data).unwrap();
+        let css_bytes = project.assets.iter().find(|a| a.href == "theme/book.css").unwrap().bytes().unwrap().into_owned();
+        let css = std::str::from_utf8(&css_bytes).unwrap();
         assert!(css.contains("@import \"base.css\""));
         assert!(css.contains("url('../images/pic.png')"));
         assert_eq!(project.stylesheets, vec!["theme/book.css".to_string()]);

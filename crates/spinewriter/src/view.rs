@@ -173,6 +173,14 @@ fn icon_badge(icon: Icon) -> (&'static str, u32) {
     }
 }
 
+/// One item of the explorer list: a tree row, or an inline row for a new file or folder
+/// that appears after `key` (the row index) or at the top (`usize::MAX`).
+#[derive(Clone, Copy)]
+enum Slot {
+    Row(usize),
+    NewIn { key: usize, depth: usize, icon: Icon },
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(&self.window_title());
@@ -1680,13 +1688,89 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The explorer's rows. They depend only on the file and folder names and on the
+    /// collapsed folders, so they are kept until one of those changes. Rebuilding them
+    /// on every frame made the sidebar use a full CPU core on a large book.
+    fn explorer_rows(&self) -> std::rc::Rc<Vec<explorer::Row>> {
+        let key = self.explorer_key();
+        let mut cache = self.explorer_cache.borrow_mut();
+        if let Some((cached, rows)) = cache.as_ref() {
+            if *cached == key {
+                return rows.clone();
+            }
+        }
+        let rows = std::rc::Rc::new(explorer::rows(&self.project, &self.collapsed, &self.empty_folders));
+        *cache = Some((key, rows.clone()));
+        rows
+    }
+
+    /// A hash of everything the explorer rows are built from.
+    fn explorer_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for chapter in &self.project.chapters {
+            chapter.href.hash(&mut hasher);
+        }
+        0u8.hash(&mut hasher);
+        for asset in &self.project.assets {
+            asset.href.hash(&mut hasher);
+        }
+        0u8.hash(&mut hasher);
+        // HashSet order is not stable, so sort before hashing.
+        let mut collapsed: Vec<&String> = self.collapsed.iter().collect();
+        collapsed.sort();
+        collapsed.hash(&mut hasher);
+        self.empty_folders.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn explorer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Row height of the tree, and how many extra rows are built above and below the view.
+        const ROW_H: f32 = 22.0;
+        const OVERSCAN: usize = 24;
         let rows = if self.has_book {
-            explorer::rows(&self.project, &self.collapsed, &self.empty_folders)
+            self.explorer_rows()
         } else {
-            Vec::new()
+            std::rc::Rc::new(Vec::new())
         };
         let active = self.active.and_then(|i| self.tabs.get(i));
+        let edit = self.inline.as_ref();
+        let new_in = match edit.map(|e| &e.kind) {
+            Some(InlineKind::NewFile { folder }) => Some((folder.as_str(), false)),
+            Some(InlineKind::NewFolder { parent }) => Some((parent.as_str(), true)),
+            _ => None,
+        };
+        let folder_listed = |folder: &str| rows.iter().any(|r| matches!(&r.node, Node::Folder(p) if p == folder));
+        // Every item of the list, in order: the tree rows, and the inline edit rows among them.
+        let mut slots: Vec<Slot> = Vec::new();
+        if let (Some(_), Some((folder, is_folder))) = (edit, new_in) {
+            if !folder_listed(folder) {
+                // The folder has no row yet, so the new row goes first.
+                let icon = if is_folder { Icon::Folder } else { Icon::Other };
+                slots.push(Slot::NewIn { key: usize::MAX, depth: 1, icon });
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            slots.push(Slot::Row(i));
+            if let (Some(_), Some((folder, is_folder))) = (edit, new_in) {
+                if matches!(&row.node, Node::Folder(p) if p == folder) {
+                    let icon = if is_folder { Icon::Folder } else { Icon::Other };
+                    slots.push(Slot::NewIn { key: i, depth: row.depth + 1, icon });
+                }
+            }
+        }
+        // Only the slots near the viewport are built; spacers stand in for the rest, so the
+        // list keeps its full height and the scroll position stays where it is.
+        let total = slots.len();
+        let top = f32::from(-self.explorer_scroll.offset().y).max(0.0);
+        let viewport = match f32::from(self.explorer_scroll.bounds().size.height) {
+            h if h > 0.0 => h,
+            _ => 900.0,
+        };
+        let first = (top / ROW_H) as usize;
+        let start = first.saturating_sub(OVERSCAN).min(total);
+        let end = (first + (viewport / ROW_H) as usize + 2 + OVERSCAN).min(total);
+
         let mut list = div().flex().flex_col().py_1();
         if !self.has_book {
             list = list.child(
@@ -1697,49 +1781,41 @@ impl Workspace {
                     .child("No book open"),
             );
         }
-        let edit = self.inline.as_ref();
-        let new_in = match edit.map(|e| &e.kind) {
-            Some(InlineKind::NewFile { folder }) => Some((folder.as_str(), false)),
-            Some(InlineKind::NewFolder { parent }) => Some((parent.as_str(), true)),
-            _ => None,
-        };
-        let folder_listed = |folder: &str| rows.iter().any(|r| matches!(&r.node, Node::Folder(p) if p == folder));
-        if let (Some(edit), Some((folder, is_folder))) = (edit, new_in) {
-            if !folder_listed(folder) {
-                // The folder has no row yet, so the new row goes first.
-                let icon = if is_folder { Icon::Folder } else { Icon::Other };
-                list = list.child(self.inline_row(usize::MAX, 1, icon_badge(icon), "", &edit.input, None, cx));
-            }
-        }
-        for (i, row) in rows.iter().enumerate() {
-            // A selected folder takes the highlight; otherwise the open file does.
-            let selected = match (&row.node, active) {
-                (Node::Folder(p), _) => self.selected_folder.as_deref() == Some(p.as_str()),
-                _ if self.selected_folder.is_some() => false,
-                (Node::Chapter(h), Some(TabKind::Chapter { href, .. })) => h == href,
-                (Node::Asset(h), Some(TabKind::File { path, .. })) => format!("OEBPS/{h}") == *path,
-                (Node::Asset(h), Some(TabKind::Image { href, .. })) => h == href,
-                (Node::Generated(p), Some(TabKind::File { path, .. })) => p == path,
-                (Node::Generated(p), Some(TabKind::Metadata { .. })) => p == "OEBPS/content.opf",
-                _ => false,
-            };
-            let caret = match (&row.node, row.expanded) {
-                (Node::Folder(_), Some(true)) => "\u{25BE}",
-                (Node::Folder(_), _) => "\u{25B8}",
-                _ => "",
-            };
-            let renamed = edit.filter(|e| matches!(&e.kind, InlineKind::Rename(node) if *node == row.node));
-            match renamed {
-                Some(edit) => list = list.child(self.inline_row(i, row.depth, icon_badge(row.icon), caret, &edit.input, None, cx)),
-                None => list = list.child(self.tree_row(i, row, selected, cx)),
-            }
-            if let (Some(edit), Some((folder, is_folder))) = (edit, new_in) {
-                if matches!(&row.node, Node::Folder(p) if p == folder) {
-                    let icon = if is_folder { Icon::Folder } else { Icon::Other };
-                    list = list.child(self.inline_row(i, row.depth + 1, icon_badge(icon), "", &edit.input, None, cx));
+        list = list.child(div().h(px(start as f32 * ROW_H)));
+        for slot in slots[start..end].iter().copied() {
+            match slot {
+                Slot::NewIn { key, depth, icon } => {
+                    if let Some(edit) = edit {
+                        list = list.child(self.inline_row(key, depth, icon_badge(icon), "", &edit.input, None, cx));
+                    }
+                }
+                Slot::Row(i) => {
+                    let row = &rows[i];
+                    // A selected folder takes the highlight; otherwise the open file does.
+                    let selected = match (&row.node, active) {
+                        (Node::Folder(p), _) => self.selected_folder.as_deref() == Some(p.as_str()),
+                        _ if self.selected_folder.is_some() => false,
+                        (Node::Chapter(h), Some(TabKind::Chapter { href, .. })) => h == href,
+                        (Node::Asset(h), Some(TabKind::File { path, .. })) => format!("OEBPS/{h}") == *path,
+                        (Node::Asset(h), Some(TabKind::Image { href, .. })) => h == href,
+                        (Node::Generated(p), Some(TabKind::File { path, .. })) => p == path,
+                        (Node::Generated(p), Some(TabKind::Metadata { .. })) => p == "OEBPS/content.opf",
+                        _ => false,
+                    };
+                    let caret = match (&row.node, row.expanded) {
+                        (Node::Folder(_), Some(true)) => "\u{25BE}",
+                        (Node::Folder(_), _) => "\u{25B8}",
+                        _ => "",
+                    };
+                    let renamed = edit.filter(|e| matches!(&e.kind, InlineKind::Rename(node) if *node == row.node));
+                    match renamed {
+                        Some(edit) => list = list.child(self.inline_row(i, row.depth, icon_badge(row.icon), caret, &edit.input, None, cx)),
+                        None => list = list.child(self.tree_row(i, row, selected, cx)),
+                    }
                 }
             }
         }
+        list = list.child(div().h(px((total - end) as f32 * ROW_H)));
         // The buttons at the top right of the sidebar, as in VS Code.
         let tool = |id: &'static str, glyph: &'static str, tip: &'static str, cmd: Cmd| {
             ui::icon_button(id, glyph, tip, false).on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -1764,6 +1840,9 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.explorer_scroll)
+                    // A wheel turn can bring other rows into view, so redraw to build them.
+                    .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| cx.notify()))
                     .child(list)
                     .child(
                         // Empty space below the rows: right-click offers book-level actions.

@@ -1,6 +1,13 @@
 //! The book being edited: metadata, chapters in reading order, and binary assets.
 
 use spine_doc::Document;
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metadata {
@@ -74,15 +81,114 @@ impl Chapter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asset {
     pub href: String,
-    pub data: Vec<u8>,
+    pub data: AssetData,
     /// Media type to declare in the manifest. `None` guesses from the extension.
     pub media_type: Option<String>,
 }
 
+/// Binary data at or above this size that is edited is written to a file instead of
+/// being kept in memory (see [`Asset::spill`]).
+pub const SPILL_THRESHOLD: usize = 1 << 20;
+
+/// Where an asset's bytes are kept. Only what has to be in memory is: a book's
+/// images and fonts stay in the `.epub` until they are needed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssetData {
+    /// In memory: text, small files, and anything new or edited.
+    Memory(Vec<u8>),
+    /// Still inside the `.epub` the book was opened from; read when needed.
+    Zipped { source: Arc<Source>, entry: String, size: u64 },
+    /// Edited binary data moved out of memory into a file (see [`Asset::spill`]).
+    Spilled { path: PathBuf, size: u64 },
+}
+
+/// The `.epub` file a [`AssetData::Zipped`] asset is read from, with what the file
+/// looked like when the book was opened. A file that has changed since is not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl Source {
+    /// The source as the file at `path` is now.
+    pub fn of(path: &Path) -> io::Result<Source> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Source { path: path.to_path_buf(), len: meta.len(), modified: meta.modified().ok() })
+    }
+
+    /// Fails when the file is no longer the one the book was opened from.
+    pub fn check(&self) -> io::Result<()> {
+        let now = Source::of(&self.path)?;
+        if now.len != self.len || now.modified != self.modified {
+            return Err(io::Error::other(
+                "the EPUB file changed since the book was opened; reopen the book",
+            ));
+        }
+        Ok(())
+    }
+}
+
+static NEXT_SPILL: AtomicU64 = AtomicU64::new(0);
+
 impl Asset {
     pub fn new(href: impl Into<String>, data: Vec<u8>) -> Self {
-        Asset { href: href.into(), data, media_type: None }
+        Asset { href: href.into(), data: AssetData::Memory(data), media_type: None }
     }
+
+    /// The file's bytes. A file still inside the `.epub` is read from it now.
+    pub fn bytes(&self) -> io::Result<Cow<'_, [u8]>> {
+        match &self.data {
+            AssetData::Memory(bytes) => Ok(Cow::Borrowed(bytes)),
+            AssetData::Zipped { source, entry, .. } => {
+                Ok(Cow::Owned(read_zipped(source, entry)?))
+            }
+            AssetData::Spilled { path, .. } => Ok(Cow::Owned(std::fs::read(path)?)),
+        }
+    }
+
+    /// The size in bytes, without reading the file.
+    pub fn len(&self) -> u64 {
+        match &self.data {
+            AssetData::Memory(bytes) => bytes.len() as u64,
+            AssetData::Zipped { size, .. } | AssetData::Spilled { size, .. } => *size,
+        }
+    }
+
+    /// Replaces the file's bytes. The new data is kept in memory until [`Asset::spill`].
+    pub fn set_bytes(&mut self, bytes: Vec<u8>) {
+        self.data = AssetData::Memory(bytes);
+    }
+
+    /// Moves large in-memory data into a new file in `dir`, so an edited image does
+    /// not stay in memory. Small data and data that is already elsewhere is left as is.
+    pub fn spill(&mut self, dir: &Path) -> io::Result<()> {
+        let AssetData::Memory(bytes) = &self.data else {
+            return Ok(());
+        };
+        if bytes.len() < SPILL_THRESHOLD {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{}.bin", NEXT_SPILL.fetch_add(1, Ordering::Relaxed)));
+        std::fs::write(&path, bytes)?;
+        let size = bytes.len() as u64;
+        self.data = AssetData::Spilled { path, size };
+        Ok(())
+    }
+}
+
+/// One entry of a `.epub`, read from its file. Opens the file for this one read.
+pub(crate) fn read_zipped(source: &Source, entry: &str) -> io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    source.check()?;
+    let file = BufReader::new(File::open(&source.path)?);
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    let mut item = zip.by_name(entry).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    let mut out = Vec::with_capacity(item.size() as usize);
+    item.read_to_end(&mut out)?;
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -98,4 +204,20 @@ pub struct Project {
     /// Table of contents as the book defines it. Empty means "one entry per
     /// chapter", generated from headings at export time.
     pub toc: Vec<TocEntry>,
+}
+
+impl Project {
+    /// Called after the book has been saved to `path`. Assets that were still inside
+    /// the `.epub` it was opened from now come from the saved file, so the old file
+    /// can be replaced or moved without losing them.
+    pub fn saved_to(&mut self, path: &Path) -> io::Result<()> {
+        let source = Arc::new(Source::of(path)?);
+        for asset in &mut self.assets {
+            if let AssetData::Zipped { source: from, entry, .. } = &mut asset.data {
+                *from = source.clone();
+                *entry = format!("OEBPS/{}", asset.href);
+            }
+        }
+        Ok(())
+    }
 }

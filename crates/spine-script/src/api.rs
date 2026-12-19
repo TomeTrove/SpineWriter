@@ -260,7 +260,8 @@ fn read_text(project: &Project, href: &str) -> Result<String, String> {
         return Ok(to_xhtml(&project.chapters[i].document));
     }
     let i = asset_index(project, href).ok_or_else(|| no_such(href))?;
-    String::from_utf8(project.assets[i].data.clone()).map_err(|_| format!("{href} is not a text file"))
+    let bytes = project.assets[i].bytes().map_err(|e| format!("{href}: {e}"))?.into_owned();
+    String::from_utf8(bytes).map_err(|_| format!("{href} is not a text file"))
 }
 
 /// The bytes a file holds: a chapter's XHTML, a package file's generated text, or an asset.
@@ -272,7 +273,7 @@ fn read_bytes(project: &Project, href: &str) -> Result<Vec<u8>, String> {
         return Ok(to_xhtml(&project.chapters[i].document).into_bytes());
     }
     let i = asset_index(project, href).ok_or_else(|| no_such(href))?;
-    Ok(project.assets[i].data.clone())
+    Ok(project.assets[i].bytes().map_err(|e| format!("{href}: {e}"))?.into_owned())
 }
 
 fn read_base64(project: &Project, href: &str) -> Result<String, String> {
@@ -315,7 +316,7 @@ fn write_file(project: &mut Project, href: &str, bytes: Vec<u8>) -> Result<Vec<C
         return Ok(vec![Change::Changed(href.to_string())]);
     }
     let i = asset_index(project, href).ok_or_else(|| no_such(href))?;
-    project.assets[i].data = bytes;
+    project.assets[i].set_bytes(bytes);
     Ok(vec![Change::Changed(href.to_string())])
 }
 

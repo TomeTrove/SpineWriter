@@ -648,10 +648,24 @@ pub struct Workspace {
     pub mcp: Option<crate::mcp::Server>,
     /// Brings the server's tool calls to this window. Dropping it ends the calls.
     pub mcp_task: Option<Task<()>>,
+    /// The EPUB being read on a background thread by `open_epub_path`.
+    pub loading: Option<Task<()>>,
     /// The chat with Claude, shown on the Chat page.
     pub chat: Chat,
     /// The Search rail: the find and replace boxes, the switches and the last results.
     pub search: search::SearchState,
+    /// The explorer's rows and the key they were built for (see `explorer_rows`).
+    pub explorer_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<explorer::Row>>)>>,
+    /// Scroll position of the explorer. Only the rows near the viewport are built.
+    pub explorer_scroll: ScrollHandle,
+}
+
+/// Where edited binary data too large for memory is written. One folder per running app,
+/// so two copies of the app never share files.
+fn spill_dir() -> PathBuf {
+    std::env::temp_dir()
+        .join("spinewriter")
+        .join(std::process::id().to_string())
 }
 
 /// The file name of an href, e.g. `chapter-1.xhtml`.
@@ -812,6 +826,8 @@ impl Workspace {
             mcp_task: None,
             chat: Chat::new(cx),
             search: search::SearchState::new(cx),
+            explorer_cache: Default::default(),
+            explorer_scroll: ScrollHandle::new(),
             project: Project::default(),
             has_book: false,
             file: None,
@@ -842,6 +858,7 @@ impl Workspace {
             link_hint: None,
             toasts: ToastQueue::default(),
             toast_timer: None,
+            loading: None,
             reader: None,
             editor_window: None,
         }
@@ -893,6 +910,8 @@ impl Workspace {
         // A script still running would change the new book; stop it first.
         self.abandon_script();
         self.project = project;
+        // Files spilled for the previous book are no longer referenced.
+        let _ = std::fs::remove_dir_all(spill_dir());
         self.file = file;
         self.has_book = true;
         self.dirty = false;
@@ -1491,7 +1510,7 @@ impl Workspace {
     fn image_of(&self, href: &str) -> Option<std::sync::Arc<gpui::Image>> {
         let format = crate::reader::format_for(href)?;
         let asset = self.project.assets.iter().find(|a| a.href == href)?;
-        Some(std::sync::Arc::new(gpui::Image::from_bytes(format, asset.data.clone())))
+        Some(std::sync::Arc::new(gpui::Image::from_bytes(format, asset.bytes().ok()?.into_owned())))
     }
 
     /// The text of a generated file, or of a text asset, as its source editor shows it.
@@ -1501,7 +1520,8 @@ impl Workspace {
         }
         let href = path.strip_prefix("OEBPS/")?;
         let asset = self.project.assets.iter().find(|a| a.href == href)?;
-        std::str::from_utf8(&asset.data).ok().map(str::to_string)
+        let bytes = asset.bytes().ok()?;
+        std::str::from_utf8(&bytes).ok().map(str::to_string)
     }
 
     /// Brings an unedited file tab up to date with the project. Edited tabs keep the
@@ -1736,7 +1756,7 @@ impl Workspace {
             apply_package_file(&mut self.project, &path, &text).map_err(|e| format!("{path}: {e}"))?;
         } else if let Some(href) = path.strip_prefix("OEBPS/") {
             if let Some(asset) = self.project.assets.iter_mut().find(|a| a.href == href) {
-                asset.data = text.clone().into_bytes();
+                asset.set_bytes(text.clone().into_bytes());
             }
         }
         // Show the text as it now is: generated files are written again from the model.
@@ -1758,10 +1778,13 @@ impl Workspace {
             // The page refers to images relative to `text/`, the project to `OEBPS/`.
             let href = href.trim_start_matches("../").to_string();
             match self.project.assets.iter().find(|a| a.href == href) {
-                Some(existing) if existing.data == data => {}
+                Some(existing) if existing.bytes().ok().as_deref() == Some(data.as_slice()) => {}
                 Some(_) => self.fail(format!("An image named {href} already exists")),
                 None => {
-                    self.project.assets.push(Asset::new(href, data));
+                    let mut asset = Asset::new(href, data);
+                    // A large pasted image goes to a file rather than staying in memory.
+                    let _ = asset.spill(&spill_dir());
+                    self.project.assets.push(asset);
                     self.dirty = true;
                 }
             }
@@ -2253,7 +2276,10 @@ impl Workspace {
         if self.project.assets.iter().any(|a| a.href == href) {
             return self.fail(format!("{href} already exists"));
         }
-        self.project.assets.push(Asset::new(href.clone(), data));
+        let mut asset = Asset::new(href.clone(), data);
+        // A large image goes to a file rather than staying in memory.
+        let _ = asset.spill(&spill_dir());
+        self.project.assets.push(asset);
         self.log(format!("Imported {href}"));
         self.dirty = true;
         cx.notify();
@@ -2491,6 +2517,9 @@ impl Workspace {
         // Keeps the book's identifier the same across saves.
         spine_epub::ensure_identifier(&mut self.project);
         spine_epub::export_epub(&self.project, &path).map_err(|err| format!("Save failed: {err}"))?;
+        self.project
+            .saved_to(&path)
+            .map_err(|err| format!("Save failed: {err}"))?;
         self.log(format!("Saved {}", path.display()));
         self.remember(&path);
         self.file = Some(path);
@@ -2526,15 +2555,52 @@ impl Workspace {
     }
 
     /// Opens the EPUB at `path`, replacing the open book. Used by Open EPUB and
-    /// by "Open with" (command-line argument or macOS open event).
+    /// by "Open with" (command-line argument or macOS open event). The file is
+    /// read and parsed on a background thread so the window keeps responding.
     pub fn open_epub_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard(Pending::OpenPath(path.clone()), window, cx) {
             return;
         }
-        self.problems.clear();
         self.log(format!("Opening {}", path.display()));
-        match spine_epub::import_epub(&path) {
-            Ok((project, report)) => {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.message = Some(format!("Opening {name}...").into());
+        // Assigning a new task drops (cancels) any load that is still running.
+        let job = path.clone();
+        self.loading = Some(cx.spawn_in(window, async move |this, cx| {
+            let started = Instant::now();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    spine_epub::import_epub(&job)
+                        .map(|done| (done, started.elapsed()))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            let _ = this.update_in(cx, move |ws, window, cx| {
+                ws.finish_open(path, result, window, cx);
+            });
+        }));
+    }
+
+    /// Installs a book read by `open_epub_path`. If the open book has unsaved edits
+    /// made while it was loading, the usual confirmation is asked first.
+    fn finish_open(
+        &mut self,
+        path: PathBuf,
+        result: Result<((spine_epub::Project, spine_epub::ImportReport), std::time::Duration), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard(Pending::OpenPath(path.clone()), window, cx) {
+            return;
+        }
+        self.problems.clear();
+        match result {
+            Ok(((project, report), took)) => {
+                self.log(format!("Read in {} ms", took.as_millis()));
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())

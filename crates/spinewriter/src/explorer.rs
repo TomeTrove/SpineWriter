@@ -2,7 +2,7 @@
 //! the rows the sidebar shows. Folders come first, as in VS Code; files keep their
 //! order, so chapters stay in reading order inside `OEBPS/text`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use spine_epub::Project;
 
@@ -67,89 +67,46 @@ pub struct Row {
     pub expanded: Option<bool>,
 }
 
-enum Entry {
-    Dir { name: String, path: String, children: Vec<Entry> },
-    File { name: String, node: Node },
+/// A folder in the tree: its subfolders by name, and its files in the order they were added.
+#[derive(Default)]
+struct Dir {
+    /// Zip path of the folder, e.g. `OEBPS/text`. Empty for the root.
+    path: String,
+    dirs: BTreeMap<String, Dir>,
+    files: Vec<(String, Node)>,
 }
 
-/// Inserts the file at `parts` below `parent` (a zip path, empty at the root),
-/// creating its folders on the way.
-fn insert(children: &mut Vec<Entry>, parent: &str, parts: &[&str], node: Node) {
-    let (name, rest) = parts.split_first().expect("a path has at least one part");
-    if rest.is_empty() {
-        children.push(Entry::File {
-            name: (*name).to_string(),
-            node,
-        });
-        return;
-    }
-    let path = if parent.is_empty() {
-        (*name).to_string()
-    } else {
-        format!("{parent}/{name}")
-    };
-    let index = children.iter().position(
-        |e| matches!(e, Entry::Dir { name: n, .. } if n == name),
-    );
-    let index = match index {
-        Some(i) => i,
-        None => {
-            children.push(Entry::Dir {
-                name: (*name).to_string(),
-                path: path.clone(),
-                children: Vec::new(),
-            });
-            children.len() - 1
+impl Dir {
+    /// Inserts the file at `parts` below this folder, creating its folders on the way.
+    fn insert(&mut self, parts: &[&str], node: Node) {
+        let Some((name, rest)) = parts.split_first() else {
+            return;
+        };
+        if rest.is_empty() {
+            self.files.push(((*name).to_string(), node));
+        } else {
+            self.subdir(name).insert(rest, node);
         }
-    };
-    if let Entry::Dir { children, .. } = &mut children[index] {
-        insert(children, &path, rest, node);
     }
-}
 
-/// Folders before files, folders by name, files in the order they were inserted.
-fn order(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| match (a, b) {
-        (Entry::Dir { name: x, .. }, Entry::Dir { name: y, .. }) => {
-            x.to_lowercase().cmp(&y.to_lowercase())
-        }
-        (Entry::Dir { .. }, Entry::File { .. }) => std::cmp::Ordering::Less,
-        (Entry::File { .. }, Entry::Dir { .. }) => std::cmp::Ordering::Greater,
-        (Entry::File { .. }, Entry::File { .. }) => std::cmp::Ordering::Equal,
-    });
-    for entry in entries {
-        if let Entry::Dir { children, .. } = entry {
-            order(children);
+    /// Inserts a folder, and any folders above it, without a file. Existing folders are reused.
+    fn insert_dir(&mut self, parts: &[&str]) {
+        if let Some((name, rest)) = parts.split_first() {
+            self.subdir(name).insert_dir(rest);
         }
     }
-}
 
-/// Inserts a folder, and any folders above it, without a file. Existing folders are reused.
-fn insert_dir(children: &mut Vec<Entry>, parent: &str, parts: &[&str]) {
-    let Some((name, rest)) = parts.split_first() else {
-        return;
-    };
-    let path = if parent.is_empty() {
-        (*name).to_string()
-    } else {
-        format!("{parent}/{name}")
-    };
-    let index = match children
-        .iter()
-        .position(|e| matches!(e, Entry::Dir { name: n, .. } if n == name))
-    {
-        Some(i) => i,
-        None => {
-            children.push(Entry::Dir {
-                name: (*name).to_string(),
-                path: path.clone(),
-                children: Vec::new(),
-            });
-            children.len() - 1
+    /// The subfolder called `name`, created if it is not there yet.
+    fn subdir(&mut self, name: &str) -> &mut Dir {
+        if !self.dirs.contains_key(name) {
+            let path = if self.path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{name}", self.path)
+            };
+            self.dirs.insert(name.to_string(), Dir { path, ..Dir::default() });
         }
-    };
-    if let Entry::Dir { children, .. } = &mut children[index] {
-        insert_dir(children, &path, rest);
+        self.dirs.get_mut(name).expect("inserted above")
     }
 }
 
@@ -157,61 +114,59 @@ fn insert_dir(children: &mut Vec<Entry>, parent: &str, parts: &[&str]) {
 /// Folders listed in `collapsed` (by zip path) show no children. `empty_folders` are
 /// folders the user made that hold no file yet; they show up but are not in the zip.
 pub fn rows(project: &Project, collapsed: &HashSet<String>, empty_folders: &BTreeSet<String>) -> Vec<Row> {
-    let mut top = Vec::new();
-    insert(&mut top, "", &["mimetype"], Node::Generated("mimetype".into()));
-    insert(
-        &mut top,
-        "",
+    let mut top = Dir::default();
+    top.insert(&["mimetype"], Node::Generated("mimetype".into()));
+    top.insert(
         &["META-INF", "container.xml"],
         Node::Generated("META-INF/container.xml".into()),
     );
     for name in ["content.opf", "nav.xhtml", "toc.ncx"] {
-        insert(&mut top, "", &["OEBPS", name], Node::Generated(format!("OEBPS/{name}")));
+        top.insert(&["OEBPS", name], Node::Generated(format!("OEBPS/{name}")));
     }
     for chapter in &project.chapters {
         let zip = format!("OEBPS/{}", chapter.href);
         let parts: Vec<&str> = zip.split('/').collect();
-        insert(&mut top, "", &parts, Node::Chapter(chapter.href.clone()));
+        top.insert(&parts, Node::Chapter(chapter.href.clone()));
     }
     for asset in &project.assets {
         let zip = format!("OEBPS/{}", asset.href);
         let parts: Vec<&str> = zip.split('/').collect();
-        insert(&mut top, "", &parts, Node::Asset(asset.href.clone()));
+        top.insert(&parts, Node::Asset(asset.href.clone()));
     }
     for folder in empty_folders {
         let parts: Vec<&str> = folder.split('/').collect();
-        insert_dir(&mut top, "", &parts);
+        top.insert_dir(&parts);
     }
-    order(&mut top);
     let mut out = Vec::new();
     flatten(&top, 0, collapsed, &mut out);
     out
 }
 
-fn flatten(entries: &[Entry], depth: usize, collapsed: &HashSet<String>, out: &mut Vec<Row>) {
-    for entry in entries {
-        match entry {
-            Entry::File { name, node } => out.push(Row {
-                depth,
-                label: name.clone(),
-                node: node.clone(),
-                icon: icon_for(name),
-                expanded: None,
-            }),
-            Entry::Dir { name, path, children } => {
-                let expanded = !collapsed.contains(path);
-                out.push(Row {
-                    depth,
-                    label: name.clone(),
-                    node: Node::Folder(path.clone()),
-                    icon: Icon::Folder,
-                    expanded: Some(expanded),
-                });
-                if expanded {
-                    flatten(children, depth + 1, collapsed, out);
-                }
-            }
+/// Folders first, by name ignoring case; then files in the order they were added.
+fn flatten(dir: &Dir, depth: usize, collapsed: &HashSet<String>, out: &mut Vec<Row>) {
+    let mut subdirs: Vec<(&String, &Dir)> = dir.dirs.iter().collect();
+    subdirs.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    for (name, sub) in subdirs {
+        let expanded = !collapsed.contains(&sub.path);
+        out.push(Row {
+            depth,
+            label: name.clone(),
+            node: Node::Folder(sub.path.clone()),
+            icon: Icon::Folder,
+            expanded: Some(expanded),
+        });
+        if expanded {
+            flatten(sub, depth + 1, collapsed, out);
         }
+    }
+    for (name, node) in &dir.files {
+        out.push(Row {
+            depth,
+            label: name.clone(),
+            node: node.clone(),
+            icon: icon_for(name),
+            expanded: None,
+        });
     }
 }
 

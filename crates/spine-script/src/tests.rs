@@ -253,13 +253,13 @@ fn base64_reads_and_writes_binary_assets() {
     assert_eq!(reply, Reply::Text("AQID".into()));
 
     apply(&mut p, Request::WriteBase64("images/a.png".into(), "/9g=\n".into())).unwrap();
-    assert_eq!(p.assets[0].data, vec![0xff, 0xd8], "line breaks are ignored");
+    assert_eq!(p.assets[0].bytes().unwrap(), vec![0xff, 0xd8], "line breaks are ignored");
 
     apply(&mut p, Request::WriteBase64("images/a.png".into(), "AQI".into())).unwrap();
-    assert_eq!(p.assets[0].data, vec![1, 2], "padding is optional");
+    assert_eq!(p.assets[0].bytes().unwrap(), vec![1, 2], "padding is optional");
 
     assert!(apply(&mut p, Request::WriteBase64("images/a.png".into(), "!!!".into())).is_err());
-    assert_eq!(p.assets[0].data, vec![1, 2], "bad data changes nothing");
+    assert_eq!(p.assets[0].bytes().unwrap(), vec![1, 2], "bad data changes nothing");
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn a_script_copies_a_binary_asset_with_base64() {
         write_base64("images/copy.png", read_base64("images/a.png"));
         "#,
     );
-    assert_eq!(p.assets.iter().find(|a| a.href == "images/copy.png").unwrap().data, vec![1, 2, 3]);
+    assert_eq!(p.assets.iter().find(|a| a.href == "images/copy.png").unwrap().bytes().unwrap(), vec![1, 2, 3]);
 }
 
 #[test]

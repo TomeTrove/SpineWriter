@@ -7,8 +7,10 @@
 //! in the [`ImportReport`] rather than dropped silently.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::ResolveResult;
@@ -16,7 +18,7 @@ use quick_xml::{NsReader, Reader};
 use spine_doc::{from_xhtml, Block, Document};
 
 use crate::export::{PENDING_ID, RESERVED};
-use crate::project::{Asset, Chapter, Metadata, Project, TocEntry};
+use crate::project::{Asset, AssetData, Chapter, Metadata, Project, Source, TocEntry};
 use crate::EpubError;
 
 const OPF_NS: &str = "http://www.idpf.org/2007/opf";
@@ -35,18 +37,32 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-/// Imports the EPUB at `path`.
+/// Imports the EPUB at `path`. Binary files (images, fonts, audio) are not read
+/// here: they stay in the file and are read when the book needs them.
 pub fn import_epub(path: &Path) -> Result<(Project, ImportReport), EpubError> {
-    import_epub_bytes(&std::fs::read(path)?)
+    let source = Arc::new(Source::of(path)?);
+    let file = BufReader::new(File::open(path)?);
+    import_archive(Box::new(file), Some(source))
 }
 
-/// Imports an EPUB held in memory.
+/// Imports an EPUB held in memory. Every file is kept in memory.
 pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Project, ImportReport), EpubError> {
-    let files = read_archive(bytes)?;
+    import_archive(Box::new(Cursor::new(bytes.to_vec())), None)
+}
+
+/// Either a file or an in-memory buffer; both can be read and seeked.
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+fn import_archive(
+    reader: Box<dyn ReadSeek>,
+    source: Option<Arc<Source>>,
+) -> Result<(Project, ImportReport), EpubError> {
+    let mut files = Archive::new(reader)?;
     let mut report = ImportReport::default();
 
-    let opf_path = find_opf(&files)?;
-    let opf = parse_opf(&text_of(&files, &opf_path, &mut report)?)?;
+    let opf_path = find_opf(&mut files)?;
+    let opf = parse_opf(&text_of(&mut files, &opf_path, &mut report)?)?;
     report.source_version = if opf.version.is_empty() {
         "unknown".into()
     } else {
@@ -63,7 +79,7 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Project, ImportReport), EpubEr
                 .push(format!("{} points outside the book and was skipped", item.href));
             continue;
         };
-        if !files.contains_key(&path) {
+        if !files.has(&path) {
             report.warnings.push(format!(
                 "{} is listed in the manifest but missing from the file",
                 item.href
@@ -190,7 +206,7 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Project, ImportReport), EpubEr
     let mut chapters = Vec::with_capacity(chapter_entries.len());
     for (zip, linear) in &chapter_entries {
         let href = final_of[zip].clone();
-        let xml = text_of(&files, zip, &mut report)?;
+        let xml = text_of(&mut files, zip, &mut report)?;
         let mut doc = match from_xhtml(&xml) {
             Ok(doc) => doc,
             Err(err) => {
@@ -216,13 +232,23 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Project, ImportReport), EpubEr
     let mut assets = Vec::with_capacity(asset_entries.len());
     for (zip, media) in &asset_entries {
         let href = final_of[zip].clone();
-        let bytes = files[zip].clone();
-        let data = if media == "text/css" {
-            rewrite_bytes(bytes, |t| rewrite_css(t, &|r| fix_ref(&final_of, zip, &href, r)))
-        } else if is_markup(media) {
-            rewrite_bytes(bytes, |t| rewrite_attrs(t, &|r| fix_ref(&final_of, zip, &href, r)))
-        } else {
-            bytes
+        let is_text = media == "text/css" || is_markup(media);
+        let data = match &source {
+            // Binary data stays in the .epub until it is needed.
+            Some(source) if !is_text => {
+                let (entry, size) = files.entry(zip)?;
+                AssetData::Zipped { source: source.clone(), entry, size }
+            }
+            _ => {
+                let bytes = files.read(zip)?;
+                AssetData::Memory(if media == "text/css" {
+                    rewrite_bytes(bytes, |t| rewrite_css(t, &|r| fix_ref(&final_of, zip, &href, r)))
+                } else if is_markup(media) {
+                    rewrite_bytes(bytes, |t| rewrite_attrs(t, &|r| fix_ref(&final_of, zip, &href, r)))
+                } else {
+                    bytes
+                })
+            }
         };
         assets.push(Asset {
             href,
@@ -254,12 +280,12 @@ pub fn import_epub_bytes(bytes: &[u8]) -> Result<(Project, ImportReport), EpubEr
     let mut dropped = 0;
     let toc = match (nav, ncx) {
         (Some(nav), _) => {
-            let raw = parse_nav(&text_of(&files, &nav.path, &mut report)?);
+            let raw = parse_nav(&text_of(&mut files, &nav.path, &mut report)?);
             convert_toc(raw, &dir_of(&nav.path), &chapter_final, &mut dropped)
         }
         (None, Some(ncx)) => {
             report.notes.push("Contents read from the EPUB 2 NCX".into());
-            let raw = parse_ncx(&text_of(&files, &ncx.path, &mut report)?);
+            let raw = parse_ncx(&text_of(&mut files, &ncx.path, &mut report)?);
             convert_toc(raw, &dir_of(&ncx.path), &chapter_final, &mut dropped)
         }
         _ => Vec::new(),
@@ -375,26 +401,61 @@ struct Resolved {
     overlay: bool,
 }
 
-fn read_archive(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, EpubError> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut files = HashMap::new();
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
-        if entry.is_dir() {
-            continue;
+/// The files of an EPUB, read on demand. Only the entries the import asks for are
+/// inflated, so a book's images are not read unless they are used.
+struct Archive {
+    zip: zip::ZipArchive<Box<dyn ReadSeek>>,
+    /// Entry name (with `/` separators) to its index in the zip.
+    index: HashMap<String, usize>,
+}
+
+impl Archive {
+    fn new(reader: Box<dyn ReadSeek>) -> Result<Archive, EpubError> {
+        let mut zip = zip::ZipArchive::new(reader)?;
+        let mut index = HashMap::new();
+        for i in 0..zip.len() {
+            let entry = zip.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            index.insert(entry.name().replace('\\', "/"), i);
         }
-        let name = entry.name().replace('\\', "/");
+        Ok(Archive { zip, index })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    fn index_of(&self, name: &str) -> Result<usize, EpubError> {
+        self.index
+            .get(name)
+            .copied()
+            .ok_or_else(|| EpubError::Invalid(format!("missing file {name}")))
+    }
+
+    /// The file's bytes, inflated now.
+    fn read(&mut self, name: &str) -> Result<Vec<u8>, EpubError> {
+        let i = self.index_of(name)?;
+        let mut entry = self.zip.by_index(i)?;
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut data)?;
-        files.insert(name, data);
+        Ok(data)
     }
-    Ok(files)
+
+    /// The name the entry is stored under in the zip, and its size, without reading it.
+    fn entry(&mut self, name: &str) -> Result<(String, u64), EpubError> {
+        let i = self.index_of(name)?;
+        let entry = self.zip.by_index(i)?;
+        Ok((entry.name().to_string(), entry.size()))
+    }
 }
 
 /// The package document: the `container.xml` rootfile, else the first `.opf`.
-fn find_opf(files: &HashMap<String, Vec<u8>>) -> Result<String, EpubError> {
-    if let Some(container) = files.get("META-INF/container.xml") {
-        let xml = String::from_utf8_lossy(container);
+fn find_opf(files: &mut Archive) -> Result<String, EpubError> {
+    if files.has("META-INF/container.xml") {
+        let container = files.read("META-INF/container.xml")?;
+        let xml = String::from_utf8_lossy(&container);
         let mut reader = Reader::from_str(&xml);
         loop {
             match reader.read_event() {
@@ -402,7 +463,7 @@ fn find_opf(files: &HashMap<String, Vec<u8>>) -> Result<String, EpubError> {
                     if let Some(path) = attr(&e, "full-path")
                         .and_then(|p| normalize("", &percent_decode(&p)))
                     {
-                        if files.contains_key(&path) {
+                        if files.has(&path) {
                             return Ok(path);
                         }
                     }
@@ -413,6 +474,7 @@ fn find_opf(files: &HashMap<String, Vec<u8>>) -> Result<String, EpubError> {
         }
     }
     let mut opfs: Vec<&String> = files
+        .index
         .keys()
         .filter(|k| k.to_ascii_lowercase().ends_with(".opf"))
         .collect();
@@ -1153,15 +1215,9 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// Decodes an archive file, reporting a conversion when it was not UTF-8.
-fn text_of(
-    files: &HashMap<String, Vec<u8>>,
-    path: &str,
-    report: &mut ImportReport,
-) -> Result<String, EpubError> {
-    let bytes = files
-        .get(path)
-        .ok_or_else(|| EpubError::Invalid(format!("missing file {path}")))?;
-    let (text, converted) = decode_text(bytes);
+fn text_of(files: &mut Archive, path: &str, report: &mut ImportReport) -> Result<String, EpubError> {
+    let bytes = files.read(path)?;
+    let (text, converted) = decode_text(&bytes);
     if let Some(encoding) = converted {
         report
             .notes
@@ -1633,7 +1689,7 @@ mod tests {
         );
 
         let css = project.assets.iter().find(|a| a.href == "styles/site.css").unwrap();
-        assert!(String::from_utf8_lossy(&css.data).contains("url(../images/cover-art.jpg)"));
+        assert!(String::from_utf8_lossy(&css.bytes().unwrap()).contains("url(../images/cover-art.jpg)"));
 
         let chapter = &project.chapters[0].document;
         assert_eq!(chapter.stylesheets, ["../styles/site.css"]);

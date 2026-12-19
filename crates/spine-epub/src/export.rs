@@ -1,12 +1,13 @@
 //! Packages a [`Project`] as an EPUB 3 file (with an EPUB 2 NCX for older readers).
 
-use crate::project::{Asset, Chapter, Project, TocEntry};
+use crate::project::{Asset, AssetData, Chapter, Project, TocEntry};
 use crate::EpubError;
 use quick_xml::escape::escape;
 use spine_doc::{to_xhtml, Block};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Seek, Write};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -58,11 +59,42 @@ pub fn write_epub<W: Write + Seek>(project: &Project, out: W) -> Result<W, EpubE
         zip.start_file(format!("OEBPS/{path}"), deflated)?;
         zip.write_all(text.as_bytes())?;
     }
+    // Each source .epub is opened once, however many of its assets are copied.
+    let mut sources: HashMap<PathBuf, zip::ZipArchive<BufReader<File>>> = HashMap::new();
     for asset in &project.assets {
         zip.start_file(format!("OEBPS/{}", asset.href), deflated)?;
-        zip.write_all(&asset.data)?;
+        copy_asset(asset, &mut zip, &mut sources)?;
     }
     Ok(zip.finish()?)
+}
+
+/// Streams an asset's bytes into the book being written. Assets still inside an
+/// `.epub` are copied from it entry by entry, and spilled ones from their file, so
+/// neither is held in memory whole.
+fn copy_asset<W: Write>(
+    asset: &Asset,
+    out: &mut W,
+    sources: &mut HashMap<PathBuf, zip::ZipArchive<BufReader<File>>>,
+) -> Result<(), EpubError> {
+    match &asset.data {
+        AssetData::Memory(bytes) => out.write_all(bytes)?,
+        AssetData::Spilled { path, .. } => {
+            std::io::copy(&mut File::open(path)?, out)?;
+        }
+        AssetData::Zipped { source, entry, .. } => {
+            source.check()?;
+            if !sources.contains_key(&source.path) {
+                let archive = zip::ZipArchive::new(BufReader::new(File::open(&source.path)?))?;
+                sources.insert(source.path.clone(), archive);
+            }
+            let archive = sources
+                .get_mut(&source.path)
+                .ok_or_else(|| EpubError::Invalid("source file not open".into()))?;
+            let mut item = archive.by_name(entry)?;
+            std::io::copy(&mut item, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// Gives the book a permanent identifier if it has none. Writing a book without

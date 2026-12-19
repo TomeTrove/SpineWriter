@@ -487,13 +487,13 @@ impl Reader {
     /// format GPUI can show (such as a font).
     fn image_for(&mut self, href: &str, cx: &App) -> Option<Arc<Image>> {
         let format = format_for(href)?;
-        let len = self.with_asset(href, cx, |a| a.data.len())?;
+        let len = self.with_asset(href, cx, |a| a.len() as usize)?;
         if let Some((cached_len, image)) = self.images.get(href) {
             if *cached_len == len {
                 return Some(image.clone());
             }
         }
-        let bytes = self.with_asset(href, cx, |a| a.data.clone())?;
+        let bytes = self.with_asset(href, cx, |a| a.bytes().ok().map(|b| b.into_owned()))??;
         let image = Arc::new(Image::from_bytes(format, bytes));
         self.images.insert(href.to_string(), (len, image.clone()));
         Some(image)

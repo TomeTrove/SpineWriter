@@ -19,3 +19,14 @@ spine-script = { path = "crates/spine-script" }
 # vendor/xattr is the same release with that one constant mapped to ENODATA.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+
+# Dependencies (zip inflate, XML parsing, regex, gpui) run optimised even in
+# debug builds, so opening a large EPUB is not 10-30x slower than it needs to be.
+# Our other crates stay unoptimised so incremental builds stay fast.
+[profile.dev.package."*"]
+opt-level = 3
+
+# The app's own code runs per frame (the explorer, the editors), so it gets light
+# optimisation too. Still fast to build, and debugging stays possible.
+[profile.dev.package.spinewriter]
+opt-level = 1

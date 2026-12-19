@@ -110,6 +110,16 @@ pub struct Source {
 }
 
 /// The text of a text asset, or `None` for binary data (anything not UTF-8, or with NUL bytes).
+/// Whether a file name is that of a text format, so a file still in the `.epub` is worth reading.
+fn text_named(href: &str) -> bool {
+    let ext = href.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "css" | "txt" | "md" | "markdown" | "js" | "json" | "svg" | "xml" | "html" | "htm"
+            | "xhtml" | "opf" | "ncx" | "smil" | "vtt" | "csv"
+    )
+}
+
 fn text_of(data: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(data).ok()?;
     (!text.contains('\0')).then(|| text.to_string())
@@ -197,7 +207,11 @@ impl Workspace {
                     return None;
                 }
                 let asset = self.project.assets.iter().find(|a| a.href == *href)?;
-                text_of(&asset.data)
+                // A binary file still inside the .epub is not read just to be searched.
+                if matches!(asset.data, spine_epub::AssetData::Zipped { .. }) && !text_named(href) {
+                    return None;
+                }
+                text_of(&asset.bytes().ok()?)
             }
             Target::Package(path) => spine_epub::package_file(&self.project, path),
         }
@@ -286,7 +300,7 @@ impl Workspace {
                     return Ok(());
                 }
                 if let Some(asset) = self.project.assets.iter_mut().find(|a| a.href == *href) {
-                    asset.data = new.as_bytes().to_vec();
+                    asset.set_bytes(new.as_bytes().to_vec());
                 }
             }
             Target::Package(path) => {

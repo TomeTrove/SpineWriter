@@ -3,7 +3,7 @@
 //! cargo run -p spine-epub --example sample -- <output.epub>
 
 use spine_doc::{Block, Document, Marks, Run};
-use spine_epub::{export_epub, Asset, Chapter, Metadata, Project};
+use spine_epub::{export_epub, Asset, AssetData, Chapter, Metadata, Project};
 use std::path::PathBuf;
 
 const COVER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900" viewBox="0 0 600 900">
@@ -114,12 +114,12 @@ fn main() {
             Asset {
                 href: "images/cover.svg".into(),
                 media_type: None,
-                data: COVER_SVG.as_bytes().to_vec(),
+                data: AssetData::Memory(COVER_SVG.as_bytes().to_vec()),
             },
             Asset {
                 href: "styles/book.css".into(),
                 media_type: None,
-                data: BOOK_CSS.as_bytes().to_vec(),
+                data: AssetData::Memory(BOOK_CSS.as_bytes().to_vec()),
             },
         ],
         cover: Some("images/cover.svg".into()),
