@@ -137,3 +137,23 @@ fn non_generated_paths_are_refused() {
     let mut p = project();
     assert!(apply_package_file(&mut p, "OEBPS/text/one.xhtml", "<x/>").is_err());
 }
+
+#[test]
+fn opf_edits_keep_package_structure_that_the_form_does_not_show() {
+    let mut p = project();
+    p.metadata.package.page_direction = Some("rtl".into());
+    p.metadata.package.spine_properties = vec![("text/one.xhtml".into(), "page-spread-left".into())];
+    let before = p.metadata.package.clone();
+    let text = package_file(&p, "OEBPS/content.opf").unwrap();
+    assert!(text.contains("page-progression-direction=\"rtl\""), "{text}");
+
+    // Unchanged text leaves the structure alone.
+    apply_package_file(&mut p, "OEBPS/content.opf", &text).unwrap();
+    assert_eq!(p.metadata.package, before);
+
+    // An edited direction is read back into the model.
+    let edited = text.replace("page-progression-direction=\"rtl\"", "page-progression-direction=\"ltr\"");
+    apply_package_file(&mut p, "OEBPS/content.opf", &edited).unwrap();
+    assert_eq!(p.metadata.package.page_direction.as_deref(), Some("ltr"));
+    assert_eq!(p.metadata.package.spine_properties, before.spine_properties);
+}

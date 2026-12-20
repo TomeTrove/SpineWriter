@@ -27,6 +27,56 @@ pub struct Metadata {
     /// Dublin Core elements this editor does not model (e.g. `dc:source`),
     /// kept as `(element name, text)` so importing a book loses nothing.
     pub extra: Vec<(String, String)>,
+    /// Other package metadata this editor does not model, such as
+    /// `<meta property="media:duration">`. Kept so it survives import and export.
+    pub other: Vec<MetaItem>,
+    /// The `prefix` attribute of the package element, which declares the
+    /// property prefixes that `other` may use.
+    pub prefix: Option<String>,
+    /// Package structure beyond the model: reading direction, read-aloud and fallback
+    /// links, spine properties, `<bindings>` and `<collection>`.
+    pub package: PackageExtras,
+}
+
+/// What the package says beyond the model. Every file is named by its href, never by its
+/// manifest id, because export renumbers the ids.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PackageExtras {
+    /// The spine's `page-progression-direction`, e.g. `rtl`.
+    pub page_direction: Option<String>,
+    /// A manifest item's `media-overlay` or `fallback`, linking it to another file.
+    pub links: Vec<ItemLink>,
+    /// Each spine file's `properties` (e.g. `page-spread-left`), by href.
+    pub spine_properties: Vec<(String, String)>,
+    /// The `<bindings>` element as written, if the book has one.
+    pub bindings: Option<String>,
+    /// Each `<collection>` element as written.
+    pub collections: Vec<String>,
+}
+
+/// One manifest attribute that names another manifest item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemLink {
+    /// Href of the file that carries the attribute.
+    pub item: String,
+    /// `media-overlay` or `fallback`.
+    pub attr: String,
+    /// Href of the file it names.
+    pub target: String,
+}
+
+/// One package metadata element the editor does not model, kept as written.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MetaItem {
+    /// The element name, e.g. `meta` or `link`.
+    pub name: String,
+    /// Attributes other than `refines`, in order.
+    pub attrs: Vec<(String, String)>,
+    /// The text inside the element, if any.
+    pub text: String,
+    /// The href of the manifest item this element refines (`refines="#id"`). An href
+    /// rather than an id, so it still points at the right file after ids are renumbered.
+    pub refines: Option<String>,
 }
 
 impl Default for Metadata {
@@ -42,6 +92,9 @@ impl Default for Metadata {
             rights: None,
             subjects: Vec::new(),
             extra: Vec::new(),
+            other: Vec::new(),
+            prefix: None,
+            package: PackageExtras::default(),
         }
     }
 }

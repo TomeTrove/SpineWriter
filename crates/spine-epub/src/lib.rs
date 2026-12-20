@@ -12,7 +12,8 @@ pub use export::{
 };
 pub use import::{apply_package_file, import_epub, import_epub_bytes, ImportReport};
 pub use project::{
-    Asset, AssetData, Chapter, Metadata, Project, Source, SpineSlot, TocEntry, SPILL_THRESHOLD,
+    Asset, AssetData, Chapter, ItemLink, Metadata, PackageExtras, Project, Source, SpineSlot, TocEntry,
+    SPILL_THRESHOLD,
 };
 pub use validate::{parse_line, validate_epub, Issue, Severity, ValidationReport};
 

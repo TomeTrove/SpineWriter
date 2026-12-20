@@ -18,7 +18,9 @@ use quick_xml::{NsReader, Reader};
 use spine_doc::{from_xhtml, Block, Document};
 
 use crate::export::{PENDING_ID, RESERVED};
-use crate::project::{Asset, AssetData, Chapter, Metadata, Project, Source, SpineSlot, TocEntry};
+use crate::project::{
+    Asset, AssetData, Chapter, ItemLink, MetaItem, Metadata, PackageExtras, Project, Source, SpineSlot, TocEntry,
+};
 use crate::EpubError;
 
 const OPF_NS: &str = "http://www.idpf.org/2007/opf";
@@ -93,7 +95,6 @@ fn import_archive(
             path,
             media_type: item.media_type.clone(),
             properties: item.properties.clone(),
-            overlay: item.overlay,
         });
     }
     let by_id: HashMap<&str, &Resolved> = items.iter().map(|i| (i.id.as_str(), i)).collect();
@@ -332,6 +333,17 @@ fn import_archive(
         .map(|(_, text)| text.clone());
     report.warnings.extend(warnings_meta);
 
+    let final_by_id: HashMap<&str, &str> = items
+        .iter()
+        .filter_map(|i| final_of.get(&i.path).map(|f| (i.id.as_str(), f.as_str())))
+        .collect();
+    let href_of = |id: &str| final_by_id.get(id).map(|h| h.to_string());
+    let (package, missing) = package_from(&opf, &href_of);
+    let links_kept = package.links.len();
+    let mut other = opf.other;
+    link_refines(&mut other, &href_of);
+    let kept = other.len();
+
     let metadata = Metadata {
         title,
         authors: opf.authors,
@@ -343,6 +355,9 @@ fn import_archive(
         rights: opf.rights,
         subjects: opf.subjects,
         extra: opf.extra,
+        other,
+        prefix: opf.prefix,
+        package,
     };
 
     // 10. Notes and warnings about what the report must say.
@@ -364,21 +379,26 @@ fn import_archive(
             if opf.guide_other == 1 { "y" } else { "ies" }
         ));
     }
-    if !opf.dropped.is_empty() {
+    if links_kept > 0 {
+        report.notes.push(format!(
+            "{links_kept} link(s) between files kept (read-aloud timing and fallbacks)"
+        ));
+    }
+    if missing > 0 {
         report.warnings.push(format!(
-            "metadata not modelled and dropped: {}",
-            opf.dropped.join(", ")
+            "{missing} read-aloud or fallback link(s) named a file that is not in the book and were dropped"
+        ));
+    }
+    if kept > 0 {
+        report.notes.push(format!(
+            "{kept} other package metadata entr{} kept; {} edited in the package source",
+            if kept == 1 { "y" } else { "ies" },
+            if kept == 1 { "it is" } else { "they are" }
         ));
     }
     if opf.fixed_layout {
         report.warnings.push(
             "this is a fixed-layout book: page layout settings are kept as files but not edited"
-                .into(),
-        );
-    }
-    if items.iter().any(|i| i.overlay) {
-        report.warnings.push(
-            "media overlays (read-aloud timing) are kept as files but are not linked to the text"
                 .into(),
         );
     }
@@ -404,7 +424,6 @@ struct Resolved {
     path: String,
     media_type: String,
     properties: String,
-    overlay: bool,
 }
 
 /// A chapter whose bytes have been read, waiting to be parsed.
@@ -575,7 +594,12 @@ struct Opf {
     rights: Option<String>,
     subjects: Vec<String>,
     extra: Vec<(String, String)>,
-    dropped: Vec<String>,
+    other: Vec<MetaItem>,
+    prefix: Option<String>,
+    page_direction: Option<String>,
+    spine_props: Vec<(String, String)>,
+    bindings: Option<String>,
+    collections: Vec<String>,
     fixed_layout: bool,
     manifest: Vec<ManifestItem>,
     spine: Vec<(String, bool)>,
@@ -590,13 +614,84 @@ struct ManifestItem {
     href: String,
     media_type: String,
     properties: String,
-    overlay: bool,
+    overlay: Option<String>,
+    fallback: Option<String>,
+}
+
+/// A `<bindings>` or `<collection>` element being read, kept as written.
+struct RawOpen {
+    name: String,
+    start: usize,
+    depth: usize,
 }
 
 /// A metadata element whose text is still being read.
 enum Capture {
     Dc { name: String, id: String },
-    Meta(String),
+    Meta(MetaItem),
+}
+
+/// A metadata element as written. Its `refines` is kept as the id it names until the
+/// manifest is known; a `refines` that is not an `#id` reference stays among the attributes.
+fn meta_item(name: &str, e: &BytesStart) -> MetaItem {
+    let mut item = MetaItem { name: name.to_string(), ..Default::default() };
+    for a in e.attributes().flatten() {
+        let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+        let value = a.unescape_value().map(|v| v.into_owned()).unwrap_or_default();
+        match (key.as_str(), value.strip_prefix('#')) {
+            ("refines", Some(id)) => item.refines = Some(id.to_string()),
+            _ => item.attrs.push((key, value)),
+        }
+    }
+    item
+}
+
+/// The package structure beyond the model, with every file named by its href. `href_of`
+/// gives the href of a manifest id, or `None` when the book does not have that file. Also
+/// returns how many links named a file the book does not have.
+fn package_from(opf: &Opf, href_of: &dyn Fn(&str) -> Option<String>) -> (PackageExtras, usize) {
+    let mut links = Vec::new();
+    let mut missing = 0;
+    for item in &opf.manifest {
+        let Some(item_href) = href_of(&item.id) else {
+            continue;
+        };
+        for (attr, target) in [("media-overlay", &item.overlay), ("fallback", &item.fallback)] {
+            let Some(target_id) = target else {
+                continue;
+            };
+            match href_of(target_id) {
+                Some(target) => links.push(ItemLink { item: item_href.clone(), attr: attr.into(), target }),
+                None => missing += 1,
+            }
+        }
+    }
+    let spine_properties = opf
+        .spine_props
+        .iter()
+        .filter_map(|(idref, props)| href_of(idref).map(|href| (href, props.clone())))
+        .collect();
+    let package = PackageExtras {
+        page_direction: opf.page_direction.clone(),
+        links,
+        spine_properties,
+        bindings: opf.bindings.clone(),
+        collections: opf.collections.clone(),
+    };
+    (package, missing)
+}
+
+/// Turns each `refines` id in `other` into the href `href_of` gives it. An id that has no
+/// href stays in the attributes as written, so the element is kept even then.
+fn link_refines(other: &mut [MetaItem], href_of: &dyn Fn(&str) -> Option<String>) {
+    for item in other.iter_mut() {
+        if let Some(id) = item.refines.take() {
+            match href_of(&id) {
+                Some(href) => item.refines = Some(href),
+                None => item.attrs.push(("refines".into(), format!("#{id}"))),
+            }
+        }
+    }
 }
 
 fn parse_opf(xml: &str) -> Result<Opf, EpubError> {
@@ -605,12 +700,45 @@ fn parse_opf(xml: &str) -> Result<Opf, EpubError> {
     reader.config_mut().trim_text(true);
     let mut in_metadata = false;
     let mut capture: Option<(Capture, String, String)> = None;
+    let mut raw: Option<RawOpen> = None;
     loop {
+        let before = reader.buffer_position() as usize;
         let (ns, event) = reader
             .read_resolved_event()
             .map_err(|e| EpubError::Invalid(format!("package document is not well-formed: {e}")))?;
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        // Inside a kept element, only its depth is tracked; the element is kept as written.
+        if let Some(open_raw) = raw.as_mut() {
+            match event {
+                Event::Start(_) => open_raw.depth += 1,
+                Event::End(_) => {
+                    open_raw.depth -= 1;
+                    if open_raw.depth == 0 {
+                        let done = raw.take().expect("a kept element is open");
+                        keep_raw(&mut opf, &done.name, &xml[done.start..reader.buffer_position() as usize]);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // A `<bindings>` or `<collection>` directly in the package.
+        if let Event::Start(e) | Event::Empty(e) = &event {
+            let local = e.local_name();
+            let kept_name = matches!(local.as_ref(), b"bindings" | b"collection");
+            if kept_name && (ns_is(&ns, OPF_NS) || matches!(ns, ResolveResult::Unbound)) {
+                let name = String::from_utf8_lossy(local.as_ref()).into_owned();
+                if matches!(event, Event::Empty(_)) {
+                    keep_raw(&mut opf, &name, &xml[before..reader.buffer_position() as usize]);
+                } else {
+                    raw = Some(RawOpen { name, start: before, depth: 1 });
+                }
+                continue;
+            }
+        }
         match event {
-            Event::Eof => break,
             Event::Start(e) => open(&e, &ns, &mut opf, &mut in_metadata, &mut capture, true),
             Event::Empty(e) => open(&e, &ns, &mut opf, &mut in_metadata, &mut capture, false),
             Event::Text(t) => {
@@ -633,6 +761,17 @@ fn parse_opf(xml: &str) -> Result<Opf, EpubError> {
         }
     }
     Ok(opf)
+}
+
+/// Keeps a `<bindings>` or `<collection>` element as the text it was written as.
+fn keep_raw(opf: &mut Opf, name: &str, text: &str) {
+    // The text is kept from the element's own start, so the whitespace before it is dropped.
+    let text = text.trim().to_string();
+    if name == "bindings" {
+        opf.bindings = Some(text);
+    } else {
+        opf.collections.push(text);
+    }
 }
 
 fn open(
@@ -666,33 +805,45 @@ fn open(
         "package" => {
             opf.version = attr(e, "version").unwrap_or_default();
             opf.unique_id = attr(e, "unique-identifier").unwrap_or_default();
+            opf.prefix = attr(e, "prefix");
         }
         "metadata" if start => *in_metadata = true,
         "meta" if *in_metadata => {
             if let Some(name) = attr(e, "name") {
                 if name == "cover" {
                     opf.cover_meta = attr(e, "content");
-                }
-            } else if let Some(prop) = attr(e, "property") {
-                if start {
-                    *capture = Some((Capture::Meta(prop), local, String::new()));
                 } else {
-                    finish(Capture::Meta(prop), "", opf);
+                    opf.other.push(meta_item("meta", e));
+                }
+            } else if attr(e, "property").is_some() {
+                let item = meta_item("meta", e);
+                if start {
+                    *capture = Some((Capture::Meta(item), local, String::new()));
+                } else {
+                    finish(Capture::Meta(item), "", opf);
                 }
             }
         }
+        "link" if *in_metadata => opf.other.push(meta_item("link", e)),
         "item" => opf.manifest.push(ManifestItem {
             id: attr(e, "id").unwrap_or_default(),
             href: attr(e, "href").unwrap_or_default(),
             media_type: attr(e, "media-type").unwrap_or_default(),
             properties: attr(e, "properties").unwrap_or_default(),
-            overlay: attr(e, "media-overlay").is_some(),
+            overlay: attr(e, "media-overlay"),
+            fallback: attr(e, "fallback"),
         }),
-        "itemref" => opf.spine.push((
-            attr(e, "idref").unwrap_or_default(),
-            attr(e, "linear").as_deref() != Some("no"),
-        )),
-        "spine" => opf.spine_toc = attr(e, "toc"),
+        "itemref" => {
+            let idref = attr(e, "idref").unwrap_or_default();
+            if let Some(props) = attr(e, "properties") {
+                opf.spine_props.push((idref.clone(), props));
+            }
+            opf.spine.push((idref, attr(e, "linear").as_deref() != Some("no")));
+        }
+        "spine" => {
+            opf.spine_toc = attr(e, "toc");
+            opf.page_direction = attr(e, "page-progression-direction");
+        }
         "reference" => {
             if attr(e, "type").as_deref() == Some("cover") {
                 opf.guide_cover = attr(e, "href");
@@ -725,17 +876,26 @@ fn finish(kind: Capture, text: &str, opf: &mut Opf) {
                     if other.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                         opf.extra.push((format!("dc:{other}"), text));
                     } else {
-                        opf.dropped.push(format!("dc:{other}"));
+                        opf.other.push(MetaItem {
+                            name: format!("dc:{other}"),
+                            text,
+                            ..Default::default()
+                        });
                     }
                 }
             }
         }
-        Capture::Meta(prop) => {
-            if prop == "rendition:layout" {
-                opf.fixed_layout |= text == "pre-paginated";
-            } else if prop != "dcterms:modified" {
-                opf.dropped.push(prop);
+        Capture::Meta(mut item) => {
+            let prop = item.attrs.iter().find(|(k, _)| k == "property").map(|(_, v)| v.as_str());
+            // The modified date is written again on every export, so it is not kept.
+            if prop == Some("dcterms:modified") {
+                return;
             }
+            if prop == Some("rendition:layout") {
+                opf.fixed_layout |= text == "pre-paginated";
+            }
+            item.text = text.to_string();
+            opf.other.push(item);
         }
     }
 }
@@ -1427,6 +1587,14 @@ fn apply_opf(project: &mut Project, opf: Opf) -> Result<(), EpubError> {
         .map(|(_, text)| text.clone())
         .filter(|text| text.as_str() != PENDING_ID);
 
+    let manifest_href: HashMap<&str, &str> = opf
+        .manifest
+        .iter()
+        .map(|item| (item.id.as_str(), item.href.as_str()))
+        .collect();
+    let mut other = opf.other.clone();
+    link_refines(&mut other, &|id| manifest_href.get(id).map(|h| h.to_string()));
+
     let m = &mut project.metadata;
     m.title = title;
     m.language = opf.language.clone().unwrap_or_else(|| m.language.clone());
@@ -1438,6 +1606,9 @@ fn apply_opf(project: &mut Project, opf: Opf) -> Result<(), EpubError> {
     m.rights = opf.rights.clone();
     m.subjects = opf.subjects.clone();
     m.extra = opf.extra.clone();
+    m.other = other;
+    m.prefix = opf.prefix.clone();
+    m.package = package_from(&opf, &|id| manifest_href.get(id).map(|h| h.to_string())).0;
 
     let cover = opf
         .manifest
@@ -1856,3 +2027,109 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    const OPF: &str = r##"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id" prefix="calibre: http://calibre.example/">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>T</dc:title>
+<dc:source>Print</dc:source>
+<meta property="media:duration" refines="#s1">0:01:00</meta>
+<meta property="media:narrator">Ann</meta>
+<meta property="calibre:series_index">2.0</meta>
+<meta property="dcterms:modified">2024-01-01T00:00:00Z</meta>
+<meta name="cover" content="c"/>
+<meta name="custom" content="x"/>
+<link rel="record" href="x.xml"/>
+</metadata>
+<manifest><item id="s1" href="media/a.smil" media-type="application/smil+xml"/></manifest>
+<spine><itemref idref="s1"/></spine>
+</package>"##;
+
+    #[test]
+    fn unmodelled_metadata_is_kept_with_its_attributes() {
+        let opf = parse_opf(OPF).unwrap();
+        assert_eq!(opf.prefix.as_deref(), Some("calibre: http://calibre.example/"));
+        let names: Vec<&str> = opf.other.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["meta", "meta", "meta", "meta", "link"]);
+        assert_eq!(opf.extra, [("dc:source".to_string(), "Print".to_string())]);
+        let duration = &opf.other[0];
+        assert_eq!(duration.refines.as_deref(), Some("s1"));
+        assert_eq!(duration.text, "0:01:00");
+        assert!(duration.attrs.iter().any(|(k, v)| k == "property" && v == "media:duration"));
+        assert_eq!(
+            opf.other[3].attrs,
+            vec![("name".to_string(), "custom".to_string()), ("content".to_string(), "x".to_string())]
+        );
+    }
+
+    #[test]
+    fn refines_becomes_the_file_href_or_stays_verbatim() {
+        let mut other = parse_opf(OPF).unwrap().other;
+        link_refines(&mut other, &|id| (id == "s1").then(|| "media/a.smil".to_string()));
+        assert_eq!(other[0].refines.as_deref(), Some("media/a.smil"));
+
+        let mut dangling = vec![MetaItem { name: "meta".into(), refines: Some("gone".into()), ..Default::default() }];
+        link_refines(&mut dangling, &|_| None);
+        assert_eq!(dangling[0].refines, None);
+        assert_eq!(dangling[0].attrs, vec![("refines".to_string(), "#gone".to_string())]);
+    }
+
+    const PACKAGE: &str = r##"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title></metadata>
+<manifest>
+<item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml" media-overlay="s1"/>
+<item id="s1" href="media/c1.smil" media-type="application/smil+xml" fallback="f1"/>
+<item id="f1" href="media/fallback.png" media-type="image/png"/>
+</manifest>
+<spine page-progression-direction="rtl"><itemref idref="c1" properties="page-spread-left"/></spine>
+<collection role="index"><metadata><link rel="x" href="a.xhtml"/></metadata><collection role="inner"><link/></collection></collection>
+<bindings><mediaType media-type="x/y" handler="h"/></bindings>
+</package>"##;
+
+    #[test]
+    fn package_structure_is_kept_by_href() {
+        let opf = parse_opf(PACKAGE).unwrap();
+        assert_eq!(opf.page_direction.as_deref(), Some("rtl"));
+        assert_eq!(opf.spine_props, [("c1".to_string(), "page-spread-left".to_string())]);
+        assert_eq!(opf.collections.len(), 1);
+        assert!(opf.collections[0].starts_with("<collection role=\"index\">"), "{:?}", opf.collections);
+        assert!(opf.collections[0].ends_with("</collection>"));
+        assert!(opf.collections[0].contains("<collection role=\"inner\">"));
+        assert_eq!(
+            opf.bindings.as_deref(),
+            Some("<bindings><mediaType media-type=\"x/y\" handler=\"h\"/></bindings>")
+        );
+
+        let href_of = |id: &str| opf.manifest.iter().find(|i| i.id == id).map(|i| i.href.clone());
+        let (package, missing) = package_from(&opf, &href_of);
+        assert_eq!(missing, 0);
+        assert_eq!(
+            package.links,
+            vec![
+                ItemLink {
+                    item: "text/c1.xhtml".into(),
+                    attr: "media-overlay".into(),
+                    target: "media/c1.smil".into(),
+                },
+                ItemLink {
+                    item: "media/c1.smil".into(),
+                    attr: "fallback".into(),
+                    target: "media/fallback.png".into(),
+                },
+            ]
+        );
+        assert_eq!(package.spine_properties, [("text/c1.xhtml".to_string(), "page-spread-left".to_string())]);
+        assert_eq!(package.page_direction.as_deref(), Some("rtl"));
+
+        // A link whose target the book does not have is counted, not kept.
+        let (package, missing) = package_from(&opf, &|id: &str| (id != "f1").then(|| id.to_string()));
+        assert_eq!(missing, 1);
+        assert_eq!(package.links.len(), 1);
+    }
+}
+

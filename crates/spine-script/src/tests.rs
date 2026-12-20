@@ -650,3 +650,37 @@ fn the_book_refuses_prompts_when_asked_directly() {
     assert_eq!(apply(&mut p, Request::Confirm("ok?".into())).unwrap_err(), "prompts need the editor");
 }
 
+
+fn with_package_links(mut p: Project) -> Project {
+    p.assets.push(Asset { media_type: Some("application/smil+xml".into()), ..Asset::new("media/one.smil", b"<smil/>".to_vec()) });
+    p.metadata.package.links = vec![spine_epub::ItemLink {
+        item: "text/one.xhtml".into(),
+        attr: "media-overlay".into(),
+        target: "media/one.smil".into(),
+    }];
+    p.metadata.package.spine_properties = vec![("text/two.xhtml".into(), "page-spread-right".into())];
+    p
+}
+
+#[test]
+fn moving_a_file_retargets_package_links_and_spine_properties() {
+    let mut p = with_package_links(book());
+    apply(&mut p, Request::Move("text/one.xhtml".into(), "text/intro.xhtml".into())).unwrap();
+    apply(&mut p, Request::Move("media/one.smil".into(), "media/intro.smil".into())).unwrap();
+    apply(&mut p, Request::Move("text/two.xhtml".into(), "text/end.xhtml".into())).unwrap();
+    let links = &p.metadata.package.links;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].item, "text/intro.xhtml");
+    assert_eq!(links[0].target, "media/intro.smil");
+    assert_eq!(p.metadata.package.spine_properties, [("text/end.xhtml".to_string(), "page-spread-right".to_string())]);
+}
+
+#[test]
+fn deleting_a_file_drops_its_package_links_and_spine_properties() {
+    let mut p = with_package_links(book());
+    apply(&mut p, Request::Delete("media/one.smil".into())).unwrap();
+    assert!(p.metadata.package.links.is_empty());
+    assert_eq!(p.metadata.package.spine_properties.len(), 1);
+    apply(&mut p, Request::Delete("text/two.xhtml".into())).unwrap();
+    assert!(p.metadata.package.spine_properties.is_empty());
+}

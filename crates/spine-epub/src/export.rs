@@ -401,8 +401,9 @@ fn content_opf(
     let m = &project.metadata;
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    let prefix = m.prefix.as_ref().map(|p| format!(" prefix=\"{}\"", esc(p))).unwrap_or_default();
     s.push_str(&format!(
-        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\" xml:lang=\"{}\">\n",
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\" xml:lang=\"{}\"{prefix}>\n",
         esc(&m.language)
     ));
     s.push_str("<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n");
@@ -436,6 +437,23 @@ fn content_opf(
     for (name, text) in &m.extra {
         s.push_str(&format!("<{name}>{}</{name}>\n", esc(text)));
     }
+    for item in &m.other {
+        // An element that refines a file the book no longer has has nothing to point at, so
+        // it is left out.
+        let refines = match &item.refines {
+            None => String::new(),
+            Some(href) => match manifest.iter().find(|i| i.href == *href) {
+                Some(target) => format!(" refines=\"#{}\"", target.id),
+                None => continue,
+            },
+        };
+        let attrs: String = item.attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", esc(v))).collect();
+        if item.text.is_empty() {
+            s.push_str(&format!("<{}{attrs}{refines}/>\n", item.name));
+        } else {
+            s.push_str(&format!("<{0}{attrs}{refines}>{1}</{0}>\n", item.name, esc(&item.text)));
+        }
+    }
     s.push_str(&format!(
         "<meta property=\"dcterms:modified\">{modified}</meta>\n"
     ));
@@ -443,25 +461,55 @@ fn content_opf(
         // EPUB 2 style cover pointer, still read by some older readers.
         s.push_str(&format!("<meta name=\"cover\" content=\"{}\"/>\n", cover.id));
     }
+    let pkg = &m.package;
     s.push_str("</metadata>\n<manifest>\n");
     for item in manifest {
         let props = match &item.properties {
             Some(p) => format!(" properties=\"{p}\""),
             None => String::new(),
         };
+        // Links name their target by its current manifest id, so they follow renumbering.
+        let links: String = pkg
+            .links
+            .iter()
+            .filter(|l| l.item == item.href)
+            .filter_map(|l| {
+                manifest
+                    .iter()
+                    .find(|t| t.href == l.target)
+                    .map(|t| format!(" {}=\"{}\"", l.attr, t.id))
+            })
+            .collect();
         s.push_str(&format!(
-            "<item id=\"{}\" href=\"{}\" media-type=\"{}\"{props}/>\n",
+            "<item id=\"{}\" href=\"{}\" media-type=\"{}\"{props}{links}/>\n",
             item.id,
             esc(&item.href),
             item.media_type
         ));
     }
-    s.push_str("</manifest>\n<spine toc=\"ncx\">\n");
+    let direction = pkg
+        .page_direction
+        .as_ref()
+        .map(|d| format!(" page-progression-direction=\"{}\"", esc(d)))
+        .unwrap_or_default();
+    s.push_str(&format!("</manifest>\n<spine toc=\"ncx\"{direction}>\n"));
     for item in spine {
         let linear = if item.linear { "" } else { " linear=\"no\"" };
-        s.push_str(&format!("<itemref idref=\"{}\"{linear}/>\n", item.id));
+        let props = pkg
+            .spine_properties
+            .iter()
+            .find(|(href, _)| *href == item.href)
+            .map(|(_, p)| format!(" properties=\"{}\"", esc(p)))
+            .unwrap_or_default();
+        s.push_str(&format!("<itemref idref=\"{}\"{props}{linear}/>\n", item.id));
     }
-    s.push_str("</spine>\n</package>\n");
+    s.push_str("</spine>\n");
+    // Kept as written, after the spine.
+    for raw in pkg.bindings.iter().chain(pkg.collections.iter()) {
+        s.push_str(raw);
+        s.push('\n');
+    }
+    s.push_str("</package>\n");
     s
 }
 
@@ -689,6 +737,33 @@ fn check(p: &Project) -> Result<(), String> {
         let local = name.strip_prefix("dc:").unwrap_or("");
         if local.is_empty() || !local.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(format!("unsupported metadata element: {name}"));
+        }
+    }
+    // Kept package elements are written back as they were read; each must still be XML.
+    for raw in p.metadata.package.bindings.iter().chain(p.metadata.package.collections.iter()) {
+        let mut reader = quick_xml::Reader::from_str(raw);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => return Err(format!("a kept package element is not well-formed: {e}")),
+            }
+        }
+    }
+    for link in &p.metadata.package.links {
+        if link.attr != "media-overlay" && link.attr != "fallback" {
+            return Err(format!("unsupported link attribute: {}", link.attr));
+        }
+    }
+    // Kept metadata is written as markup, so its element and attribute names must be plain
+    // XML names; anything else could break or inject into the package document.
+    let plain_name = |n: &str| {
+        n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    };
+    for item in &p.metadata.other {
+        if !plain_name(&item.name) || item.attrs.iter().any(|(k, _)| !plain_name(k)) {
+            return Err(format!("unsupported metadata element: {}", item.name));
         }
     }
     Ok(())
@@ -1096,3 +1171,97 @@ mod tests {
         assert_eq!(check(&project), Err("the book has no chapters".to_string()));
     }
 }
+
+#[cfg(test)]
+mod meta_tests {
+    use super::package_file;
+    use crate::project::{Chapter, ItemLink, PackageExtras};
+    use spine_doc::Document;
+    use crate::project::{Asset, AssetData, MetaItem, Project};
+
+    #[test]
+    fn kept_metadata_points_at_its_file_with_the_current_id() {
+        let mut project = Project::default();
+        project.assets.push(Asset {
+            href: "media/a.smil".into(),
+            data: AssetData::Memory(Vec::new()),
+            media_type: Some("application/smil+xml".into()),
+            spine: None,
+        });
+        project.metadata.prefix = Some("calibre: http://calibre.example/".into());
+        project.metadata.other = vec![
+            MetaItem {
+                name: "meta".into(),
+                attrs: vec![("property".into(), "media:duration".into())],
+                text: "0:01:00".into(),
+                refines: Some("media/a.smil".into()),
+            },
+            MetaItem {
+                name: "meta".into(),
+                attrs: vec![("property".into(), "media:gone".into())],
+                text: "x".into(),
+                refines: Some("media/missing.smil".into()),
+            },
+            MetaItem {
+                name: "link".into(),
+                attrs: vec![("rel".into(), "record".into()), ("href".into(), "a&b.xml".into())],
+                ..Default::default()
+            },
+        ];
+        let opf = package_file(&project, "OEBPS/content.opf").unwrap();
+        assert!(opf.contains(r#"prefix="calibre: http://calibre.example/""#), "{opf}");
+        assert!(opf.contains(r##"<meta property="media:duration" refines="#asset-1">0:01:00</meta>"##), "{opf}");
+        assert!(!opf.contains("media:gone"), "{opf}");
+        assert!(opf.contains(r#"<link rel="record" href="a&amp;b.xml"/>"#), "{opf}");
+    }
+
+    #[test]
+    fn package_structure_is_written_with_the_current_ids() {
+        let mut project = Project::default();
+        project.chapters.push(Chapter::new(
+            "text/c1.xhtml",
+            Document::default(),
+        ));
+        // The smil is listed first, so it becomes asset-1 whatever the order it was read in.
+        for (href, media) in [("media/c1.smil", "application/smil+xml"), ("media/fallback.png", "image/png")] {
+            project.assets.push(Asset {
+                href: href.into(),
+                data: AssetData::Memory(Vec::new()),
+                media_type: Some(media.into()),
+                spine: None,
+            });
+        }
+        project.metadata.package = PackageExtras {
+            page_direction: Some("rtl".into()),
+            links: vec![
+                ItemLink {
+                    item: "text/c1.xhtml".into(),
+                    attr: "media-overlay".into(),
+                    target: "media/c1.smil".into(),
+                },
+                ItemLink {
+                    item: "media/c1.smil".into(),
+                    attr: "fallback".into(),
+                    target: "media/fallback.png".into(),
+                },
+                ItemLink {
+                    item: "media/c1.smil".into(),
+                    attr: "fallback".into(),
+                    target: "media/gone.png".into(),
+                },
+            ],
+            spine_properties: vec![("text/c1.xhtml".into(), "page-spread-left".into())],
+            bindings: Some("<bindings><mediaType media-type=\"x/y\" handler=\"h\"/></bindings>".into()),
+            collections: vec!["<collection role=\"index\"/>".into()],
+        };
+        let opf = package_file(&project, "OEBPS/content.opf").unwrap();
+        assert!(opf.contains(r#"<item id="chapter-1" href="text/c1.xhtml" media-type="application/xhtml+xml" media-overlay="asset-1"/>"#), "{opf}");
+        assert!(opf.contains(r#"<item id="asset-1" href="media/c1.smil" media-type="application/smil+xml" fallback="asset-2"/>"#), "{opf}");
+        assert!(opf.contains(r#"<spine toc="ncx" page-progression-direction="rtl">"#), "{opf}");
+        assert!(opf.contains(r#"<itemref idref="chapter-1" properties="page-spread-left"/>"#), "{opf}");
+        assert!(opf.contains("<bindings><mediaType media-type=\"x/y\" handler=\"h\"/></bindings>"), "{opf}");
+        assert!(opf.contains("<collection role=\"index\"/>"), "{opf}");
+        assert!(!opf.contains("gone"), "a link to a missing file is left out: {opf}");
+    }
+}
+

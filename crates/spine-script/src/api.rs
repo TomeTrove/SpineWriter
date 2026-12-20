@@ -409,6 +409,21 @@ fn move_file(project: &mut Project, from: &str, to: &str) -> Result<(), String> 
             }
         }
     }
+    // Package links and spine properties name their files by href.
+    let package = &mut project.metadata.package;
+    for link in &mut package.links {
+        if link.item == from {
+            link.item = to.to_string();
+        }
+        if link.target == from {
+            link.target = to.to_string();
+        }
+    }
+    for (href, _) in &mut package.spine_properties {
+        if href.as_str() == from {
+            *href = to.to_string();
+        }
+    }
     retarget_toc(&mut project.toc, from, to);
     Ok(())
 }
@@ -437,6 +452,10 @@ fn delete(project: &mut Project, href: &str) -> Result<(), String> {
         project.cover = None;
     }
     project.stylesheets.retain(|s| s != href);
+    // Links to or from a deleted file, and its spine properties, go with it.
+    let package = &mut project.metadata.package;
+    package.links.retain(|l| l.item != href && l.target != href);
+    package.spine_properties.retain(|(h, _)| h.as_str() != href);
     prune_toc(&mut project.toc, href);
     Ok(())
 }

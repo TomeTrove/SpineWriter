@@ -2484,7 +2484,7 @@ impl Workspace {
                 div()
                     .text_color(rgb(theme::MUTED))
                     .pb_3()
-                    .child("Click a value to change it. Changes are saved with the book."),
+                    .child("Click a value to change it. Changes are saved with the book. Other package metadata is kept; edit it in Source."),
             );
         for (i, field) in Field::ALL.iter().copied().enumerate() {
             let value = field.get(&self.project.metadata);
