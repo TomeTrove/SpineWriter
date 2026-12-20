@@ -331,8 +331,16 @@ pub enum Cmd {
     NewScript,
     /// Opens a script file in a source tab.
     OpenScript(String),
-    /// Starts the inline rename of a script in the Scripts sidebar, by its file name.
+    /// Starts the inline rename of a script in the Scripts sidebar, by its id.
     RenameScript(String),
+    /// Makes a new package (a folder with a main file) and starts its inline rename.
+    NewScriptPackage,
+    /// Makes a new script file inside the package with this name, and opens it.
+    NewScriptFile(String),
+    /// Starts the inline rename of a package folder, by its name.
+    RenameScriptPackage(String),
+    /// Shows or hides the files of a package in the Scripts sidebar, by its name.
+    ToggleScriptPackage(String),
     /// Starts a blank file row in the selected folder (or `OEBPS/text`).
     NewFile,
     /// Starts a blank file row in the given folder, which becomes the selection.
@@ -443,6 +451,7 @@ impl Cmd {
                 | Cmd::ChatOpen(_)
                 | Cmd::ChatDelete(_)
                 | Cmd::RenameScript(_)
+                | Cmd::ToggleScriptPackage(_)
         )
     }
 }
@@ -465,8 +474,10 @@ pub enum InlineKind {
     NewFolder { parent: String },
     /// Renaming this chapter, asset or folder.
     Rename(Node),
-    /// Renaming this script, by its file name. Only the part before `.rhai` is typed.
+    /// Renaming this script, by its id. Only the part before `.rhai` is typed.
     RenameScript(String),
+    /// Renaming this package folder, by its name.
+    RenameScriptPackage(String),
 }
 
 /// The text box standing in the explorer tree while a name is typed.
@@ -647,6 +658,10 @@ pub struct Workspace {
     pub meta_focus: FocusHandle,
     /// The script running against the book, if one is.
     pub script: Option<script::ScriptRun>,
+    /// The question a running script is waiting on, while its dialog is open.
+    pub script_prompt: Option<script::ScriptPrompt>,
+    /// Packages whose files are hidden in the Scripts sidebar. Others show their files.
+    pub script_packages_closed: HashSet<String>,
     /// The MCP server for AI assistants, while it is on.
     pub mcp: Option<crate::mcp::Server>,
     /// Brings the server's tool calls to this window. Dropping it ends the calls.
@@ -833,6 +848,8 @@ impl Workspace {
             confirm_focus: cx.focus_handle(),
             meta_focus: cx.focus_handle(),
             script: None,
+            script_prompt: None,
+            script_packages_closed: HashSet::new(),
             mcp: None,
             mcp_task: None,
             chat: Chat::new(cx),
@@ -1210,6 +1227,15 @@ impl Workspace {
             Cmd::NewScript => self.new_script(window, cx),
             Cmd::OpenScript(name) => self.open_script(&name, window, cx),
             Cmd::RenameScript(name) => self.begin_script_rename(&name, window, cx),
+            Cmd::NewScriptPackage => self.new_script_package(window, cx),
+            Cmd::NewScriptFile(package) => self.new_script_file(&package, window, cx),
+            Cmd::RenameScriptPackage(name) => self.begin_script_package_rename(&name, window, cx),
+            Cmd::ToggleScriptPackage(name) => {
+                if !self.script_packages_closed.remove(&name) {
+                    self.script_packages_closed.insert(name);
+                }
+                cx.notify();
+            }
             Cmd::OpenChapter(href, view) => self.open_chapter(&href, view, window, cx),
             Cmd::SearchToggle(opt) => self.search_toggle(opt, cx),
             Cmd::SearchRefresh => self.search_refresh(cx),
@@ -1890,7 +1916,7 @@ impl Workspace {
             self.blur_inline(window, cx);
         }
         // A script rename stays in the Scripts sidebar; every other box shows in the Files tree.
-        if !matches!(kind, InlineKind::RenameScript(_)) {
+        if !matches!(kind, InlineKind::RenameScript(_) | InlineKind::RenameScriptPackage(_)) {
             (self.rail, self.sidebar) = (Rail::Files, true);
             self.reveal_folder(reveal);
         }
@@ -2079,6 +2105,7 @@ impl Workspace {
             InlineKind::NewFolder { parent } => self.create_folder(parent, name, cx),
             InlineKind::Rename(node) => self.rename_node(node.clone(), name, cx),
             InlineKind::RenameScript(old) => self.rename_script(old, name, cx),
+            InlineKind::RenameScriptPackage(old) => self.rename_script_package(old, name, cx),
         }
     }
 

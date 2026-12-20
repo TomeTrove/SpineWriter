@@ -91,6 +91,8 @@ pub fn reply_text(reply: Reply) -> String {
             let map: Map<String, Value> = pairs.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
             Value::Object(map).to_string()
         }
+        Reply::Int(n) => n.to_string(),
+        Reply::Float(x) => x.to_string(),
     }
 }
 
@@ -337,20 +339,20 @@ pub fn list() -> Vec<Value> {
             true,
         ),
         tool("list_scripts", "The scripts in the scripts folder.", vec![], &[], true),
-        tool("read_script", "The source of a script.", vec![("name", string("Script file name, for example tidy.rhai."))], &["name"], true),
+        tool("read_script", "The source of a script.", vec![("name", string("Script id: a file name such as tidy.rhai, or a file in a package such as tidy/util.rhai."))], &["name"], true),
         tool(
             "write_script",
             "Saves a script (creates or replaces it). Refused if the script has unsaved edits in the editor. Reports whether the script compiles.",
-            vec![("name", string("File name ending in .rhai.")), ("source", string("The script source."))],
+            vec![("name", string("Script id ending in .rhai: tidy.rhai, or tidy/util.rhai for a file in package tidy. Folders are created as needed.")), ("source", string("The script source."))],
             &["name", "source"],
             false,
         ),
         tool("check_script", "Checks that a script compiles, without running it.", vec![("source", string("The script source."))], &["source"], true),
         tool(
             "run_script",
-            "Runs a script against the open book, given by name or as source. Changes are left unsaved. Waits up to timeout_s seconds for it to finish, then reports it as running; use get_output and stop_script for those.",
+            "Runs a script against the open book, given by name or as source. A package name (tidy) runs its main file. Changes are left unsaved. Waits up to timeout_s seconds for it to finish, then reports it as running; use get_output and stop_script for those.",
             vec![
-                ("name", string("A script in the scripts folder.")),
+                ("name", string("A script id in the scripts folder, or a package name.")),
                 ("source", string("Script source to run without saving it.")),
                 ("timeout_s", number("How long to wait, 1 to 600 seconds. Default 60.")),
             ],

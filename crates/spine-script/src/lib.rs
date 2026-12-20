@@ -5,9 +5,11 @@
 
 mod api;
 mod engine;
+mod library;
 
 pub use api::{apply, BlockEntry, Change, FileEntry, Reply, Request};
-pub use engine::{check, spawn, Event, ScriptError};
+pub use engine::{check, spawn, spawn_in, Event, ScriptError};
+pub use library::Library;
 
 #[cfg(test)]
 mod tests;

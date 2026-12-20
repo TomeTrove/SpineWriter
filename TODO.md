@@ -9,8 +9,6 @@
     - tripple click to select entire line
   - opening an html tag in an html or xhtml file causes a closing tag to be added. "<div>|</div>" with | being the cursor
 
-- multi-file script packages
-
 - reader lazy load images as they come into view
 
 - 

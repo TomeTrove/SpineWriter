@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
-use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
+use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Scope};
 
 use crate::api::{BlockEntry, FileEntry, Reply, Request};
+use crate::library::{Library, Resolver};
 
 /// What the script thread tells its caller.
 #[derive(Debug)]
@@ -39,13 +40,19 @@ impl std::fmt::Display for ScriptError {
     }
 }
 
-/// Starts `source` on a new thread. The returned receiver gets every call the
-/// script makes and finally [`Event::Finished`]. Setting `cancel` stops the script
-/// at its next operation.
+/// Starts `source` on a new thread, with no scripts to import. The returned receiver
+/// gets every call the script makes and finally [`Event::Finished`]. Setting `cancel`
+/// stops the script at its next operation.
 pub fn spawn(source: String, cancel: Arc<AtomicBool>) -> Receiver<Event> {
+    spawn_in(source, "inline script".into(), Library::default(), cancel)
+}
+
+/// Starts the script `source`, whose id in the library is `id`, with `library` as the
+/// scripts it may import. See [`spawn`].
+pub fn spawn_in(source: String, id: String, library: Library, cancel: Arc<AtomicBool>) -> Receiver<Event> {
     let (tx, rx) = async_channel::unbounded();
     std::thread::spawn(move || {
-        let result = execute(&source, &tx, &cancel);
+        let result = execute(&source, &id, library, &tx, &cancel);
         let _ = tx.send_blocking(Event::Finished(result));
     });
     rx
@@ -59,15 +66,30 @@ pub fn check(source: &str) -> Result<(), ScriptError> {
     })
 }
 
-fn execute(source: &str, tx: &Sender<Event>, cancel: &Arc<AtomicBool>) -> Result<(), ScriptError> {
+/// Most modules one run may load.
+const MAX_MODULES: usize = 64;
+
+fn execute(
+    source: &str,
+    id: &str,
+    library: Library,
+    tx: &Sender<Event>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), ScriptError> {
     let mut engine = Engine::new();
     register(&mut engine, tx, cancel);
+    engine.set_module_resolver(Resolver::new(library, id));
+    engine.set_max_modules(MAX_MODULES);
 
-    let ast = engine.compile(source).map_err(|e| ScriptError {
+    let mut ast = engine.compile(source).map_err(|e| ScriptError {
         message: e.to_string(),
         line: e.position().line(),
     })?;
-    let result = engine.run_ast(&ast).map_err(to_error);
+    // The name the script's imports are resolved from (its folder, for `./` paths).
+    ast.set_source(id);
+    let mut scope = Scope::new();
+    scope.push_constant("IMPORTED", false);
+    let result = engine.run_ast_with_scope(&mut scope, &ast).map_err(to_error);
     if cancel.load(Ordering::Relaxed) && result.is_ok() {
         return Err(ScriptError { message: "Stopped".into(), line: None });
     }
@@ -150,6 +172,27 @@ fn block_value(b: BlockEntry) -> Dynamic {
 
 /// Longest a single `sleep` call may wait, in milliseconds.
 const MAX_SLEEP_MS: i64 = 60_000;
+
+/// Longest question a prompt may show, in characters.
+const MAX_QUESTION: usize = 2_000;
+
+/// Most choices `choose` may offer.
+const MAX_CHOICES: usize = 200;
+
+fn question(text: &str) -> Result<String, Box<EvalAltResult>> {
+    if text.chars().count() > MAX_QUESTION {
+        return Err(format!("a question can be at most {MAX_QUESTION} characters").into());
+    }
+    Ok(text.to_string())
+}
+
+fn number_reply(tx: &Sender<Event>, request: Request) -> Result<Dynamic, Box<EvalAltResult>> {
+    match call(tx, request)? {
+        Reply::Int(n) => Ok(Dynamic::from(n)),
+        Reply::Float(x) => Ok(Dynamic::from(x)),
+        other => Err(format!("unexpected reply {other:?}").into()),
+    }
+}
 
 fn register(engine: &mut Engine, tx: &Sender<Event>, cancel: &Arc<AtomicBool>) {
     // print and debug go to the Output panel.
@@ -271,6 +314,43 @@ fn register(engine: &mut Engine, tx: &Sender<Event>, cancel: &Arc<AtomicBool>) {
     let t = tx.clone();
     engine.register_fn("set_meta", move |field: &str, value: &str| {
         call_unit(&t, Request::SetMeta(field.into(), value.into()))
+    });
+
+    // Prompts. The user answers in the editor; cancelling stops the script.
+    let t = tx.clone();
+    engine.register_fn("ask", move |text: &str| -> Result<String, Box<EvalAltResult>> {
+        call_text(&t, Request::Ask { question: question(text)?, default: None })
+    });
+    let t = tx.clone();
+    engine.register_fn("ask", move |text: &str, default: &str| -> Result<String, Box<EvalAltResult>> {
+        call_text(&t, Request::Ask { question: question(text)?, default: Some(default.into()) })
+    });
+    let t = tx.clone();
+    engine.register_fn("confirm", move |text: &str| -> Result<bool, Box<EvalAltResult>> {
+        call_bool(&t, Request::Confirm(question(text)?))
+    });
+    let t = tx.clone();
+    engine.register_fn("choose", move |text: &str, options: Array| -> Result<String, Box<EvalAltResult>> {
+        if options.is_empty() || options.len() > MAX_CHOICES {
+            return Err(format!("choose needs from 1 to {MAX_CHOICES} options").into());
+        }
+        let options = options
+            .into_iter()
+            .map(|v| v.into_string().map_err(|_| Box::<EvalAltResult>::from("every choice must be text")))
+            .collect::<Result<Vec<String>, _>>()?;
+        call_text(&t, Request::Choose { question: question(text)?, options })
+    });
+    let t = tx.clone();
+    engine.register_fn("ask_number", move |text: &str| -> Result<Dynamic, Box<EvalAltResult>> {
+        number_reply(&t, Request::AskNumber { question: question(text)?, default: None })
+    });
+    let t = tx.clone();
+    engine.register_fn("ask_number", move |text: &str, default: i64| -> Result<Dynamic, Box<EvalAltResult>> {
+        number_reply(&t, Request::AskNumber { question: question(text)?, default: Some(default as f64) })
+    });
+    let t = tx.clone();
+    engine.register_fn("ask_number", move |text: &str, default: f64| -> Result<Dynamic, Box<EvalAltResult>> {
+        number_reply(&t, Request::AskNumber { question: question(text)?, default: Some(default) })
     });
 }
 

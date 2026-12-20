@@ -39,6 +39,15 @@ pub enum Request {
     Meta,
     SetMeta(String, String),
     Print(String),
+    /// Asks the user for text, optionally with a suggested answer. Only the editor can
+    /// answer; [`apply`] refuses it.
+    Ask { question: String, default: Option<String> },
+    /// Asks the user yes or no.
+    Confirm(String),
+    /// Asks the user to pick one of `options`; the reply is the picked text.
+    Choose { question: String, options: Vec<String> },
+    /// Asks the user for a number, with an optional suggested value.
+    AskNumber { question: String, default: Option<f64> },
 }
 
 /// What a script call returns.
@@ -51,6 +60,10 @@ pub enum Reply {
     Files(Vec<FileEntry>),
     Blocks(Vec<BlockEntry>),
     Meta(Vec<(String, String)>),
+    /// A whole number typed by the user.
+    Int(i64),
+    /// A number typed by the user that is not a whole number.
+    Float(f64),
 }
 
 /// One file of the book: its href, and its kind. `"chapter"` and `"asset"` are stored
@@ -181,6 +194,9 @@ pub fn apply(project: &mut Project, request: Request) -> Result<(Reply, Vec<Chan
         Request::Print(text) => {
             changes.push(Change::Log(text));
             Reply::Unit
+        }
+        Request::Ask { .. } | Request::Confirm(_) | Request::Choose { .. } | Request::AskNumber { .. } => {
+            return Err("prompts need the editor".into());
         }
     };
     Ok((reply, changes))

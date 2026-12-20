@@ -388,7 +388,11 @@ impl Render for Workspace {
             ));
         }
 
-        if self.script_running() && self.confirm.is_none() && !self.confirm_focus.is_focused(window) {
+        if self.script_running()
+            && self.script_prompt.is_none()
+            && self.confirm.is_none()
+            && !self.confirm_focus.is_focused(window)
+        {
             // While a script runs, the keyboard stays on its cover so typing reaches no chapter.
             window.focus(&self.confirm_focus);
         }
@@ -399,6 +403,19 @@ impl Render for Workspace {
                 window.focus(&self.confirm_focus);
             }
             root = root.child(self.confirm_overlay(cx));
+        }
+        if let Some(prompt) = &self.script_prompt {
+            // A question from a script takes the keyboard: its text box, or the dialog itself.
+            let target = match &prompt.input {
+                Some(input) => gpui::Focusable::focus_handle(input, cx),
+                None => self.confirm_focus.clone(),
+            };
+            if !target.is_focused(window) {
+                window.focus(&target);
+            }
+        }
+        if let Some(prompt) = self.script_prompt_view(cx) {
+            root = root.child(prompt);
         }
 
         root = root.child(self.toast_overlay(cx));
@@ -2080,10 +2097,9 @@ impl Workspace {
                 TabKind::Chapter { href, .. } => file_name(href).trim_end_matches(".xhtml").to_string(),
                 TabKind::File { path, .. } => file_name(path).to_string(),
                 TabKind::Image { href, .. } => file_name(href).to_string(),
-                TabKind::Script { path, .. } => path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
+                TabKind::Script { path, .. } => {
+                    crate::scripts::id_of(path).unwrap_or_else(|| path.to_string_lossy().to_string())
+                }
                 TabKind::Metadata { .. } => "content.opf".to_string(),
             };
             let active = self.active == Some(i);
@@ -2168,9 +2184,9 @@ impl Workspace {
                 let (glyph, tip, command, active) = if self.script_running() {
                     ("\u{E71A}", "Stop script", Cmd::StopScript, true)
                 } else {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
+                    // A file of a package runs the package's main file.
+                    let name = crate::scripts::id_of(path)
+                        .map(|id| crate::scripts::run_id_for(&id))
                         .unwrap_or_default();
                     ("\u{E768}", "Run script", Cmd::RunScript(name), false)
                 };

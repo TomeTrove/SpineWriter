@@ -64,7 +64,9 @@ for example `text/chapter-1.xhtml`.
 - `scripting_reference` returns the scripting guide (`docs/scripting.md`). An
   assistant should read it before it writes a script.
 - `run_script` runs a script from the scripts folder by name, or source given
-  directly. It waits up to `timeout_s` seconds (default 60) and returns the
+  directly. A name is a script id, such as `tidy.rhai` or `tidy/util.rhai`; a
+  package name such as `tidy` runs the package's main file. A script that asks
+  the user a question waits for the answer in the app. It waits up to `timeout_s` seconds (default 60) and returns the
   output and any error with its line number. A longer script is reported as
   `running`; use `get_output` to follow it and `stop_script` to stop it.
 - The changes an assistant makes show in the open tabs as they happen, and each

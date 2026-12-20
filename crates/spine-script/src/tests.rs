@@ -469,3 +469,184 @@ fn a_script_that_creates_ten_chapters_leaves_them_in_the_book() {
     );
     assert_eq!(p.chapters.len(), 12);
 }
+
+// -- imports and prompts -------------------------------------------------------
+
+use crate::{spawn_in, Library};
+
+fn library(files: &[(&str, &str)]) -> Library {
+    Library { files: files.iter().map(|(id, text)| (id.to_string(), text.to_string())).collect() }
+}
+
+/// Runs `source` as script `id` with `files` importable, applying book calls. Returns
+/// the result and what the script printed.
+fn run_importing(id: &str, source: &str, files: &[(&str, &str)]) -> (Result<(), ScriptError>, Vec<String>) {
+    let rx = spawn_in(source.to_string(), id.to_string(), library(files), Arc::new(AtomicBool::new(false)));
+    let mut printed = Vec::new();
+    loop {
+        match rx.recv_blocking().expect("the script thread reports back") {
+            Event::Call(Request::Print(text), reply) => {
+                printed.push(text);
+                let _ = reply.send_blocking(Ok(Reply::Unit));
+            }
+            Event::Call(_, reply) => {
+                let _ = reply.send_blocking(Err("not used here".into()));
+            }
+            Event::Finished(result) => return (result, printed),
+        }
+    }
+}
+
+/// Runs `source`, answering each prompt from `answers` in order. Returns the result and
+/// the prompts the script asked.
+fn run_prompting(source: &str, mut answers: Vec<Result<Reply, String>>) -> (Result<(), ScriptError>, Vec<Request>, Vec<String>) {
+    answers.reverse();
+    let rx = spawn_in(source.to_string(), "main.rhai".into(), Library::default(), Arc::new(AtomicBool::new(false)));
+    let mut asked = Vec::new();
+    let mut printed = Vec::new();
+    loop {
+        match rx.recv_blocking().expect("the script thread reports back") {
+            Event::Call(Request::Print(text), reply) => {
+                printed.push(text);
+                let _ = reply.send_blocking(Ok(Reply::Unit));
+            }
+            Event::Call(request, reply) => {
+                let is_prompt = matches!(
+                    request,
+                    Request::Ask { .. } | Request::Confirm(_) | Request::Choose { .. } | Request::AskNumber { .. }
+                );
+                let answer = if is_prompt {
+                    asked.push(request);
+                    answers.pop().unwrap_or(Err("Stopped".into()))
+                } else {
+                    Err("not used here".into())
+                };
+                let _ = reply.send_blocking(answer);
+            }
+            Event::Finished(result) => return (result, asked, printed),
+        }
+    }
+}
+
+#[test]
+fn a_package_is_imported_by_its_folder_name() {
+    let (result, printed) = run_importing(
+        "run.rhai",
+        "import \"greet\" as g; print(g::hello());",
+        &[("greet/main.rhai", "fn hello() { \"hello\" }")],
+    );
+    result.expect("the script runs");
+    assert_eq!(printed, ["hello"]);
+}
+
+#[test]
+fn a_single_script_is_imported_by_its_name_and_a_package_wins() {
+    let files = [("util.rhai", "fn value() { 1 }"), ("pkg/main.rhai", "fn value() { 2 }")];
+    let (result, printed) = run_importing("run.rhai", "import \"util\" as u; print(u::value());", &files);
+    result.expect("the script runs");
+    assert_eq!(printed, ["1"]);
+    let files = [("util.rhai", "fn value() { 1 }"), ("util/main.rhai", "fn value() { 2 }")];
+    let (result, printed) = run_importing("run.rhai", "import \"util\" as u; print(u::value());", &files);
+    result.expect("the script runs");
+    assert_eq!(printed, ["2"]);
+}
+
+#[test]
+fn relative_imports_start_at_the_importing_folder() {
+    let files = [("pkg/helper.rhai", "fn value() { 7 }")];
+    let (result, printed) = run_importing("pkg/main.rhai", "import \"./helper\" as h; print(h::value());", &files);
+    result.expect("the script runs");
+    assert_eq!(printed, ["7"]);
+}
+
+#[test]
+fn a_module_runs_once_and_knows_it_was_imported() {
+    let files = [("m/main.rhai", "print(\"loaded\"); export let flag = IMPORTED;")];
+    let (result, printed) = run_importing(
+        "run.rhai",
+        "import \"m\" as a; import \"m\" as b; print(a::flag);",
+        &files,
+    );
+    result.expect("the script runs");
+    assert_eq!(printed, ["loaded", "true"]);
+}
+
+#[test]
+fn a_missing_module_names_what_it_looked_for() {
+    let (result, _) = run_importing("run.rhai", "import \"nope\" as n;", &[]);
+    let err = result.expect_err("the import fails");
+    assert!(err.message.contains("not found"), "{err}");
+    assert!(err.message.contains("nope/main.rhai, nope.rhai"), "{err}");
+    assert_eq!(err.line, Some(1));
+}
+
+#[test]
+fn imports_that_go_round_in_a_circle_are_reported() {
+    let files = [("a.rhai", "import \"b\" as b;"), ("b.rhai", "import \"a\" as a;")];
+    let (result, _) = run_importing("run.rhai", "import \"a\" as a;", &files);
+    let err = result.expect_err("the cycle is an error");
+    assert!(err.message.contains("circle"), "{err}");
+    assert!(err.message.contains("a.rhai -> b.rhai -> a.rhai"), "{err}");
+}
+
+#[test]
+fn imports_cannot_leave_the_library() {
+    let (result, _) = run_importing("run.rhai", "import \"../../etc\" as e;", &[]);
+    assert!(result.expect_err("refused").message.contains("above the scripts folder"));
+}
+
+#[test]
+fn prompts_return_the_answers() {
+    let source = r#"
+        let name = ask("Name?", "Ann");
+        print(name);
+        print(confirm("Sure?"));
+        print(choose("Pick", ["a", "b"]));
+        print(ask_number("How many?", 3));
+        print(ask_number("Ratio?"));
+    "#;
+    let answers = vec![
+        Ok(Reply::Text("Bob".into())),
+        Ok(Reply::Bool(true)),
+        Ok(Reply::Text("b".into())),
+        Ok(Reply::Int(4)),
+        Ok(Reply::Float(2.5)),
+    ];
+    let (result, asked, printed) = run_prompting(source, answers);
+    result.expect("the script runs");
+    assert_eq!(printed, ["Bob", "true", "b", "4", "2.5"]);
+    assert_eq!(
+        asked[0],
+        Request::Ask { question: "Name?".into(), default: Some("Ann".into()) }
+    );
+    assert_eq!(asked[3], Request::AskNumber { question: "How many?".into(), default: Some(3.0) });
+}
+
+#[test]
+fn a_cancelled_prompt_stops_the_script() {
+    let source = "let a = ask(\"first\"); print(\"after\");";
+    let (result, _, printed) = run_prompting(source, vec![Err("Stopped".into())]);
+    assert_eq!(result.expect_err("the script stops").message, "Stopped");
+    assert!(printed.is_empty());
+}
+
+#[test]
+fn bad_prompt_arguments_are_refused_before_asking() {
+    let (result, asked, _) = run_prompting("choose(\"q\", [1, 2]);", vec![]);
+    assert!(result.expect_err("refused").message.contains("must be text"));
+    assert!(asked.is_empty());
+    let (result, asked, _) = run_prompting("choose(\"q\", []);", vec![]);
+    assert!(result.expect_err("refused").message.contains("from 1 to 200"));
+    assert!(asked.is_empty());
+    let long = "x".repeat(2001);
+    let (result, asked, _) = run_prompting(&format!("ask(\"{long}\");"), vec![]);
+    assert!(result.expect_err("refused").message.contains("at most 2000"));
+    assert!(asked.is_empty());
+}
+
+#[test]
+fn the_book_refuses_prompts_when_asked_directly() {
+    let mut p = book();
+    assert_eq!(apply(&mut p, Request::Confirm("ok?".into())).unwrap_err(), "prompts need the editor");
+}
+

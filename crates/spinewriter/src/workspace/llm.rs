@@ -121,7 +121,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let origin = match (name, source) {
-            (Some(name), None) => Origin::File(name),
+            (Some(name), None) => Origin::File(scripts::resolve_run(&name)),
             (None, Some(source)) => Origin::Inline(source),
             _ => {
                 let _ = reply.send(Err("run_script needs exactly one of name or source".into()));
@@ -209,14 +209,17 @@ impl Workspace {
     }
 
     fn mcp_write_script(&mut self, name: &str, source: &str, cx: &mut Context<Self>) -> Result<String, String> {
-        if !scripts::is_script_name(name) {
-            return Err(format!("{name:?} is not a script name. Use a plain name ending in .rhai."));
+        if !scripts::is_script_id(name) {
+            return Err(format!(
+                "{name:?} is not a script name. Use a name ending in .rhai, such as tidy.rhai or tidy/util.rhai."
+            ));
         }
         let dir = scripts::dir().ok_or("There is no settings folder to keep scripts in")?;
-        std::fs::create_dir_all(&dir).map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
-        let tab = self.tabs.iter().position(|t| {
-            matches!(t, TabKind::Script { path, .. } if path.file_name().and_then(|f| f.to_str()) == Some(name))
-        });
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
+        }
+        let tab = self.tabs.iter().position(|t| matches!(t, TabKind::Script { path: p, .. } if *p == path));
         // Text the user typed in the script's tab is not replaced silently.
         if let Some(i) = tab {
             if let TabKind::Script { raw, base, .. } = &self.tabs[i] {
@@ -225,7 +228,6 @@ impl Workspace {
                 }
             }
         }
-        let path = dir.join(name);
         std::fs::write(&path, source).map_err(|err| format!("Could not save {name}: {err}"))?;
         if let Some(i) = tab {
             if let TabKind::Script { raw, base, .. } = &mut self.tabs[i] {
@@ -288,9 +290,9 @@ impl Workspace {
     }
 }
 
-/// The path of a script in the scripts folder, checked to be a plain script name.
+/// The path of a script in the scripts folder, checked to be a script id.
 fn script_path(name: &str) -> Result<PathBuf, String> {
-    if !scripts::is_script_name(name) {
+    if !scripts::is_script_id(name) {
         return Err(format!("{name:?} is not a script name"));
     }
     let dir = scripts::dir().ok_or("There is no settings folder to find scripts in")?;

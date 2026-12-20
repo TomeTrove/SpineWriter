@@ -13,6 +13,12 @@ settings folder:
 - macOS: `~/Library/Application Support/SpineWriter/scripts`
 - Linux: `$XDG_CONFIG_HOME/spinewriter/scripts` (or `~/.config/spinewriter/scripts`)
 
+A script can also be a **package**: a folder in the scripts folder with a
+`main.rhai` in it. The package runs from its main file; the other `.rhai` files in
+the folder, and in its subfolders, are helpers that scripts import (see
+[Packages and imports](#packages-and-imports)). **New package** makes one with a
+main file and a helper.
+
 The Scripts panel in the activity bar lists them. Right-click a script (or press F2 with its tab open) to rename it in place. Only the name changes; the `.rhai` extension stays. **New script** writes a
 template and opens it in a source tab. Clicking a script's name opens it, and
 Ctrl+S saves the script file (not the book). While a script tab is open, the
@@ -126,6 +132,50 @@ The language is [Rhai](https://rhai.rs), which looks like Rust or JavaScript:
 - `replace()` on a string changes that string in place and returns nothing. Write
   `text.replace("a", "b"); create(path, text);`, not `create(path, text.replace(...))`.
 - Numbers join to text with `+`: `"chapter-" + n + ".xhtml"`.
+
+## Packages and imports
+
+A package is a folder with a `main.rhai`. Its main file runs when the package is
+run; any file of the package can be run from its tab, and runs the main file.
+Other files of the package are helpers. A script imports them by name, without
+`.rhai`:
+
+```rhai
+import "helpers" as h;          // helpers.rhai, or helpers/main.rhai
+import "tidy/util" as u;        // tidy/util.rhai or tidy/util/main.rhai
+import "./sub/tools" as t;      // relative to the importing file's folder
+h::greeting();
+```
+
+Call a function of an imported file as `name::function()`. A package name wins
+over a single script of the same name. Every script in the scripts folder can be
+imported, not only those in a package.
+
+- Top-level code of an imported file runs once, when it is first imported.
+- `IMPORTED` is `false` when a file is run and `true` when it is imported. A
+  package's main file can use it to run its work only when started:
+  `if !IMPORTED { run(); }`.
+- Imports are read when the run starts. An import cannot reach outside the scripts
+  folder, and an import cycle is an error that names the chain.
+- Renaming a script or package does not change imports that name it.
+
+## Asking the user
+
+A script can stop and ask the user a question. A dialog shows the question, and
+the script waits for the answer. Cancel, Escape and Stop end the script as stopped.
+
+| Call | What it does |
+| --- | --- |
+| `ask(question)` | Text the user types. Returns the text. |
+| `ask(question, default)` | As above, with the text box filled in with `default`. |
+| `ask_number(question)` | A number. Returns an integer for a whole number, otherwise a float. |
+| `ask_number(question, default)` | As above, with a suggested number. |
+| `confirm(question)` | Yes or no. Returns `true` or `false`. |
+| `choose(question, options)` | One of a list of text, which the user picks. Returns the chosen text. Between 1 and 200 options. |
+
+Questions are at most 2,000 characters. Each question and its answer are written to
+the Output panel, so a run can be followed afterwards. A script run through MCP
+waits for the user to answer; the call's timeout still applies.
 
 ## Example
 
