@@ -6,8 +6,10 @@
 //! GPUI's input handler (IME-aware), so typing, composition and key commands
 //! share one code path.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui::{
     actions, div, fill, font, point, prelude::*, px, relative, rgb, size, App, AvailableSpace,
@@ -570,9 +572,22 @@ impl gpui::EventEmitter<OpenLink> for RichEditor {}
 impl gpui::EventEmitter<LinkHover> for RichEditor {}
 impl gpui::EventEmitter<LinkRequest> for RichEditor {}
 
+/// The laid-out document for one width, kept until the document changes.
+struct LayoutCache {
+    rev: u64,
+    width: Pixels,
+    layouts: Rc<Vec<BlockLayout>>,
+    height: Pixels,
+}
+
 pub struct RichEditor {
     focus_handle: FocusHandle,
     doc: Document,
+    /// Counts the changes to `doc`. Layouts and the flat text are kept for one revision.
+    rev: u64,
+    layout_cache: Option<LayoutCache>,
+    /// The document's text, as the input method sees it, for one revision.
+    flat: RefCell<Option<(u64, Rc<str>)>>,
     sel: Selection,
     history: History,
     /// Formatting for the next typed text, set by toggling a mark with no selection.
@@ -582,7 +597,7 @@ pub struct RichEditor {
     selecting: bool,
     scroll: ScrollHandle,
     scroll_pending: bool,
-    layout: Vec<BlockLayout>,
+    layout: Rc<Vec<BlockLayout>>,
     origin: Point<Pixels>,
     canvas_width: Pixels,
     /// Image files added to the chapter: `(href, bytes)`.
@@ -597,6 +612,9 @@ impl RichEditor {
         RichEditor {
             focus_handle: cx.focus_handle(),
             doc,
+            rev: 0,
+            layout_cache: None,
+            flat: RefCell::new(None),
             sel: Selection::default(),
             history: History::new(),
             pending_marks: None,
@@ -604,7 +622,7 @@ impl RichEditor {
             selecting: false,
             scroll: ScrollHandle::new(),
             scroll_pending: false,
-            layout: Vec::new(),
+            layout: Rc::new(Vec::new()),
             origin: point(px(0.0), px(0.0)),
             canvas_width: px(0.0),
             assets: Vec::new(),
@@ -616,10 +634,45 @@ impl RichEditor {
         &self.doc
     }
 
+    /// The chapter laid out at `width`. It is laid out once per change to the document
+    /// and width; frames that paint again, or move the caret, reuse it.
+    fn layout_at(&mut self, window: &mut Window, width: Pixels) -> (Rc<Vec<BlockLayout>>, Pixels) {
+        if let Some(cache) = &self.layout_cache {
+            if cache.rev == self.rev && cache.width == width {
+                return (cache.layouts.clone(), cache.height);
+            }
+        }
+        let (layouts, height) = layout_document(window, &self.doc, width);
+        let layouts = Rc::new(layouts);
+        self.layout = layouts.clone();
+        self.layout_cache = Some(LayoutCache {
+            rev: self.rev,
+            width,
+            layouts: layouts.clone(),
+            height,
+        });
+        (layouts, height)
+    }
+
+    /// The document's text as the input method sees it. Kept until the document changes,
+    /// since the input method asks for it several times for each key.
+    fn flat_text(&self) -> Rc<str> {
+        let mut cache = self.flat.borrow_mut();
+        if let Some((rev, text)) = cache.as_ref() {
+            if *rev == self.rev {
+                return text.clone();
+            }
+        }
+        let text: Rc<str> = doc::flat_text(&self.doc).into();
+        *cache = Some((self.rev, text.clone()));
+        text
+    }
+
     /// Replaces the chapter being edited. Resets undo history and the caret; it
     /// is not reported as an edit.
     pub fn set_document(&mut self, mut doc: Document, cx: &mut Context<Self>) {
         doc::ensure_nonempty(&mut doc);
+        self.rev += 1;
         self.doc = doc;
         self.sel = Selection::default();
         self.history = History::new();
@@ -705,6 +758,7 @@ impl RichEditor {
     ) {
         self.history.record(&self.doc, self.sel, group);
         self.sel = op(&mut self.doc, self.sel);
+        self.rev += 1;
         cx.emit(EditorChanged);
         self.touch(cx);
     }
@@ -733,6 +787,7 @@ impl RichEditor {
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some(sel) = self.history.undo(&mut self.doc, self.sel) {
+            self.rev += 1;
             self.sel = sel;
             self.pending_marks = None;
             cx.emit(EditorChanged);
@@ -742,6 +797,7 @@ impl RichEditor {
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
         if let Some(sel) = self.history.redo(&mut self.doc, self.sel) {
+            self.rev += 1;
             self.sel = sel;
             self.pending_marks = None;
             cx.emit(EditorChanged);
@@ -869,7 +925,7 @@ impl RichEditor {
         if y < first.top {
             return 0;
         }
-        for b in &self.layout {
+        for b in self.layout.iter() {
             if b.cell.map_or(y <= b.top + b.height, |cell| {
                 y >= cell.origin.y
                     && y <= cell.origin.y + cell.size.height
@@ -893,7 +949,7 @@ impl RichEditor {
 
     /// The word around `pos`, for double-click selection.
     fn word_range_at(&self, pos: usize) -> Range<usize> {
-        let flat: Vec<char> = doc::flat_text(&self.doc).chars().collect();
+        let flat: Vec<char> = self.flat_text().chars().collect();
         let is_word = |i: usize| flat.get(i).map_or(false, |c| c.is_alphanumeric());
         let mut a = pos.min(flat.len());
         let mut b = a;
@@ -1242,7 +1298,7 @@ impl EntityInputHandler for RichEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         let a = utf16_to_char(&flat, range_utf16.start);
         let b = utf16_to_char(&flat, range_utf16.end);
         actual_range.replace(char_to_utf16(&flat, a)..char_to_utf16(&flat, b));
@@ -1255,7 +1311,7 @@ impl EntityInputHandler for RichEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         let r = self.sel.range();
         Some(UTF16Selection {
             range: char_to_utf16(&flat, r.start)..char_to_utf16(&flat, r.end),
@@ -1264,7 +1320,7 @@ impl EntityInputHandler for RichEditor {
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         self.marked
             .as_ref()
             .map(|r| char_to_utf16(&flat, r.start)..char_to_utf16(&flat, r.end))
@@ -1281,7 +1337,7 @@ impl EntityInputHandler for RichEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         let range = match range_utf16 {
             Some(r) => utf16_to_char(&flat, r.start)..utf16_to_char(&flat, r.end),
             None => self.marked.clone().unwrap_or_else(|| self.sel.range()),
@@ -1303,7 +1359,7 @@ impl EntityInputHandler for RichEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         let range = match range_utf16 {
             Some(r) => utf16_to_char(&flat, r.start)..utf16_to_char(&flat, r.end),
             None => self.marked.clone().unwrap_or_else(|| self.sel.range()),
@@ -1325,7 +1381,7 @@ impl EntityInputHandler for RichEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         let pos = utf16_to_char(&flat, range_utf16.start);
         self.caret_rect(pos)
     }
@@ -1336,7 +1392,7 @@ impl EntityInputHandler for RichEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let flat = doc::flat_text(&self.doc);
+        let flat = self.flat_text();
         let idx = self.index_at(point);
         Some(char_to_utf16(&flat, idx))
     }
@@ -1362,7 +1418,7 @@ impl IntoElement for Canvas {
 
 impl Element for Canvas {
     type RequestLayoutState = ();
-    type PrepaintState = Vec<BlockLayout>;
+    type PrepaintState = Rc<Vec<BlockLayout>>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1387,7 +1443,7 @@ impl Element for Canvas {
                 AvailableSpace::Definite(w) => w,
                 _ => px(800.0),
             });
-            let (_, height) = layout_document(window, &editor.read(cx).doc, width);
+            let (_, height) = editor.update(cx, |e, _| e.layout_at(window, width));
             size(width, height)
         });
         (layout, ())
@@ -1402,18 +1458,17 @@ impl Element for Canvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (layouts, _) = layout_document(window, &self.editor.read(cx).doc, bounds.size.width);
-        let stored = layouts.clone();
+        let width = bounds.size.width;
         self.editor.update(cx, |editor, _| {
-            editor.layout = stored;
+            let (layouts, _) = editor.layout_at(window, width);
             editor.origin = bounds.origin;
-            editor.canvas_width = bounds.size.width;
+            editor.canvas_width = width;
             if editor.scroll_pending {
                 editor.scroll_pending = false;
                 editor.scroll_to_caret();
             }
-        });
-        layouts
+            layouts
+        })
     }
 
     fn paint(
@@ -1432,7 +1487,15 @@ impl Element for Canvas {
         };
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
         let focused = focus.is_focused(window);
+        // Only the blocks that fall inside the visible part of the window are painted. The
+        // editor sits in a scrolling page, so most of a long chapter is usually out of view.
+        let clip = window.content_mask().bounds;
+        let (clip_top, clip_bottom) = (clip.origin.y, clip.origin.y + clip.size.height);
         for layout in layouts.iter() {
+            let top = bounds.origin.y + layout.top;
+            if top + layout.height < clip_top || top > clip_bottom {
+                continue;
+            }
             paint_block(window, cx, bounds, layout, sel, focused);
         }
     }

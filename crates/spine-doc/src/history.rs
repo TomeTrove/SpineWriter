@@ -1,15 +1,40 @@
 //! Undo and redo as whole-document snapshots, with grouping of typing.
 
-use crate::model::Document;
+use crate::model::{Block, Document};
 use crate::ops::Selection;
 
 const LIMIT: usize = 500;
+/// The most estimated text the undo steps keep. Each step is a whole copy of the chapter,
+/// so a long chapter would otherwise fill memory well before the step count is reached.
+const BYTES: usize = 128 << 20;
 
 #[derive(Default)]
 pub struct History {
-    undo: Vec<(Document, Selection)>,
+    /// Each step with its estimated size, so the total can be kept under [`BYTES`].
+    undo: Vec<(Document, Selection, usize)>,
+    /// The sum of the estimated sizes in `undo`.
+    undo_bytes: usize,
     redo: Vec<(Document, Selection)>,
     last_group: Option<&'static str>,
+}
+
+/// A rough size of a chapter's text, for keeping undo steps within a budget.
+fn approx_bytes(doc: &Document) -> usize {
+    doc.blocks
+        .iter()
+        .map(|block| {
+            let text = match block {
+                Block::Paragraph { runs, .. }
+                | Block::Heading { runs, .. }
+                | Block::Quote { runs, .. }
+                | Block::ListItem { runs, .. }
+                | Block::Cell { runs, .. } => runs.iter().map(|r| r.text.len()).sum(),
+                Block::CodeBlock(text) | Block::Raw(text) => text.len(),
+                _ => 0,
+            };
+            text + 64
+        })
+        .sum()
 }
 
 impl History {
@@ -24,9 +49,12 @@ impl History {
         if group.is_some() && group == self.last_group {
             return;
         }
-        self.undo.push((doc.clone(), sel));
-        if self.undo.len() > LIMIT {
-            self.undo.remove(0);
+        let size = approx_bytes(doc);
+        self.undo.push((doc.clone(), sel, size));
+        self.undo_bytes += size;
+        while self.undo.len() > 1 && (self.undo.len() > LIMIT || self.undo_bytes > BYTES) {
+            let (_, _, dropped) = self.undo.remove(0);
+            self.undo_bytes -= dropped;
         }
         self.last_group = group;
     }
@@ -38,7 +66,8 @@ impl History {
 
     /// Restores the previous state. Returns the selection to restore.
     pub fn undo(&mut self, doc: &mut Document, sel: Selection) -> Option<Selection> {
-        let (previous, prev_sel) = self.undo.pop()?;
+        let (previous, prev_sel, size) = self.undo.pop()?;
+        self.undo_bytes -= size;
         self.redo.push((std::mem::replace(doc, previous), sel));
         self.last_group = None;
         Some(prev_sel)
@@ -46,7 +75,9 @@ impl History {
 
     pub fn redo(&mut self, doc: &mut Document, sel: Selection) -> Option<Selection> {
         let (next, next_sel) = self.redo.pop()?;
-        self.undo.push((std::mem::replace(doc, next), sel));
+        let size = approx_bytes(doc);
+        self.undo.push((std::mem::replace(doc, next), sel, size));
+        self.undo_bytes += size;
         self.last_group = None;
         Some(next_sel)
     }

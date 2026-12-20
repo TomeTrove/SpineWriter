@@ -16,6 +16,7 @@ mod scripts;
 mod search;
 mod templates;
 mod toast;
+mod trace;
 mod ui;
 mod view;
 mod workspace;
@@ -23,11 +24,14 @@ mod workspace;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use gpui::Timer;
 use gpui::{
     actions, px, size, App, AppContext, Application, Bounds, Focusable, KeyBinding, TitlebarOptions,
-    Timer, WindowBounds, WindowOptions,
+    WindowBounds, WindowOptions,
 };
 
 use editor::{input, raw, rich};
@@ -211,12 +215,17 @@ fn open_editor(file: Option<PathBuf>, open_rx: mpsc::Receiver<PathBuf>, cx: &mut
             .unwrap();
     }
 
+    trace::mark("window open");
+
     // The MCP server starts here when the user has turned it on.
     window
         .update(cx, |ws, window, cx| ws.start_mcp_if_enabled(window, cx))
         .unwrap();
 
     // Books sent by macOS "Open with" arrive on `open_rx`; open each one in this window.
+    // Only macOS delivers them this way, so the poll is skipped elsewhere: a timer that
+    // wakes every 200 ms forever keeps the process busy for nothing.
+    #[cfg(target_os = "macos")]
     cx.spawn(async move |cx| loop {
         Timer::after(Duration::from_millis(200)).await;
         while let Ok(path) = open_rx.try_recv() {
@@ -224,6 +233,8 @@ fn open_editor(file: Option<PathBuf>, open_rx: mpsc::Receiver<PathBuf>, cx: &mut
         }
     })
     .detach();
+    #[cfg(not(target_os = "macos"))]
+    drop(open_rx);
 
     cx.activate(true);
 }
@@ -235,32 +246,46 @@ fn open_standalone_reader(file: Option<PathBuf>, cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
     cx.on_action(|_: &Quit, cx| cx.quit());
 
-    let (project, error) = match file {
-        None => (None, None),
-        Some(path) => match spine_epub::import_epub(&path) {
-            Ok((project, _)) => (Some(project), None),
-            Err(err) => (None, Some(format!("Could not open {}: {err}", path.display()))),
-        },
-    };
     let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Reader".into()),
-                // The reader draws its own title bar with its menus.
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            ..Default::default()
-        },
-        move |window, cx| {
-            let reader = cx.new(|cx| reader::Reader::own(project, error, cx));
-            window.focus(&reader.focus_handle(cx));
-            reader
-        },
-    )
-    .unwrap();
+    // The window opens at once with no book; a book named on the command line is read
+    // in the background and shown when it is ready, so a large file does not delay the window.
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Reader".into()),
+                    // The reader draws its own title bar with its menus.
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let reader = cx.new(|cx| reader::Reader::own(None, None, cx));
+                window.focus(&reader.focus_handle(cx));
+                reader
+            },
+        )
+        .unwrap();
+    if let Some(path) = file {
+        cx.spawn(async move |cx| {
+            let job = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    spine_epub::import_epub(&job)
+                        .map(|(project, _)| project)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            trace::mark("reader book read");
+            let _ = cx.update(|cx| {
+                handle.update(cx, |reader, _window, cx| reader.finish_import(path, result, cx))
+            });
+        })
+        .detach();
+    }
     cx.on_window_closed(|cx| {
         if cx.windows().is_empty() {
             cx.quit();
@@ -271,6 +296,7 @@ fn open_standalone_reader(file: Option<PathBuf>, cx: &mut App) {
 }
 
 fn main() {
+    trace::start();
     let launch = parse_launch(std::env::args_os().collect());
     let app = Application::new();
 
@@ -286,6 +312,7 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
+        trace::mark("app running");
         input::bind_keys(cx);
         rich::bind_keys(cx);
         raw::bind_keys(cx);

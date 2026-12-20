@@ -5,6 +5,7 @@
 //! handler, the same path the rich editor uses.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds,
@@ -70,6 +71,8 @@ const LINE_HEIGHT: f32 = 20.0;
 const PAD_Y: f32 = 8.0;
 const GUTTER: f32 = 56.0;
 const UNDO_LIMIT: usize = 300;
+/// The most text the undo history keeps, across all its steps.
+const UNDO_BYTES: usize = 64 << 20;
 
 const TEXT: u32 = 0xd4d4d4;
 const TAG: u32 = 0x569cd6;
@@ -101,7 +104,13 @@ pub struct RawEditor {
     undo: Vec<(String, usize, usize)>,
     scroll: ScrollHandle,
     scroll_pending: bool,
-    lines: Vec<LineLayout>,
+    lines: Rc<Vec<LineLayout>>,
+    numbers: Rc<Vec<ShapedLine>>,
+    /// Counts the changes to `text`. The shaped lines are kept for one revision, so
+    /// frames that do not change the text do not shape it again.
+    rev: u64,
+    /// The revision `lines` and `numbers` were shaped for, if any.
+    laid_out: Option<u64>,
     origin: Point<Pixels>,
 }
 
@@ -119,7 +128,10 @@ impl RawEditor {
             undo: Vec::new(),
             scroll: ScrollHandle::new(),
             scroll_pending: false,
-            lines: Vec::new(),
+            lines: Rc::new(Vec::new()),
+            numbers: Rc::new(Vec::new()),
+            rev: 0,
+            laid_out: None,
             origin: point(px(0.0), px(0.0)),
         }
     }
@@ -132,6 +144,7 @@ impl RawEditor {
     /// Replaces the whole text. Not reported as an edit; undo history is cleared.
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.text = text;
+        self.rev += 1;
         self.anchor = 0;
         self.head = 0;
         self.goal_x = None;
@@ -150,6 +163,7 @@ impl RawEditor {
         }
         let head = place_after_replace(&self.text, self.head, &text);
         self.text = text;
+        self.rev += 1;
         self.anchor = head;
         self.head = head;
         self.goal_x = None;
@@ -203,7 +217,14 @@ impl RawEditor {
             self.undo.remove(0);
         }
         self.undo.push((self.text.clone(), self.anchor, self.head));
+        // Each step keeps a whole copy of the text, so the steps are also capped by size:
+        // a large chapter would otherwise hold hundreds of megabytes of undo history.
+        let mut kept: usize = self.undo.iter().map(|(text, _, _)| text.len()).sum();
+        while kept > UNDO_BYTES && self.undo.len() > 1 {
+            kept -= self.undo.remove(0).0.len();
+        }
         self.text.replace_range(range.clone(), new_text);
+        self.rev += 1;
         let caret = range.start + new_text.len();
         self.anchor = caret;
         self.head = caret;
@@ -389,6 +410,7 @@ impl RawEditor {
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some((text, anchor, head)) = self.undo.pop() {
             self.text = text;
+            self.rev += 1;
             self.anchor = anchor;
             self.head = head;
             self.scroll_pending = true;
@@ -594,8 +616,8 @@ impl IntoElement for Canvas {
 }
 
 struct Painted {
-    lines: Vec<LineLayout>,
-    numbers: Vec<ShapedLine>,
+    lines: Rc<Vec<LineLayout>>,
+    numbers: Rc<Vec<ShapedLine>>,
 }
 
 impl Element for Canvas {
@@ -633,6 +655,21 @@ impl Element for Canvas {
         window: &mut Window,
         cx: &mut App,
     ) -> Painted {
+        // Unchanged text keeps the layout from the last frame; only a change to the text
+        // is shaped again. Shaping every line on every frame was the cost of scrolling and
+        // of moving the caret in a large chapter.
+        let (rev, reuse) = {
+            let e = self.editor.read(cx);
+            (e.rev, e.laid_out == Some(e.rev))
+        };
+        if reuse {
+            let e = self.editor.read(cx);
+            return Painted {
+                lines: e.lines.clone(),
+                numbers: e.numbers.clone(),
+            };
+        }
+
         let font = font("Consolas");
         let font_size = px(FONT_SIZE);
         let text = self.editor.read(cx).text.clone();
@@ -690,6 +727,13 @@ impl Element for Canvas {
             ));
             start = end + 1;
         }
+        let lines = Rc::new(lines);
+        let numbers = Rc::new(numbers);
+        self.editor.update(cx, |e, _| {
+            e.lines = lines.clone();
+            e.numbers = numbers.clone();
+            e.laid_out = Some(rev);
+        });
         Painted { lines, numbers }
     }
 
@@ -742,8 +786,16 @@ impl Element for Canvas {
             Bounds::new(bounds.origin, size(px(GUTTER - 8.0), bounds.size.height)),
             rgb(0x252526),
         ));
+        // Only lines inside the visible part of the window are painted. A long chapter is
+        // mostly out of view, and painting it all each frame made scrolling slow.
+        let clip = window.content_mask().bounds;
+        let (clip_top, clip_bottom) = (clip.origin.y, clip.origin.y + clip.size.height);
+        let visible = |y: Pixels| y + line_h >= clip_top && y <= clip_bottom;
         for (i, line) in painted.lines.iter().enumerate() {
             let y = top + line_h * i as f32;
+            if !visible(y) {
+                continue;
+            }
             if !range.is_empty() && range.start <= line.end && range.end > line.start {
                 let from = range.start.max(line.start) - line.start;
                 let to = range.end.min(line.end) - line.start;
@@ -776,6 +828,9 @@ impl Element for Canvas {
         // Text and line numbers.
         for (i, line) in painted.lines.iter().enumerate() {
             let y = top + line_h * i as f32;
+            if !visible(y) {
+                continue;
+            }
             for (offset, piece) in &line.pieces {
                 let x = text_x + line.shaped.x_for_index(*offset);
                 let _ = piece.paint(point(x, y), line_h, window, cx);
@@ -783,10 +838,8 @@ impl Element for Canvas {
             let _ = painted.numbers[i].paint(point(bounds.left() + px(8.0), y), line_h, window, cx);
         }
 
-        // Keep the layout for hit-testing and the input handler.
-        let lines = std::mem::take(&mut painted.lines);
+        // The layout itself is kept by prepaint, for hit-testing and the input handler.
         self.editor.update(cx, |e, _| {
-            e.lines = lines;
             e.origin = bounds.origin;
         });
     }

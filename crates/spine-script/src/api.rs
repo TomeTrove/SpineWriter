@@ -385,6 +385,14 @@ fn move_file(project: &mut Project, from: &str, to: &str) -> Result<(), String> 
             *sheet = to.to_string();
         }
     }
+    // A spine file placed after the moved item keeps its place.
+    for asset in &mut project.assets {
+        if let Some(slot) = &mut asset.spine {
+            if slot.after.as_deref() == Some(from) {
+                slot.after = Some(to.to_string());
+            }
+        }
+    }
     retarget_toc(&mut project.toc, from, to);
     Ok(())
 }

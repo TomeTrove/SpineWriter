@@ -33,6 +33,19 @@ fn book() -> Project {
     }
 }
 
+#[test]
+fn moving_a_chapter_keeps_the_spine_files_placed_after_it() {
+    let mut p = book();
+    p.assets.push(Asset {
+        media_type: Some("video/mp4".into()),
+        spine: Some(spine_epub::SpineSlot { linear: true, after: Some("text/one.xhtml".into()) }),
+        ..Asset::new("media/clip.mp4", vec![0])
+    });
+    apply(&mut p, Request::Move("text/one.xhtml".into(), "text/intro.xhtml".into())).unwrap();
+    let slot = p.assets.iter().find(|a| a.href == "media/clip.mp4").unwrap().spine.clone();
+    assert_eq!(slot.unwrap().after.as_deref(), Some("text/intro.xhtml"));
+}
+
 /// Runs a script to the end, applying each call to the book as the editor would.
 fn run(project: &mut Project, source: &str) -> (Result<(), ScriptError>, Vec<Change>) {
     let rx = spawn(source.to_string(), Arc::new(AtomicBool::new(false)));

@@ -208,7 +208,7 @@ impl Workspace {
         }
         self.project.metadata.identifier = None;
         spine_epub::ensure_identifier(&mut self.project);
-        self.dirty = true;
+        self.mark_changed();
         self.log("Gave the book an identifier, so its chats are kept with it");
     }
 

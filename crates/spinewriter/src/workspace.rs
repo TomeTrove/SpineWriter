@@ -60,6 +60,9 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The package file that the `content.opf` tab edits.
 const OPF: &str = "OEBPS/content.opf";
+/// The largest non-text file that is read to be shown as text. Bigger ones (videos,
+/// audio) are refused, so opening them does not load them into memory.
+const MAX_TEXT_OPEN_BYTES: u64 = 5 << 20;
 
 /// Width of the activity rail, which sits at the left edge beside the sidebar.
 pub(crate) const RAIL_W: f32 = 48.0;
@@ -650,6 +653,14 @@ pub struct Workspace {
     pub mcp_task: Option<Task<()>>,
     /// The EPUB being read on a background thread by `open_epub_path`.
     pub loading: Option<Task<()>>,
+    /// The search waiting for typing to pause. Starting a new one drops (cancels) the last.
+    pub search_pending: Option<Task<()>>,
+    /// True while a save is writing in the background.
+    pub saving: bool,
+    /// The background save, kept so it is not dropped (which would cancel it).
+    pub save_task: Option<Task<()>>,
+    /// Counts the changes to the book. A save notes the count when it starts.
+    pub edits: u64,
     /// The chat with Claude, shown on the Chat page.
     pub chat: Chat,
     /// The Search rail: the find and replace boxes, the switches and the last results.
@@ -859,6 +870,10 @@ impl Workspace {
             toasts: ToastQueue::default(),
             toast_timer: None,
             loading: None,
+            search_pending: None,
+            saving: false,
+            save_task: None,
+            edits: 0,
             reader: None,
             editor_window: None,
         }
@@ -1043,6 +1058,24 @@ impl Workspace {
         self.project_document(href)
     }
 
+    /// Runs `f` on the chapter as `live_document` would return it, without copying the
+    /// project's copy. An open page editor is read in place. Use this for reads that
+    /// happen often (such as the reader's contents list).
+    pub fn with_live_document<R>(&self, href: &str, cx: &App, f: impl FnOnce(&Document) -> R) -> Option<R> {
+        for tab in &self.tabs {
+            if let TabKind::Chapter { href: open, pretty, view, .. } = tab {
+                if open.as_str() == href {
+                    return match view {
+                        View::Pretty => Some(f(pretty.read(cx).document())),
+                        // A chapter in source view is parsed, as `live_document` does.
+                        View::Raw => self.live_document(href, cx).map(|doc| f(&doc)),
+                    };
+                }
+            }
+        }
+        self.project.chapters.iter().find(|c| c.href == href).map(|c| f(&c.document))
+    }
+
     fn project_document(&self, href: &str) -> Option<Document> {
         self.project
             .chapters
@@ -1145,8 +1178,15 @@ impl Workspace {
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
-        self.dirty = true;
+        self.mark_changed();
         cx.notify();
+    }
+
+    /// Records a change to the book. A save that is running does not include it, so the
+    /// book stays unsaved when that save finishes.
+    pub(super) fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.edits += 1;
     }
 
     // -- commands ------------------------------------------------------------
@@ -1464,6 +1504,14 @@ impl Workspace {
             if crate::preview::shows(href) == crate::preview::Shows::Image {
                 return self.open_image(href, window, cx);
             }
+            // A video or audio file is not text. Reading it would load hundreds of
+            // megabytes on the UI thread just to find that out, so it is refused by size.
+            if let Some(asset) = self.project.assets.iter().find(|a| a.href == href) {
+                if !search::text_named(href) && asset.len() > MAX_TEXT_OPEN_BYTES {
+                    let mib = asset.len() >> 20;
+                    return self.warn(format!("{href} is a {mib} MiB file; it can't be opened as text"));
+                }
+            }
         }
         if let Some(i) = self
             .tabs
@@ -1566,9 +1614,10 @@ impl Workspace {
         let i = match self.tabs.iter().position(|t| matches!(t, TabKind::Metadata { .. })) {
             Some(i) => i,
             None => {
-                let Some(text) = self.file_text(OPF) else {
-                    return self.fail("content.opf is missing from the book");
-                };
+                // The XML is built only when the Source view is first shown (see
+                // `set_meta_view` and `refresh_file_tab`). Building it here renders every
+                // chapter, which made opening a large book wait for nothing visible.
+                let text = String::new();
                 let raw = cx.new(|cx| RawEditor::new(cx, text.clone()));
                 let subs = vec![cx.subscribe(&raw, |this: &mut Workspace, _, _: &EditorChanged, cx| {
                     this.mark_dirty(cx)
@@ -1618,7 +1667,8 @@ impl Workspace {
 
     /// Brings the `content.opf` source up to date after the book's details change.
     fn refresh_meta_tab(&mut self, cx: &mut Context<Self>) {
-        if let Some(i) = self.tabs.iter().position(|t| matches!(t, TabKind::Metadata { .. })) {
+        // The Form view does not show the XML, so it is rebuilt when Source is shown.
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t, TabKind::Metadata { view: MetaView::Source, .. })) {
             self.refresh_file_tab(i, cx);
         }
     }
@@ -1644,7 +1694,10 @@ impl Workspace {
         if let TabKind::Metadata { view: MetaView::Form, .. } = &self.tabs[i] {
             window.focus(&self.meta_focus);
         }
-        self.refresh_file_tab(i, cx);
+        // A Form-view metadata tab shows no XML, so there is nothing to bring up to date.
+        if !matches!(&self.tabs[i], TabKind::Metadata { view: MetaView::Form, .. }) {
+            self.refresh_file_tab(i, cx);
+        }
         cx.notify();
     }
 
@@ -1785,7 +1838,7 @@ impl Workspace {
                     // A large pasted image goes to a file rather than staying in memory.
                     let _ = asset.spill(&spill_dir());
                     self.project.assets.push(asset);
-                    self.dirty = true;
+                    self.mark_changed();
                 }
             }
         }
@@ -2061,7 +2114,7 @@ impl Workspace {
         self.reveal_folder(&format!("OEBPS/{}", folder_of(&href)));
         let zip = format!("OEBPS/{href}");
         self.log(format!("Added {href}"));
-        self.dirty = true;
+        self.mark_changed();
         match template.kind {
             templates::Kind::Chapter => self.open_chapter(&href, View::Pretty, window, cx),
             templates::Kind::Asset if explorer::icon_for(&href).is_text() => self.open_file(&zip, window, cx),
@@ -2140,7 +2193,7 @@ impl Workspace {
         }
         // An empty folder is not part of the book until it holds a file, so renaming it changes nothing saved.
         if !moves.is_empty() {
-            self.dirty = true;
+            self.mark_changed();
         }
         self.log(format!("Renamed {} to {}", shown_path(&old), shown_path(&new)));
         cx.notify();
@@ -2205,7 +2258,7 @@ impl Workspace {
         copy.href = new_href.clone();
         self.project.chapters.insert(index + 1, copy);
         self.log(format!("Duplicated {href} as {new_href}"));
-        self.dirty = true;
+        self.mark_changed();
         self.open_chapter(&new_href, View::Pretty, window, cx);
     }
 
@@ -2229,7 +2282,7 @@ impl Workspace {
             return;
         }
         self.project.chapters.swap(index, target as usize);
-        self.dirty = true;
+        self.mark_changed();
         cx.notify();
     }
 
@@ -2253,7 +2306,7 @@ impl Workspace {
         }
         self.project.chapters.retain(|c| c.href != href);
         self.log(format!("Deleted {href}"));
-        self.dirty = true;
+        self.mark_changed();
         cx.notify();
     }
 
@@ -2281,7 +2334,7 @@ impl Workspace {
         let _ = asset.spill(&spill_dir());
         self.project.assets.push(asset);
         self.log(format!("Imported {href}"));
-        self.dirty = true;
+        self.mark_changed();
         cx.notify();
     }
 
@@ -2316,7 +2369,7 @@ impl Workspace {
         match prompt.kind {
             PromptKind::EditField(field) => {
                 field.set(&mut self.project.metadata, &text);
-                self.dirty = true;
+                self.mark_changed();
                 self.refresh_meta_tab(cx);
                 // The dialog took the keyboard; give it back so the shortcuts work again.
                 self.focus_active_tab(window, cx);
@@ -2503,11 +2556,71 @@ impl Workspace {
 
     /// Writes the book to `path` and makes that file the open one.
     fn write_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        self.write_to_inner(path, cx);
+        crate::trace::mark(&format!("save: UI thread busy {} ms", started.elapsed().as_millis()));
+    }
+
+    fn write_to_inner(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.problems.clear();
-        match self.write_book(path, cx) {
-            Ok(()) => self.say(Level::Success, "Saved"),
-            Err(err) => self.fail(err),
+        if self.saving {
+            return self.warn("Already saving. Wait for it to finish");
         }
+        if let Err(err) = self.sync_all(cx) {
+            return self.fail(format!("Not saved: {err}"));
+        }
+        // Keeps the book's identifier the same across saves.
+        spine_epub::ensure_identifier(&mut self.project);
+        // The zip is written from a copy on a background thread, so a large book does not
+        // freeze the window. The file at `path` is replaced only when the copy is complete.
+        let snapshot = self.project.clone();
+        let edits_at_start = self.edits;
+        self.saving = true;
+        self.message = Some("Saving...".into());
+        let target = path.clone();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    spine_epub::export_to_temp(&snapshot, &target).map_err(|err| format!("Save failed: {err}"))
+                })
+                .await;
+            let _ = this.update(cx, move |ws, cx| ws.finish_save(path, edits_at_start, written, cx));
+        }));
+    }
+
+    /// Completes a save started by `write_to`: moves the written copy into place and makes
+    /// the file the open one. The book stays unsaved if it changed while the copy was written.
+    fn finish_save(
+        &mut self,
+        path: PathBuf,
+        edits_at_start: u64,
+        written: Result<PathBuf, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        self.message = None;
+        crate::trace::mark("save: copy written");
+        let tmp = match written {
+            Ok(tmp) => tmp,
+            Err(err) => return self.fail(err),
+        };
+        if let Err(err) = spine_epub::commit_export(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return self.fail(format!("Save failed: {err}"));
+        }
+        // Must follow the rename: it reads the file that was just written.
+        if let Err(err) = self.project.saved_to(&path) {
+            return self.fail(format!("Save failed: {err}"));
+        }
+        self.log(format!("Saved {}", path.display()));
+        self.remember(&path);
+        self.file = Some(path);
+        if self.edits == edits_at_start {
+            self.dirty = false;
+        }
+        self.say(Level::Success, "Saved");
+        cx.notify();
     }
 
     /// Writes the book to `path` and makes that file the open one. On failure the
@@ -2601,12 +2714,14 @@ impl Workspace {
         match result {
             Ok(((project, report), took)) => {
                 self.log(format!("Read in {} ms", took.as_millis()));
+                crate::trace::mark("read done");
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.remember(&path);
                 self.load_book(project, Some(path));
+                crate::trace::mark("book installed");
                 for note in &report.notes {
                     self.log(note.clone());
                 }
@@ -2636,6 +2751,7 @@ impl Workspace {
                 self.say(level, message);
                 // A newly opened book starts on its package file, shown as the book's details.
                 self.open_metadata(MetaView::Form, window, cx);
+                crate::trace::mark("metadata tab open");
             }
             Err(err) => {
                 // A file that is gone is dropped from the list, so it stops being offered.
@@ -2749,19 +2865,17 @@ impl Workspace {
 
     /// The number of chapter tabs and the characters in the project's chapters.
     pub fn stats(&self, cx: &App) -> (usize, usize) {
+        // Runs every frame (the status bar), so it reads the documents in place
+        // rather than cloning each chapter.
         let mut chars = 0;
         for chapter in &self.project.chapters {
-            let doc = self
-                .tabs
-                .iter()
-                .find_map(|t| match t {
-                    TabKind::Chapter { href, pretty, view: View::Pretty, .. } if *href == chapter.href => {
-                        Some(pretty.read(cx).document().clone())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| chapter.document.clone());
-            chars += spine_doc::total_len(&doc);
+            let open = self.tabs.iter().find_map(|t| match t {
+                TabKind::Chapter { href, pretty, view: View::Pretty, .. } if *href == chapter.href => {
+                    Some(pretty.read(cx).document())
+                }
+                _ => None,
+            });
+            chars += spine_doc::total_len(open.unwrap_or(&chapter.document));
         }
         (self.project.chapters.len(), chars)
     }

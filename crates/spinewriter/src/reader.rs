@@ -458,13 +458,28 @@ impl Reader {
             .into_iter()
             .map(|href| {
                 let label = self
-                    .doc_of(&href, cx)
-                    .map(|doc| chapter_label(&doc, &href))
+                    .label_of(&href, cx)
                     .unwrap_or_else(|| file_name(&href).to_string());
                 (href, label)
             })
             .collect();
         toc_rows(&toc, &chapters)
+    }
+
+    /// A chapter's contents label, read in place. Copying every chapter for this, on every
+    /// frame, made the reader slow on a large book.
+    fn label_of(&self, href: &str, cx: &App) -> Option<String> {
+        match &self.source {
+            Source::Live(workspace) => workspace
+                .read(cx)
+                .with_live_document(href, cx, |doc| chapter_label(doc, href)),
+            Source::Own { project, .. } => project
+                .as_ref()?
+                .chapters
+                .iter()
+                .find(|c| c.href == href)
+                .map(|c| chapter_label(&c.document, href)),
+        }
     }
 
     fn book_title(&self, cx: &App) -> Option<String> {
@@ -544,6 +559,30 @@ impl Reader {
         let max = self.scroll.max_offset().height;
         let y = (offset.y - px(dir * 0.9 * f32::from(viewport))).max(-max).min(px(0.0));
         self.scroll.set_offset(point(offset.x, y));
+        cx.notify();
+    }
+
+    /// Shows a book read in the background when the reader was started with one on the
+    /// command line. A file that would not open says why.
+    pub fn finish_import(&mut self, path: std::path::PathBuf, result: Result<Project, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(project) => {
+                self.source = Source::Own {
+                    project: Some(project),
+                    error: None,
+                };
+                self._observe = None;
+                self.current = None;
+                self.images.clear();
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+            }
+            Err(err) => {
+                self.source = Source::Own {
+                    project: None,
+                    error: Some(format!("Could not open {}: {err}", path.display()).into()),
+                };
+            }
+        }
         cx.notify();
     }
 

@@ -32,10 +32,20 @@ impl std::error::Error for ParseError {}
 /// Serialises a document as a complete XHTML chapter file. Text the chapter was read from
 /// is written back as it was, except where the document has changed; see [`Source`].
 pub fn to_xhtml(doc: &Document) -> String {
+    // The first source piece at or after the cursor with the unit's text. The pieces are
+    // indexed once, so a unit that has no match (a new block) does not rescan the source.
+    let mut index: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (j, piece) in doc.source.0.iter().enumerate() {
+        index.entry(piece.canon.as_str()).or_default().push(j);
+    }
     let mut out = String::new();
     let mut cursor = 0;
     for (i, canon) in unit_canons(doc).iter().enumerate() {
-        match doc.source.find(canon, cursor) {
+        let found = index.get(canon.as_str()).and_then(|at| {
+            let k = at.partition_point(|&j| j < cursor);
+            at.get(k).copied()
+        });
+        match found {
             Some(j) => {
                 out.push_str(&doc.source.0[j].orig);
                 cursor = j + 1;
@@ -1402,6 +1412,18 @@ mod source_tests {
         let src = chapter(BODY);
         let doc = from_xhtml(&src).unwrap();
         assert_eq!(to_xhtml(&doc), src);
+    }
+
+    #[test]
+    fn a_new_block_leaves_the_text_of_the_others_as_it_was() {
+        let src = chapter(BODY);
+        let mut doc = from_xhtml(&src).unwrap();
+        doc.blocks.insert(1, Block::para(vec![Run::plain("Added")]));
+        let out = to_xhtml(&doc);
+        assert!(out.contains("<ul>\n    <li>One</li>\n    <li><a href=\"x.xhtml\">Two</a></li>\n</ul>"), "{out}");
+        assert!(out.contains("<pre><code>x &lt; y</code></pre>"), "{out}");
+        assert!(out.contains("<p>Added</p>"), "{out}");
+        assert_eq!(from_xhtml(&out).unwrap().blocks.len(), doc.blocks.len());
     }
 
     #[test]

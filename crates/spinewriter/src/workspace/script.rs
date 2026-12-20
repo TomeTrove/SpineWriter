@@ -171,7 +171,7 @@ impl Workspace {
         let (value, changes) = spine_script::apply(&mut self.project, request)?;
         // Only real changes make the book dirty: a search that finds nothing does not.
         if changes.iter().any(|c| !matches!(c, Change::Log(_))) {
-            self.dirty = true;
+            self.mark_changed();
         }
         for change in changes {
             self.show_change(change, cx);

@@ -30,3 +30,11 @@ opt-level = 3
 # optimisation too. Still fast to build, and debugging stays possible.
 [profile.dev.package.spinewriter]
 opt-level = 1
+
+# Shipped builds: optimise across crates and strip symbols for a smaller, faster binary.
+# Panics still unwind (the default), so GPUI's error handling is unchanged.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

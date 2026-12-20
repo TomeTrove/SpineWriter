@@ -7,9 +7,13 @@ mod validate;
 
 use std::fmt;
 
-pub use export::{check_href, ensure_identifier, export_epub, package_file, write_epub};
+pub use export::{
+    check_href, commit_export, ensure_identifier, export_epub, export_to_temp, package_file, write_epub,
+};
 pub use import::{apply_package_file, import_epub, import_epub_bytes, ImportReport};
-pub use project::{Asset, AssetData, Chapter, Metadata, Project, Source, TocEntry, SPILL_THRESHOLD};
+pub use project::{
+    Asset, AssetData, Chapter, Metadata, Project, Source, SpineSlot, TocEntry, SPILL_THRESHOLD,
+};
 pub use validate::{parse_line, validate_epub, Issue, Severity, ValidationReport};
 
 #[cfg(test)]

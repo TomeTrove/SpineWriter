@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +84,18 @@ pub struct Asset {
     pub data: AssetData,
     /// Media type to declare in the manifest. `None` guesses from the extension.
     pub media_type: Option<String>,
+    /// Where the file sits in the reading order. `None` keeps it out of the spine.
+    pub spine: Option<SpineSlot>,
+}
+
+/// A file that is in the reading order but is not a chapter (a video, audio file, or
+/// other spine item). It is written back after the item it followed on import.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpineSlot {
+    /// Whether the item is in the linear reading flow (`linear="no"` otherwise).
+    pub linear: bool,
+    /// Href of the spine item before this one, or `None` when it came first.
+    pub after: Option<String>,
 }
 
 /// Binary data at or above this size that is edited is written to a file instead of
@@ -134,7 +146,7 @@ static NEXT_SPILL: AtomicU64 = AtomicU64::new(0);
 
 impl Asset {
     pub fn new(href: impl Into<String>, data: Vec<u8>) -> Self {
-        Asset { href: href.into(), data: AssetData::Memory(data), media_type: None }
+        Asset { href: href.into(), data: AssetData::Memory(data), media_type: None, spine: None }
     }
 
     /// The file's bytes. A file still inside the `.epub` is read from it now.
@@ -179,12 +191,30 @@ impl Asset {
     }
 }
 
-/// One entry of a `.epub`, read from its file. Opens the file for this one read.
+/// The `.epub` that lazy assets were last read from, kept open. Each read used to
+/// reopen the file and parse its whole directory (thousands of entries) again. It is
+/// released before a save, because Windows cannot replace a file that is open.
+static OPEN_SOURCE: Mutex<Option<(PathBuf, zip::ZipArchive<BufReader<File>>)>> = Mutex::new(None);
+
+/// Closes the `.epub` held open for lazy reads. Called before a save replaces it.
+pub fn release_open_source() {
+    *OPEN_SOURCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// One entry of a `.epub`, read from its file.
 pub(crate) fn read_zipped(source: &Source, entry: &str) -> io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
     source.check()?;
-    let file = BufReader::new(File::open(&source.path)?);
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    let mut open = OPEN_SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    let reuse = matches!(open.as_ref(), Some((path, _)) if *path == source.path);
+    if !reuse {
+        let file = BufReader::new(File::open(&source.path)?);
+        let zip = zip::ZipArchive::new(file).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        *open = Some((source.path.clone(), zip));
+    }
+    let Some((_, zip)) = open.as_mut() else {
+        return Err(Error::other("source file not open"));
+    };
     let mut item = zip.by_name(entry).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
     let mut out = Vec::with_capacity(item.size() as usize);
     item.read_to_end(&mut out)?;

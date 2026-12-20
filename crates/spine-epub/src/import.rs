@@ -18,7 +18,7 @@ use quick_xml::{NsReader, Reader};
 use spine_doc::{from_xhtml, Block, Document};
 
 use crate::export::{PENDING_ID, RESERVED};
-use crate::project::{Asset, AssetData, Chapter, Metadata, Project, Source, TocEntry};
+use crate::project::{Asset, AssetData, Chapter, Metadata, Project, Source, SpineSlot, TocEntry};
 use crate::EpubError;
 
 const OPF_NS: &str = "http://www.idpf.org/2007/opf";
@@ -41,6 +41,8 @@ pub struct ImportReport {
 /// here: they stay in the file and are read when the book needs them.
 pub fn import_epub(path: &Path) -> Result<(Project, ImportReport), EpubError> {
     let source = Arc::new(Source::of(path)?);
+    // Not a larger buffer: the import seeks to thousands of small entry headers, and a
+    // seek discards the buffer, so a big buffer is refilled in full for each one.
     let file = BufReader::new(File::open(path)?);
     import_archive(Box::new(file), Some(source))
 }
@@ -120,9 +122,13 @@ fn import_archive(
                 .and_then(|h| normalize(&opf_dir, &percent_decode(split_fragment(h).0)))
         });
 
-    // 2. Spine: XHTML items are chapters; others stay files outside the reading order.
+    // 2. Spine: XHTML items are chapters. Other spine items (videos, audio) are files
+    // that keep their place in the reading order: each records the spine item before
+    // it, so the writer can put it back after that item.
     let mut chapter_entries: Vec<(String, bool)> = Vec::new();
+    let mut media_slots: HashMap<String, (Option<String>, bool)> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut prev: Option<String> = None;
     for (idref, linear) in &opf.spine {
         let Some(item) = by_id.get(idref.as_str()) else {
             report
@@ -136,20 +142,19 @@ fn import_archive(
         if is_xhtml(&item.media_type) {
             chapter_entries.push((item.path.clone(), *linear));
         } else {
-            report.warnings.push(format!(
-                "{} is not XHTML, so it is kept as a file outside the reading order",
-                item.path
-            ));
+            media_slots.insert(item.path.clone(), (prev.clone(), *linear));
         }
+        prev = Some(item.path.clone());
     }
     let chapter_set: HashSet<String> = chapter_entries.iter().map(|(p, _)| p.clone()).collect();
 
     let mut asset_entries: Vec<(String, String)> = Vec::new();
+    let mut listed: HashSet<String> = HashSet::new();
     for item in &items {
         if chapter_set.contains(&item.path) || consumed.contains(&item.path) {
             continue;
         }
-        if seen.insert(item.path.clone()) {
+        if listed.insert(item.path.clone()) {
             asset_entries.push((item.path.clone(), item.media_type.clone()));
         }
     }
@@ -202,30 +207,24 @@ fn import_archive(
         ));
     }
 
-    // 5. Chapters, with every reference rewritten to the final names.
-    let mut chapters = Vec::with_capacity(chapter_entries.len());
+    // 5. Chapters, with every reference rewritten to the final names. The zip is read
+    // in order on this thread; parsing each chapter is independent work, so it is
+    // spread across the available cores.
+    let mut inputs = Vec::with_capacity(chapter_entries.len());
     for (zip, linear) in &chapter_entries {
         let href = final_of[zip].clone();
         let xml = text_of(&mut files, zip, &mut report)?;
-        let mut doc = match from_xhtml(&xml) {
-            Ok(doc) => doc,
-            Err(err) => {
-                report.warnings.push(format!(
-                    "{href} is not well-formed XHTML ({}); its body is kept as one raw block",
-                    err.0
-                ));
-                Document {
-                    blocks: vec![Block::Raw(body_of(&xml))],
-                    ..Default::default()
-                }
-            }
-        };
-        rewrite_document(&mut doc, &final_of, zip, &href);
-        chapters.push(Chapter {
+        inputs.push(ChapterInput {
+            zip: zip.clone(),
             href,
-            document: doc,
             linear: *linear,
+            xml,
         });
+    }
+    let mut chapters = Vec::with_capacity(inputs.len());
+    for (chapter, warning) in parse_chapters(&inputs, &final_of) {
+        report.warnings.extend(warning);
+        chapters.push(chapter);
     }
 
     // 6. Other files. Stylesheets and markup have their references rewritten.
@@ -250,10 +249,17 @@ fn import_archive(
                 })
             }
         };
+        // A spine item's predecessor is a chapter or another spine file, both of which
+        // have final names by now.
+        let spine = media_slots.get(zip).map(|(before, linear)| SpineSlot {
+            linear: *linear,
+            after: before.as_ref().and_then(|z| final_of.get(z).cloned()),
+        });
         assets.push(Asset {
             href,
             data,
             media_type: normalize_media(media),
+            spine,
         });
     }
 
@@ -401,6 +407,73 @@ struct Resolved {
     overlay: bool,
 }
 
+/// A chapter whose bytes have been read, waiting to be parsed.
+struct ChapterInput {
+    /// The entry name in the zip (the key into the final names).
+    zip: String,
+    /// The name the chapter has in the saved book.
+    href: String,
+    linear: bool,
+    xml: String,
+}
+
+/// Parses and rewrites each chapter, in order. The work is split across the available
+/// cores in contiguous runs, so the output keeps the spine order and the warnings keep
+/// their order too. A chapter that is not well-formed becomes one raw block, with a
+/// warning.
+fn parse_chapters(
+    inputs: &[ChapterInput],
+    final_of: &HashMap<String, String>,
+) -> Vec<(Chapter, Option<String>)> {
+    fn parse_one(input: &ChapterInput, final_of: &HashMap<String, String>) -> (Chapter, Option<String>) {
+        let (mut doc, warning) = match from_xhtml(&input.xml) {
+            Ok(doc) => (doc, None),
+            Err(err) => (
+                Document {
+                    blocks: vec![Block::Raw(body_of(&input.xml))],
+                    ..Default::default()
+                },
+                Some(format!(
+                    "{} is not well-formed XHTML ({}); its body is kept as one raw block",
+                    input.href, err.0
+                )),
+            ),
+        };
+        rewrite_document(&mut doc, final_of, &input.zip, &input.href);
+        let chapter = Chapter {
+            href: input.href.clone(),
+            document: doc,
+            linear: input.linear,
+        };
+        (chapter, warning)
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(inputs.len());
+    if threads <= 1 {
+        return inputs.iter().map(|input| parse_one(input, final_of)).collect();
+    }
+    let run = inputs.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = inputs
+            .chunks(run)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|input| parse_one(input, final_of))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a chapter parser thread panicked"))
+            .collect()
+    })
+}
+
 /// The files of an EPUB, read on demand. Only the entries the import asks for are
 /// inflated, so a book's images are not read unless they are used.
 struct Archive {
@@ -411,14 +484,18 @@ struct Archive {
 
 impl Archive {
     fn new(reader: Box<dyn ReadSeek>) -> Result<Archive, EpubError> {
-        let mut zip = zip::ZipArchive::new(reader)?;
+        let zip = zip::ZipArchive::new(reader)?;
+        // The names and positions come from the central directory, which is already
+        // in memory. Opening each entry (`by_index`) would seek to its header on disk,
+        // which is slow for a book with thousands of files.
         let mut index = HashMap::new();
-        for i in 0..zip.len() {
-            let entry = zip.by_index(i)?;
-            if entry.is_dir() {
+        for name in zip.file_names() {
+            if name.ends_with('/') {
                 continue;
             }
-            index.insert(entry.name().replace('\\', "/"), i);
+            if let Some(i) = zip.index_for_name(name) {
+                index.insert(name.replace('\\', "/"), i);
+            }
         }
         Ok(Archive { zip, index })
     }

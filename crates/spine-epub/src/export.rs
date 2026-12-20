@@ -25,11 +25,36 @@ const CONTAINER_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 
 /// Writes the project to `path` atomically (via a temporary file).
 pub fn export_epub(project: &Project, path: &Path) -> Result<(), EpubError> {
+    let tmp = export_to_temp(project, path)?;
+    commit_export(&tmp, path)
+}
+
+/// Writes the book to a temporary file beside `path` and returns that file's path. The
+/// file at `path` is not touched, so this is safe to run while the book is still open
+/// and being read. Pair it with [`commit_export`].
+pub fn export_to_temp(project: &Project, path: &Path) -> Result<PathBuf, EpubError> {
     let tmp = path.with_extension("epub.tmp");
-    let mut out = write_epub(project, BufWriter::new(File::create(&tmp)?))?;
-    out.flush()?;
-    drop(out);
-    std::fs::rename(&tmp, path)?;
+    let written = File::create(&tmp)
+        .map_err(EpubError::from)
+        .and_then(|file| write_epub(project, BufWriter::new(file)))
+        .and_then(|mut out| {
+            out.flush()?;
+            Ok(())
+        });
+    if let Err(err) = written {
+        // A failed export leaves no partial file behind.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(tmp)
+}
+
+/// Puts a file written by [`export_to_temp`] in place of `path`. Must run after the
+/// book has been saved, and before the book's lazy assets are re-pointed at `path`.
+pub fn commit_export(tmp: &Path, path: &Path) -> Result<(), EpubError> {
+    // The book may be saved over the .epub its lazy assets are read from, which must not be open.
+    crate::project::release_open_source();
+    std::fs::rename(tmp, path)?;
     Ok(())
 }
 
@@ -62,36 +87,64 @@ pub fn write_epub<W: Write + Seek>(project: &Project, out: W) -> Result<W, EpubE
     // Each source .epub is opened once, however many of its assets are copied.
     let mut sources: HashMap<PathBuf, zip::ZipArchive<BufReader<File>>> = HashMap::new();
     for asset in &project.assets {
-        zip.start_file(format!("OEBPS/{}", asset.href), deflated)?;
-        copy_asset(asset, &mut zip, &mut sources)?;
+        let name = format!("OEBPS/{}", asset.href);
+        match &asset.data {
+            AssetData::Zipped { source, entry, .. } => {
+                // Still inside its .epub: the compressed bytes are copied as they are, so
+                // nothing is inflated and deflated again.
+                source.check()?;
+                let archive = open_source(&mut sources, &source.path)?;
+                let index = archive.index_for_name(entry).ok_or_else(|| {
+                    EpubError::Invalid(format!("{entry} is missing from {}", source.path.display()))
+                })?;
+                zip.raw_copy_file_rename(archive.by_index_raw(index)?, name)?;
+            }
+            _ => {
+                // Images, fonts and audio are already compressed; storing them avoids
+                // spending time to shrink them again.
+                let method = if is_compressed_media(&asset.href) { stored } else { deflated };
+                zip.start_file(name, method)?;
+                copy_asset(asset, &mut zip)?;
+            }
+        }
     }
     Ok(zip.finish()?)
 }
 
-/// Streams an asset's bytes into the book being written. Assets still inside an
-/// `.epub` are copied from it entry by entry, and spilled ones from their file, so
-/// neither is held in memory whole.
-fn copy_asset<W: Write>(
-    asset: &Asset,
-    out: &mut W,
-    sources: &mut HashMap<PathBuf, zip::ZipArchive<BufReader<File>>>,
-) -> Result<(), EpubError> {
+/// The archive for an `.epub` the lazy assets are read from, opened on first use.
+fn open_source<'a>(
+    sources: &'a mut HashMap<PathBuf, zip::ZipArchive<BufReader<File>>>,
+    path: &Path,
+) -> Result<&'a mut zip::ZipArchive<BufReader<File>>, EpubError> {
+    if !sources.contains_key(path) {
+        let archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
+        sources.insert(path.to_path_buf(), archive);
+    }
+    sources
+        .get_mut(path)
+        .ok_or_else(|| EpubError::Invalid("source file not open".into()))
+}
+
+/// Whether a file's format is already compressed, so it gains nothing from deflate.
+fn is_compressed_media(href: &str) -> bool {
+    let ext = href.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "woff" | "woff2" | "mp3" | "m4a" | "ogg" | "mp4"
+    )
+}
+
+/// Streams an in-memory or spilled asset's bytes into the book being written. Spilled
+/// ones are read from their file, so they are not held in memory whole. Lazy assets are
+/// raw-copied by the caller instead.
+fn copy_asset<W: Write>(asset: &Asset, out: &mut W) -> Result<(), EpubError> {
     match &asset.data {
         AssetData::Memory(bytes) => out.write_all(bytes)?,
         AssetData::Spilled { path, .. } => {
             std::io::copy(&mut File::open(path)?, out)?;
         }
-        AssetData::Zipped { source, entry, .. } => {
-            source.check()?;
-            if !sources.contains_key(&source.path) {
-                let archive = zip::ZipArchive::new(BufReader::new(File::open(&source.path)?))?;
-                sources.insert(source.path.clone(), archive);
-            }
-            let archive = sources
-                .get_mut(&source.path)
-                .ok_or_else(|| EpubError::Invalid("source file not open".into()))?;
-            let mut item = archive.by_name(entry)?;
-            std::io::copy(&mut item, out)?;
+        AssetData::Zipped { .. } => {
+            return Err(EpubError::Invalid("a lazy asset is copied from its source".into()));
         }
     }
     Ok(())
@@ -193,6 +246,7 @@ fn package_documents(project: &Project, identifier: &str, modified: &str) -> Vec
             linear: true,
         })
         .collect();
+    let spine = reading_order(project, &chapter_items, &asset_items);
 
     let mut manifest = vec![
         Item {
@@ -216,7 +270,7 @@ fn package_documents(project: &Project, identifier: &str, modified: &str) -> Vec
     let mut docs = vec![
         (
             "content.opf".to_string(),
-            content_opf(project, identifier, modified, &manifest, &chapter_items),
+            content_opf(project, identifier, modified, &manifest, &spine),
         ),
         ("nav.xhtml".to_string(), nav_xhtml(project)),
         ("toc.ncx".to_string(), toc_ncx(project, identifier)),
@@ -225,6 +279,63 @@ fn package_documents(project: &Project, identifier: &str, modified: &str) -> Vec
         docs.push((chapter.href.clone(), xhtml));
     }
     docs
+}
+
+/// The reading order: the chapters in their order, with each spine file placed after
+/// the item it followed on import. A spine file whose anchor was removed goes at the end.
+fn reading_order(project: &Project, chapter_items: &[Item], asset_items: &[Item]) -> Vec<Item> {
+    // Spine files by the href of the item they follow (`None`: they come first).
+    let mut after: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (i, asset) in project.assets.iter().enumerate() {
+        if let Some(slot) = &asset.spine {
+            after.entry(slot.after.as_deref()).or_default().push(i);
+        }
+    }
+    let mut placed = vec![false; project.assets.len()];
+    let mut order = Vec::new();
+    place_after(None, project, &after, asset_items, &mut placed, &mut order);
+    for (chapter, item) in project.chapters.iter().zip(chapter_items) {
+        order.push(item.clone());
+        place_after(Some(chapter.href.as_str()), project, &after, asset_items, &mut placed, &mut order);
+    }
+    for (i, asset) in project.assets.iter().enumerate() {
+        if asset.spine.is_some() && !placed[i] {
+            placed[i] = true;
+            order.push(spine_item(asset, &asset_items[i]));
+        }
+    }
+    order
+}
+
+/// Appends the spine files that follow `anchor`, and the files that follow each of them.
+fn place_after<'p>(
+    anchor: Option<&'p str>,
+    project: &'p Project,
+    after: &HashMap<Option<&'p str>, Vec<usize>>,
+    asset_items: &[Item],
+    placed: &mut [bool],
+    order: &mut Vec<Item>,
+) {
+    let Some(indices) = after.get(&anchor) else {
+        return;
+    };
+    for &i in indices {
+        if placed[i] {
+            continue;
+        }
+        placed[i] = true;
+        let asset = &project.assets[i];
+        order.push(spine_item(asset, &asset_items[i]));
+        place_after(Some(asset.href.as_str()), project, after, asset_items, placed, order);
+    }
+}
+
+/// The manifest item for a spine file, with its reading-flow flag from the spine slot.
+fn spine_item(asset: &Asset, item: &Item) -> Item {
+    Item {
+        linear: asset.spine.as_ref().is_none_or(|s| s.linear),
+        ..item.clone()
+    }
 }
 
 /// The table of contents to publish: the book's own, or one entry per chapter.
@@ -537,7 +648,9 @@ fn check(p: &Project) -> Result<(), String> {
     if p.metadata.language.trim().is_empty() {
         return Err("the book needs a language".into());
     }
-    if p.chapters.is_empty() {
+    // A book may have no XHTML chapters if its reading order holds other files (a
+    // video book, for example).
+    if p.chapters.is_empty() && p.assets.iter().all(|a| a.spine.is_none()) {
         return Err("the book has no chapters".into());
     }
 
@@ -654,7 +767,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::{Asset, Metadata};
+    use crate::project::{Asset, Metadata, SpineSlot};
     use spine_doc::{Document, Run};
     use std::io::{Cursor, Read};
 
@@ -884,5 +997,102 @@ mod tests {
         // A second call, and a second write, keep the same identifier.
         ensure_identifier(&mut project);
         assert_eq!(project.metadata.identifier.as_deref(), Some(first.as_str()));
+    }
+
+    /// A video (or other spine file) that follows `after`, or comes first with `None`.
+    fn video(href: &str, after: Option<&str>) -> Asset {
+        Asset {
+            media_type: Some("video/mp4".into()),
+            spine: Some(SpineSlot { linear: true, after: after.map(String::from) }),
+            ..Asset::new(href, vec![0, 1, 2])
+        }
+    }
+
+    fn epub_bytes(project: &Project) -> Vec<u8> {
+        write_epub(project, Cursor::new(Vec::new())).unwrap().into_inner()
+    }
+
+    /// The hrefs of the spine items in `content.opf`, in reading order.
+    fn spine_hrefs(project: &Project) -> Vec<String> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(epub_bytes(project))).unwrap();
+        let opf = read_entry(&mut zip, "OEBPS/content.opf");
+        let spine = &opf[opf.find("<spine").unwrap()..];
+        spine
+            .split("idref=\"")
+            .skip(1)
+            .map(|rest| {
+                let id = rest.split('"').next().unwrap();
+                let item = opf
+                    .split('<')
+                    .find(|t| t.starts_with("item ") && t.contains(&format!("id=\"{id}\"")))
+                    .unwrap();
+                item.split("href=\"").nth(1).unwrap().split('"').next().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    fn book_with(assets: Vec<Asset>) -> Project {
+        Project {
+            metadata: Metadata {
+                title: "Videos".into(),
+                language: "en".into(),
+                identifier: Some("urn:uuid:9".into()),
+                ..Default::default()
+            },
+            chapters: vec![
+                chapter("text/chapter-1.xhtml", "One"),
+                chapter("text/chapter-2.xhtml", "Two"),
+            ],
+            assets,
+            ..Project::default()
+        }
+    }
+
+    #[test]
+    fn spine_files_stay_after_the_item_they_followed() {
+        let project = book_with(vec![
+            video("media/b.mp4", Some("media/a.mp4")),
+            video("media/a.mp4", Some("text/chapter-1.xhtml")),
+            video("media/first.mp4", None),
+        ]);
+        assert_eq!(
+            spine_hrefs(&project),
+            [
+                "media/first.mp4",
+                "text/chapter-1.xhtml",
+                "media/a.mp4",
+                "media/b.mp4",
+                "text/chapter-2.xhtml",
+            ]
+        );
+
+        // Importing the book again gives every spine file the same predecessor.
+        let (back, _) = crate::import::import_epub_bytes(&epub_bytes(&project)).unwrap();
+        let slot = |href: &str| {
+            back.assets.iter().find(|a| a.href == href).unwrap().spine.clone().unwrap()
+        };
+        assert_eq!(slot("media/first.mp4").after, None);
+        assert_eq!(slot("media/a.mp4").after.as_deref(), Some("text/chapter-1.xhtml"));
+        assert_eq!(slot("media/b.mp4").after.as_deref(), Some("media/a.mp4"));
+    }
+
+    #[test]
+    fn a_spine_file_whose_anchor_is_gone_goes_last() {
+        let project = book_with(vec![video("media/a.mp4", Some("text/missing.xhtml"))]);
+        assert_eq!(
+            spine_hrefs(&project),
+            ["text/chapter-1.xhtml", "text/chapter-2.xhtml", "media/a.mp4"]
+        );
+    }
+
+    #[test]
+    fn a_book_of_spine_files_alone_can_be_saved() {
+        let mut project = book_with(vec![video("media/a.mp4", None)]);
+        project.chapters.clear();
+        assert!(check(&project).is_ok());
+        assert_eq!(spine_hrefs(&project), ["media/a.mp4"]);
+
+        project.assets[0].spine = None;
+        assert_eq!(check(&project), Err("the book has no chapters".to_string()));
     }
 }

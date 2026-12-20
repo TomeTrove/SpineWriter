@@ -84,7 +84,7 @@ impl SearchState {
         let replace = cx.new(|cx| TextInput::new_compact(cx, "Replace"));
         // Typing in Find searches again. The Replace text is read only when a replace runs.
         let subs = vec![cx.subscribe(&find, |this: &mut Workspace, _, _: &InputChanged, cx| {
-            this.search_refresh(cx)
+            this.search_debounced(cx)
         })];
         SearchState {
             find,
@@ -111,7 +111,7 @@ pub struct Source {
 
 /// The text of a text asset, or `None` for binary data (anything not UTF-8, or with NUL bytes).
 /// Whether a file name is that of a text format, so a file still in the `.epub` is worth reading.
-fn text_named(href: &str) -> bool {
+pub(super) fn text_named(href: &str) -> bool {
     let ext = href.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     matches!(
         ext.as_str(),
@@ -137,6 +137,15 @@ impl Workspace {
             regex: s.regex,
             preserve: s.preserve,
         }
+    }
+
+    /// Searches again once typing has paused for a moment. Each keystroke used to search
+    /// the whole book at once; now a burst of typing searches once, at the end.
+    pub(super) fn search_debounced(&mut self, cx: &mut Context<Self>) {
+        self.search_pending = Some(cx.spawn(async move |this, cx| {
+            gpui::Timer::after(std::time::Duration::from_millis(150)).await;
+            let _ = this.update(cx, |ws, cx| ws.search_refresh(cx));
+        }));
     }
 
     /// Searches every file again and rebuilds the list. A bad pattern is shown under
@@ -176,21 +185,32 @@ impl Workspace {
     /// Every file the search covers, in the order the list shows them: chapters, the
     /// package files, then text assets. Binary assets are left out.
     pub(super) fn search_sources(&self, cx: &App) -> Vec<Source> {
-        let mut targets: Vec<Target> = self
-            .project
-            .chapters
-            .iter()
-            .map(|c| Target::Chapter(c.href.clone()))
-            .collect();
-        targets.extend(PACKAGE_FILES.iter().map(|p| Target::Package(p.to_string())));
-        targets.extend(self.project.assets.iter().map(|a| Target::Asset(a.href.clone())));
-        targets
-            .into_iter()
-            .filter_map(|target| {
-                let text = self.source_of(&target, cx)?;
-                Some(Source { target, text })
-            })
-            .collect()
+        let mut sources = Vec::new();
+        for chapter in &self.project.chapters {
+            let target = Target::Chapter(chapter.href.clone());
+            if let Some(text) = self.source_of(&target, cx) {
+                sources.push(Source { target, text });
+            }
+        }
+        for path in PACKAGE_FILES {
+            let target = Target::Package(path.to_string());
+            if let Some(text) = self.source_of(&target, cx) {
+                sources.push(Source { target, text });
+            }
+        }
+        // The assets are walked directly. Looking each one up by href (what `source_of`
+        // does) would scan every asset for every asset, once per keystroke.
+        for asset in &self.project.assets {
+            let target = Target::Asset(asset.href.clone());
+            let text = match self.source_editor(&target) {
+                Some(raw) => Some(raw.read(cx).text().to_string()),
+                None => Self::asset_text(asset, &asset.href),
+            };
+            if let Some(text) = text {
+                sources.push(Source { target, text });
+            }
+        }
+        sources
     }
 
     /// The text a file's search and replace work on: what its open source editor
@@ -203,18 +223,23 @@ impl Workspace {
         match target {
             Target::Chapter(href) => self.live_document(href, cx).map(|doc| to_xhtml(&doc)),
             Target::Asset(href) => {
-                if preview::shows(href) == Shows::Image {
-                    return None;
-                }
                 let asset = self.project.assets.iter().find(|a| a.href == *href)?;
-                // A binary file still inside the .epub is not read just to be searched.
-                if matches!(asset.data, spine_epub::AssetData::Zipped { .. }) && !text_named(href) {
-                    return None;
-                }
-                text_of(&asset.bytes().ok()?)
+                Self::asset_text(asset, href)
             }
             Target::Package(path) => spine_epub::package_file(&self.project, path),
         }
+    }
+
+    /// The text an asset contributes to a search, or `None` when it is not text. Images
+    /// and binary files still inside the .epub are not read just to be searched.
+    fn asset_text(asset: &spine_epub::Asset, href: &str) -> Option<String> {
+        if preview::shows(href) == Shows::Image {
+            return None;
+        }
+        if matches!(asset.data, spine_epub::AssetData::Zipped { .. }) && !text_named(href) {
+            return None;
+        }
+        text_of(&asset.bytes().ok()?)
     }
 
     /// The source editor that shows `target`, when one is open: a chapter's XHTML
@@ -314,7 +339,7 @@ impl Workspace {
                 self.project = trial;
             }
         }
-        self.dirty = true;
+        self.mark_changed();
         cx.notify();
         Ok(())
     }

@@ -115,11 +115,13 @@ fn main() {
                 href: "images/cover.svg".into(),
                 media_type: None,
                 data: AssetData::Memory(COVER_SVG.as_bytes().to_vec()),
+                spine: None,
             },
             Asset {
                 href: "styles/book.css".into(),
                 media_type: None,
                 data: AssetData::Memory(BOOK_CSS.as_bytes().to_vec()),
+                spine: None,
             },
         ],
         cover: Some("images/cover.svg".into()),
