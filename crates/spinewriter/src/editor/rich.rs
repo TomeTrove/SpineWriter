@@ -24,6 +24,7 @@ use spine_doc::{
     OBJECT_CHAR,
 };
 
+use super::text_ops;
 use super::{EditorChanged, LinkHover, LinkRequest, OpenLink};
 
 actions!(
@@ -950,15 +951,41 @@ impl RichEditor {
     }
 
     /// The word around `pos`, for double-click selection.
+    /// The word a double click at `pos` selects: the run of characters of the same kind
+    /// (letters and digits, spaces, or symbols, as the source editor counts them). A line
+    /// break is a word of its own.
     fn word_range_at(&self, pos: usize) -> Range<usize> {
         let flat: Vec<char> = self.flat_text().chars().collect();
-        let is_word = |i: usize| flat.get(i).map_or(false, |c| c.is_alphanumeric());
-        let mut a = pos.min(flat.len());
-        let mut b = a;
-        while a > 0 && is_word(a - 1) {
+        if flat.is_empty() {
+            return 0..0;
+        }
+        let pivot = pos.min(flat.len() - 1);
+        let class = text_ops::class_of(flat[pivot]);
+        if class == text_ops::Class::Break {
+            return pivot..pivot + 1;
+        }
+        let mut a = pivot;
+        while a > 0 && text_ops::class_of(flat[a - 1]) == class {
             a -= 1;
         }
-        while b < flat.len() && is_word(b) {
+        let mut b = pivot + 1;
+        while b < flat.len() && text_ops::class_of(flat[b]) == class {
+            b += 1;
+        }
+        a..b
+    }
+
+    /// The paragraph a triple click at `pos` selects: its text, without the line break
+    /// that ends it.
+    fn paragraph_range_at(&self, pos: usize) -> Range<usize> {
+        let flat: Vec<char> = self.flat_text().chars().collect();
+        let p = pos.min(flat.len());
+        let mut a = p;
+        while a > 0 && flat[a - 1] != '\n' {
+            a -= 1;
+        }
+        let mut b = p;
+        while b < flat.len() && flat[b] != '\n' {
             b += 1;
         }
         a..b
@@ -1186,6 +1213,12 @@ impl RichEditor {
             self.sel = Selection {
                 anchor: w.start,
                 head: w.end,
+            };
+        } else if ev.click_count >= 3 {
+            let p = self.paragraph_range_at(idx);
+            self.sel = Selection {
+                anchor: p.start,
+                head: p.end,
             };
         } else if ev.modifiers.shift {
             self.sel.head = idx;

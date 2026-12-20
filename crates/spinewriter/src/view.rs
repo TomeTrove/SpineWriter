@@ -16,14 +16,15 @@ use crate::chat::transcript::{Item, ToolStatus};
 use crate::contributors;
 use crate::markdown_view;
 use crate::editor::input::TextInput;
+use crate::editor::raw::RawEditor;
 use crate::explorer::{self, Icon, Node, Row};
-use crate::prefs::{self, ChatModel, FormatIndent, FormatInline, FormatSetting};
+use crate::prefs::{self, ChatModel, FormatIndent, FormatInline, FormatSetting, TagClose};
 use crate::toast::Level;
 use crate::workspace::InlineKind;
 use crate::workspace::{Drag, RAIL_W, STATUS_H};
 use crate::ui::{self, theme};
 use crate::workspace::{
-    file_name, Choice, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, MetaView, PanelTab, Problem, Rail,
+    file_name, Choice, Cmd, Field, Format, LICENSE_NAME, LICENSE_URL, MetaView, PanelTab, Rail,
     REPOSITORY, SettingsCategory, TabKind, View, Workspace,
 };
 
@@ -31,6 +32,23 @@ use crate::workspace::{
 pub(crate) const TITLE_H: f32 = 32.0;
 /// The hover colour of the close button, shared with the reader's title bar.
 pub(crate) const CLOSE_HOVER: u32 = 0xe81123;
+
+/// A source editor with a right-click menu. The menu offers Format Document when
+/// `formattable` is true; otherwise the editor is shown bare.
+fn source_with_menu(raw: Entity<RawEditor>, formattable: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    let area = div().flex().flex_col().flex_1().min_h_0().child(raw);
+    if !formattable {
+        return area.into_any_element();
+    }
+    area.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+            let items = vec![(SharedString::from("Format Document"), Cmd::FormatDocument)];
+            this.open_menu(ev.position, items, cx);
+        }),
+    )
+    .into_any_element()
+}
 
 /// A button on the Chat page and in its sidebar. The caller adds the click handler.
 fn chat_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -183,6 +201,10 @@ enum Slot {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(index) = self.pending_problem.take() {
+            self.run(Cmd::GoToProblem(index), window, cx);
+        }
+        self.sync_panel_views(cx);
         window.set_window_title(&self.window_title());
         self.sync_chat_book();
         self.tick_toasts(cx);
@@ -1265,15 +1287,46 @@ impl Workspace {
                 ("Own line", FormatSetting::Inline(FormatInline::OwnLine), p.fmt_inline == FormatInline::OwnLine),
             ],
         );
+        let long_lines = Self::choice_row(
+            cx,
+            "Long lines",
+            "editor-wrap",
+            vec![
+                ("Scroll sideways", FormatSetting::EditorWrap(false), !p.editor_wrap),
+                ("Wrap", FormatSetting::EditorWrap(true), p.editor_wrap),
+            ],
+        );
+        let tag_close = Self::choice_row(
+            cx,
+            "Closing tags",
+            "editor-tag-close",
+            vec![
+                ("On", FormatSetting::EditorTagClose(TagClose::On), p.editor_tag_close == TagClose::On),
+                ("Off", FormatSetting::EditorTagClose(TagClose::Off), p.editor_tag_close == TagClose::Off),
+            ],
+        );
         div()
             .flex()
             .flex_col()
             .gap_3()
             .pt_4()
-            .child(div().text_size(px(15.0)).child("Source formatting"))
+            .child(div().text_size(px(15.0)).child("Source editor"))
             .child(
                 div().text_color(rgb(theme::MUTED)).child(
-                    "Used when a chapter is shown as XHTML source, and by Format Document (Edit menu, Shift+Alt+F).",
+                    "How the XHTML and other source views behave. Tab and Shift+Tab indent with the Indent setting below. Alt+Z also toggles wrapping.",
+                ),
+            )
+            .child(long_lines)
+            .child(tag_close)
+            .child(
+                div().pt_2().text_color(rgb(theme::MUTED)).child(
+                    "Closing tags: typing > after an opening tag such as <div> adds its closing tag after the cursor, in XHTML and HTML.",
+                ),
+            )
+            .child(div().pt_4().text_size(px(15.0)).child("Source formatting"))
+            .child(
+                div().text_color(rgb(theme::MUTED)).child(
+                    "Used when a chapter is shown as XHTML source, and by Format Document (right-click in a source editor, or Shift+Alt+F).",
                 ),
             )
             .child(indent)
@@ -2279,7 +2332,7 @@ impl Workspace {
                             .child(format!("Cannot show this as the book's details: {err}")),
                     );
                 }
-                col.child(raw.clone()).into_any_element()
+                col.child(source_with_menu(raw.clone(), true, cx)).into_any_element()
             }
             Some(TabKind::Script { path, raw, .. }) => div()
                 .flex()
@@ -2342,7 +2395,7 @@ impl Workspace {
                         .text_color(rgb(theme::MUTED))
                         .child(path.clone()),
                 )
-                .child(raw.clone())
+                .child(source_with_menu(raw.clone(), spine_format::language_of(path).is_some(), cx))
                 .into_any_element(),
             Some(TabKind::Chapter {
                 pretty,
@@ -2407,7 +2460,7 @@ impl Workspace {
                 }
                 let content = match view {
                     View::Pretty => pretty.clone().into_any_element(),
-                    View::Raw => raw.clone().into_any_element(),
+                    View::Raw => source_with_menu(raw.clone(), true, cx),
                 };
                 col.child(content).into_any_element()
             }
@@ -2542,46 +2595,36 @@ impl Workspace {
                     })),
             );
 
-        let mut body = div()
-            .id("panel-body")
+        // The Output and Problems text is read-only and selectable; the editors show it.
+        let muted = |text: &'static str| div().px_3().py_1().text_color(rgb(theme::MUTED)).child(text);
+        let body = div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.output_scroll)
-            .px_3()
-            .py_1()
-            .font_family("Consolas");
-        match self.panel_tab {
-            PanelTab::Problems => {
-                if self.problems.is_empty() {
-                    body = body.child(div().text_color(rgb(theme::MUTED)).child("No problems."));
-                }
-                for (index, Problem { error, message, target, .. }) in self.problems.iter().enumerate() {
-                    let row = div()
-                        .id(SharedString::from(format!("problem-{index}")))
-                        .text_color(rgb(if *error { theme::ERROR } else { theme::WARNING }))
-                        .child(format!("{} {message}", if *error { "error:" } else { "warning:" }));
-                    body = body.child(if target.is_some() {
-                        row.cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::BAR)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.run(Cmd::GoToProblem(index), window, cx)
-                            }))
-                            .into_any_element()
-                    } else {
-                        row.into_any_element()
-                    });
-                }
-            }
-            PanelTab::Output => {
-                if self.output.is_empty() {
-                    body = body.child(div().text_color(rgb(theme::MUTED)).child("No output yet."));
-                }
-                for line in &self.output {
-                    body = body.child(div().child(line.clone()));
-                }
-            }
-        }
+            .font_family("Consolas")
+            .child(match self.panel_tab {
+                PanelTab::Problems if self.problems.is_empty() => muted("No problems.").into_any_element(),
+                PanelTab::Problems => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .py_1()
+                    .child(self.problems_view.clone())
+                    .into_any_element(),
+                PanelTab::Output if self.output.is_empty() => muted("No output yet.").into_any_element(),
+                PanelTab::Output => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .py_1()
+                    .child(self.output_view.clone())
+                    .into_any_element(),
+            });
 
         div()
             .flex()

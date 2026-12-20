@@ -86,6 +86,14 @@ impl ChatModel {
     }
 }
 
+/// Whether typing `>` after an opening tag in markup adds the closing tag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TagClose {
+    #[default]
+    On,
+    Off,
+}
+
 /// The indentation the source formatter uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FormatIndent {
@@ -147,6 +155,10 @@ pub enum FormatSetting {
     Indent(FormatIndent),
     Wrap(Option<usize>),
     Inline(FormatInline),
+    /// Whether the source editor wraps long lines.
+    EditorWrap(bool),
+    /// Whether typing `>` in markup closes the tag.
+    EditorTagClose(TagClose),
 }
 
 /// All the reader's settings. The default is the look the reader has always had.
@@ -165,6 +177,10 @@ pub struct Prefs {
     pub fmt_wrap: Option<usize>,
     /// Whether inline elements get lines of their own.
     pub fmt_inline: FormatInline,
+    /// Whether the source editor wraps long lines. Off: long lines scroll sideways.
+    pub editor_wrap: bool,
+    /// Whether typing `>` after an opening tag in markup adds the closing tag.
+    pub editor_tag_close: TagClose,
 }
 
 impl Prefs {
@@ -198,9 +214,15 @@ impl Prefs {
         let wrap = self.fmt_wrap.map_or("off".to_string(), |w| w.to_string());
         let fmt_indent = self.fmt_indent.key();
         let fmt_inline = self.fmt_inline.key();
+        let editor_wrap = if self.editor_wrap { "on" } else { "off" };
+        let editor_tag_close = match self.editor_tag_close {
+            TagClose::On => "on",
+            TagClose::Off => "off",
+        };
         format!(
             "theme={theme}\ntext={text}\nwidth={width}\nmcp={mcp}\nchat_model={chat_model}\n\
-             fmt_indent={fmt_indent}\nfmt_wrap={wrap}\nfmt_inline={fmt_inline}\n"
+             fmt_indent={fmt_indent}\nfmt_wrap={wrap}\nfmt_inline={fmt_inline}\n\
+             editor_wrap={editor_wrap}\neditor_tag_close={editor_tag_close}\n"
         )
     }
 
@@ -245,6 +267,10 @@ impl Prefs {
                 }
                 ("fmt_inline", "flow") => prefs.fmt_inline = FormatInline::Flow,
                 ("fmt_inline", "own") => prefs.fmt_inline = FormatInline::OwnLine,
+                ("editor_wrap", "on") => prefs.editor_wrap = true,
+                ("editor_wrap", "off") => prefs.editor_wrap = false,
+                ("editor_tag_close", "on") => prefs.editor_tag_close = TagClose::On,
+                ("editor_tag_close", "off") => prefs.editor_tag_close = TagClose::Off,
                 _ => {}
             }
         }
@@ -338,6 +364,8 @@ mod tests {
             fmt_indent: FormatIndent::Tab,
             fmt_wrap: Some(100),
             fmt_inline: FormatInline::OwnLine,
+            editor_wrap: true,
+            editor_tag_close: TagClose::Off,
         };
         assert_eq!(Prefs::from_text(&prefs.to_text()), prefs);
         assert_eq!(Prefs::from_text(&Prefs::default().to_text()), Prefs::default());
@@ -362,6 +390,16 @@ mod tests {
         let wrapped = Prefs::from_text("fmt_wrap=80\n");
         assert_eq!(wrapped.fmt_wrap, Some(80));
         assert_eq!(wrapped.format_options().wrap, Some(80));
+    }
+
+    #[test]
+    fn editor_settings_default_to_no_wrap_and_tag_closing() {
+        let prefs = Prefs::default();
+        assert!(!prefs.editor_wrap);
+        assert_eq!(prefs.editor_tag_close, TagClose::On);
+        let prefs = Prefs::from_text("editor_wrap=on\neditor_tag_close=off\n");
+        assert!(prefs.editor_wrap);
+        assert_eq!(prefs.editor_tag_close, TagClose::Off);
     }
 
     #[test]

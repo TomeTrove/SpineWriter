@@ -20,7 +20,8 @@ use spine_script::Request;
 
 use crate::editor::input::TextInput;
 use crate::prefs::{self, ChatModel, FormatSetting};
-use crate::editor::raw::RawEditor;
+use crate::editor::raw::{LineClicked, RawEditor};
+use crate::editor::syntax::Syntax;
 use crate::editor::rich::RichEditor;
 use crate::editor::{EditorChanged, LinkHover, LinkRequest, OpenLink};
 use crate::toast::{Level, ToastQueue};
@@ -637,7 +638,16 @@ pub struct Workspace {
     pub problems: Vec<Problem>,
     pub output: Vec<String>,
     /// Scroll position of the Output panel; it follows new lines while at the bottom.
-    pub output_scroll: ScrollHandle,
+    /// The Output panel's editor, kept in step with `output`.
+    pub output_view: Entity<RawEditor>,
+    /// The Problems panel's editor: one line per problem, kept in step with `problems`.
+    pub problems_view: Entity<RawEditor>,
+    /// How many lines of `output` the Output panel has been given.
+    pub output_shown: usize,
+    /// A problem line that was clicked, to open on the next frame.
+    pub pending_problem: Option<usize>,
+    /// Keeps the Problems panel's click handler subscribed.
+    pub _problem_click: Subscription,
     /// A message for the status bar, replaced by the next command.
     pub message: Option<SharedString>,
     /// The link under the pointer in the page, shown in the status bar while it is there.
@@ -843,6 +853,20 @@ pub fn new_book_project() -> Project {
 impl Workspace {
     /// The window's state before any book is open.
     pub fn empty(cx: &mut Context<Self>) -> Self {
+        let output_view = cx.new(|cx| {
+            let mut e = RawEditor::new_log(cx, String::new());
+            e.set_syntax(Syntax::Log);
+            e
+        });
+        let problems_view = cx.new(|cx| {
+            let mut e = RawEditor::new_log(cx, String::new());
+            e.set_syntax(Syntax::Log);
+            e
+        });
+        let problem_click = cx.subscribe(&problems_view, |this: &mut Workspace, _, ev: &LineClicked, cx| {
+            this.pending_problem = Some(ev.0);
+            cx.notify();
+        });
         Workspace {
             confirm: None,
             confirm_focus: cx.focus_handle(),
@@ -881,7 +905,11 @@ impl Workspace {
             inline: None,
             problems: Vec::new(),
             output: Vec::new(),
-            output_scroll: ScrollHandle::new(),
+            output_view,
+            problems_view,
+            output_shown: 0,
+            pending_problem: None,
+            _problem_click: problem_click,
             message: None,
             link_hint: None,
             toasts: ToastQueue::default(),
@@ -999,16 +1027,25 @@ impl Workspace {
     }
 
     fn log(&mut self, line: impl Into<String>) {
-        // Follow the output only if the user has not scrolled up to read earlier lines.
-        let at_bottom = {
-            let max = self.output_scroll.max_offset().height;
-            let shown = -self.output_scroll.offset().y;
-            shown >= max - px(1.0)
-        };
+        // The Output panel's editor takes the new line on the next frame (see sync_panel_views).
         self.output.push(line.into());
-        if at_bottom {
-            self.output_scroll.scroll_to_bottom();
+    }
+
+    /// Brings the Output and Problems editors up to date with `output` and `problems`.
+    /// Called before each frame.
+    pub(crate) fn sync_panel_views(&mut self, cx: &mut Context<Self>) {
+        if self.output.len() < self.output_shown {
+            self.output_shown = 0;
+            self.output_view.update(cx, |e, cx| e.set_log_text(String::new(), cx));
         }
+        if self.output.len() > self.output_shown {
+            let sep = if self.output_shown > 0 { "\n" } else { "" };
+            let piece = format!("{sep}{}", self.output[self.output_shown..].join("\n"));
+            self.output_shown = self.output.len();
+            self.output_view.update(cx, |e, cx| e.append_log(&piece, cx));
+        }
+        let problems = problems_text(&self.problems);
+        self.problems_view.update(cx, |e, cx| e.set_log_text(problems, cx));
     }
 
     /// Reports something that went wrong: an error toast, the status bar, and a Problems entry.
@@ -1344,7 +1381,7 @@ impl Workspace {
             }
             Cmd::PanelTab(tab) => {
                 if tab == PanelTab::Output {
-                    self.output_scroll.scroll_to_bottom();
+                    self.output_view.read(cx).scroll_to_end();
                 }
                 self.panel_tab = tab;
                 self.panel = true;
@@ -1384,12 +1421,15 @@ impl Workspace {
             FormatSetting::Indent(v) => p.fmt_indent = v,
             FormatSetting::Wrap(v) => p.fmt_wrap = v,
             FormatSetting::Inline(v) => p.fmt_inline = v,
+            FormatSetting::EditorWrap(v) => p.editor_wrap = v,
+            FormatSetting::EditorTagClose(v) => p.editor_tag_close = v,
         });
         cx.notify();
     }
 
     /// Formats the source of the active tab, when that tab is a source editor: a
     /// chapter in XHTML source view, a file tab, or the package file in source view.
+    /// Reached from the right-click menu of a source editor, or Shift+Alt+F.
     fn format_document(&mut self, cx: &mut Context<Self>) {
         enum Target {
             Source(Entity<RawEditor>, Language),
@@ -1426,10 +1466,14 @@ impl Workspace {
     }
 
     fn format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
-        // Undo in a source view undoes that editor's text; page views keep their own history.
-        if matches!(format, Format::Undo) {
+        // Undo and redo in a source view act on that editor's text; page views keep their own history.
+        if matches!(format, Format::Undo | Format::Redo) {
             if let Some(raw) = self.active_source_editor() {
-                raw.update(cx, |r, cx| r.undo(cx));
+                if matches!(format, Format::Undo) {
+                    raw.update(cx, |r, cx| r.undo(cx));
+                } else {
+                    raw.update(cx, |r, cx| r.redo(cx));
+                }
                 return;
             }
         }
@@ -1484,7 +1528,11 @@ impl Workspace {
         let doc = chapter.document.clone();
         let raw_text = to_xhtml(&doc);
         let pretty = cx.new(|cx| RichEditor::new(cx, doc));
-        let raw = cx.new(|cx| RawEditor::new(cx, raw_text));
+        let raw = cx.new(|cx| {
+            let mut raw = RawEditor::new(cx, raw_text);
+            raw.set_syntax(Syntax::Xhtml);
+            raw
+        });
         let link_chapter = href.to_string();
         let subs = vec![
             cx.subscribe(&pretty, |this: &mut Workspace, _, _: &EditorChanged, cx| {
@@ -1551,7 +1599,12 @@ impl Workspace {
             self.fail(format!("{path} cannot be shown as text"));
             return;
         };
-        let raw = cx.new(|cx| RawEditor::new(cx, text.clone()));
+        let syntax = Syntax::from_path(path);
+        let raw = cx.new(|cx| {
+            let mut raw = RawEditor::new(cx, text.clone());
+            raw.set_syntax(syntax);
+            raw
+        });
         let subs = vec![cx.subscribe(&raw, |this: &mut Workspace, _, _: &EditorChanged, cx| {
             this.mark_dirty(cx)
         })];
@@ -1644,7 +1697,11 @@ impl Workspace {
                 // `set_meta_view` and `refresh_file_tab`). Building it here renders every
                 // chapter, which made opening a large book wait for nothing visible.
                 let text = String::new();
-                let raw = cx.new(|cx| RawEditor::new(cx, text.clone()));
+                let raw = cx.new(|cx| {
+                    let mut raw = RawEditor::new(cx, text.clone());
+                    raw.set_syntax(Syntax::Markup);
+                    raw
+                });
                 let subs = vec![cx.subscribe(&raw, |this: &mut Workspace, _, _: &EditorChanged, cx| {
                     this.mark_dirty(cx)
                 })];
@@ -2873,7 +2930,7 @@ impl Workspace {
     }
 
     /// Opens the chapter a problem refers to.
-    fn go_to_problem(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn go_to_problem(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(problem) = self.problems.get(index) else {
             return;
         };
@@ -2967,7 +3024,6 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
         1 => vec![
             ("Undo\tCtrl+Z", Cmd::Format(Format::Undo)),
             ("Redo\tCtrl+Y", Cmd::Format(Format::Redo)),
-            ("Format Document\tShift+Alt+F", Cmd::FormatDocument),
         ],
         2 => vec![
             ("Toggle Sidebar", Cmd::ToggleSidebar),
@@ -2983,6 +3039,34 @@ pub fn menu_items_for(index: usize) -> Vec<(&'static str, Cmd)> {
         ],
         4 => vec![("Keyboard Shortcuts", Cmd::ShowShortcuts)],
         _ => Vec::new(),
+    }
+}
+
+/// The Problems panel's text: one line per problem, so line N is problem N. Line breaks
+/// in a message become spaces.
+pub fn problems_text(problems: &[Problem]) -> String {
+    problems
+        .iter()
+        .map(|p| {
+            let kind = if p.error { "error:" } else { "warning:" };
+            format!("{kind} {}", p.message.replace(['\r', '\n'], " "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    #[test]
+    fn problems_text_has_one_line_per_problem() {
+        let problems = vec![
+            Problem { error: true, message: "bad\nthing".into(), target: None, line: None },
+            Problem { error: false, message: "odd".into(), target: None, line: None },
+        ];
+        assert_eq!(problems_text(&problems), "error: bad thing\nwarning: odd");
+        assert_eq!(problems_text(&[]), "");
     }
 }
 
@@ -3091,6 +3175,10 @@ const SHORTCUTS: &[&str] = &[
     "Ctrl+B / Ctrl+I / Ctrl+U  Bold / italic / underline",
     "Ctrl+K  Add, edit or remove a link",
     "Tab / Shift+Tab  Next / previous table cell",
+    "Source view: Tab / Shift+Tab  Indent / unindent the selected lines",
+    "Source view: Shift+Alt+Up / Down  Copy the lines; Alt+Up / Down  Move them",
+    "Source view: Ctrl+Shift+K  Delete the lines; Ctrl+/  Comment or uncomment; Alt+Z  Wrap long lines",
+    "Source view: Ctrl+Left / Right  Move by word; double click a word, triple click a line",
     "Shift+Alt+F  Format the open source (XHTML, CSS, Markdown, YAML and others)",
     "Ctrl+J  Toggle panel",
     "Ctrl+W  Close tab",
@@ -3126,6 +3214,9 @@ mod menu_tests {
         assert!(menu_items_for(MENUS.len()).is_empty());
         assert!(menu_items_for(0).contains(&("Quit\tCtrl+Q", Cmd::Quit)));
         assert_eq!(menu_items_for(0)[0].1, Cmd::NewEpub);
+        // Format Document lives on the source editor's right-click menu, not the Edit menu.
+        assert!(!menu_items_for(1).iter().any(|(_, c)| *c == Cmd::FormatDocument));
+        assert!(menu_items_for(1).iter().any(|(_, c)| *c == Cmd::Format(Format::Undo)));
         assert!(!menu_items_for(0).iter().any(|(l, _)| l.contains("Folder")));
         assert!(menu_items_for(3).iter().any(|(l, c)| *c == Cmd::Validate && l.ends_with("F7")));
     }

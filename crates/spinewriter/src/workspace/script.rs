@@ -184,7 +184,7 @@ impl Workspace {
         };
         self.panel = true;
         self.panel_tab = PanelTab::Output;
-        self.output_scroll.scroll_to_bottom();
+        self.output_view.read(cx).scroll_to_end();
         let output_start = self.output.len();
         self.log(format!("Running {name}"));
 
@@ -629,7 +629,11 @@ impl Workspace {
             Ok(text) => text,
             Err(err) => return self.fail(format!("Could not open {}: {err}", path.display())),
         };
-        let raw = cx.new(|cx| RawEditor::new(cx, text.clone()));
+        let raw = cx.new(|cx| {
+            let mut raw = RawEditor::new(cx, text.clone());
+            raw.set_syntax(crate::editor::syntax::Syntax::Rhai);
+            raw
+        });
         self.tabs.push(TabKind::Script { path, raw, base: text });
         let i = self.tabs.len() - 1;
         self.activate(i, window, cx);

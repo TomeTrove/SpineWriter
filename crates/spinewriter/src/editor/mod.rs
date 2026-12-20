@@ -2,9 +2,12 @@
 //! [`raw::RawEditor`] edits the XHTML source. [`input::TextInput`] is a
 //! single-line field used by dialogs.
 
+pub mod history;
 pub mod input;
 pub mod raw;
 pub mod rich;
+pub mod syntax;
+pub mod text_ops;
 
 /// Emitted by an editor after its content changes (not for caret movement).
 #[derive(Clone, Copy, Debug)]

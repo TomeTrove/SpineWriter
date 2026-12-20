@@ -18,6 +18,10 @@ getrandom = "0.2"
 rfd = "0.15"
 unicode-segmentation = "1"
 
+[dev-dependencies]
+# Lets the editor tests open a real editor in a test window.
+gpui = { version = "0.2", features = ["test-support"] }
+
 [build-dependencies]
 winresource = "0.1"
 
