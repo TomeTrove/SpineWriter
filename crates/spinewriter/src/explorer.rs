@@ -51,8 +51,8 @@ pub fn icon_for(name: &str) -> Icon {
         Some("ttf" | "otf" | "woff" | "woff2") => Icon::Font,
         Some("opf") => Icon::Opf,
         Some("ncx") => Icon::Ncx,
-        Some("xml") => Icon::Xml,
-        Some("txt" | "md") => Icon::Text,
+        Some("xml" | "smil") => Icon::Xml,
+        Some("txt" | "md" | "markdown" | "vtt" | "json" | "js" | "csv") => Icon::Text,
         _ => Icon::Other,
     }
 }
@@ -264,6 +264,10 @@ mod tests {
         assert_eq!(icon_for("ch1.xhtml"), Icon::Xhtml);
         assert_eq!(icon_for("book.css"), Icon::Css);
         assert_eq!(icon_for("LICENSE"), Icon::Other);
+        assert_eq!(icon_for("clip.smil"), Icon::Xml);
+        assert_eq!(icon_for("captions.vtt"), Icon::Text);
+        assert!(icon_for("clip.SMIL").is_text());
+        assert!(icon_for("captions.vtt").is_text());
         assert!(Icon::Css.is_text());
         assert!(!Icon::Image.is_text());
     }

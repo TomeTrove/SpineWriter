@@ -312,7 +312,7 @@ fn layout_row(
 ) -> Pixels {
     let text_system = window.text_system().clone();
     let base = window.text_style().font();
-    let color = window.text_style().color;
+    let color: Hsla = rgb(TEXT).into();
     let col_w = width / (table_columns(doc, first) as f32);
     let pad = px(CELL_PAD);
     let font_size = px(CELL_FONT);
@@ -375,7 +375,9 @@ fn layout_row(
 fn layout_document(window: &mut Window, doc: &Document, width: Pixels) -> (Vec<BlockLayout>, Pixels) {
     let text_system = window.text_system().clone();
     let base = window.text_style().font();
-    let color = window.text_style().color;
+    // The page's own text colour. Not the inherited style: this runs while the layout is
+    // measured, where the page's colour is not in effect, and the result is cached.
+    let color: Hsla = rgb(TEXT).into();
     let starts = doc::block_starts(doc);
     let mut out = Vec::with_capacity(doc.blocks.len());
     let mut y = px(0.0);
