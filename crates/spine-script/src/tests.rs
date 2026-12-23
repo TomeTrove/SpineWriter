@@ -684,3 +684,22 @@ fn deleting_a_file_drops_its_package_links_and_spine_properties() {
     apply(&mut p, Request::Delete("text/two.xhtml".into())).unwrap();
     assert!(p.metadata.package.spine_properties.is_empty());
 }
+
+#[test]
+fn moving_and_deleting_update_bindings_and_collections() {
+    let mut p = with_package_links(book());
+    p.metadata.package.bindings = Some(r#"<bindings><mediaType media-type="x/y" handler="text/one.xhtml"/></bindings>"#.into());
+    p.metadata.package.collections = vec![
+        r#"<collection role="index"><link href="text/one.xhtml"/><link href="text/two.xhtml"/></collection>"#.into(),
+    ];
+    apply(&mut p, Request::Move("text/one.xhtml".into(), "text/intro.xhtml".into())).unwrap();
+    let bindings = p.metadata.package.bindings.clone().unwrap();
+    assert!(bindings.contains(r#"handler="text/intro.xhtml""#), "{bindings}");
+    assert!(p.metadata.package.collections[0].contains(r#"<link href="text/intro.xhtml"/>"#));
+
+    apply(&mut p, Request::Delete("text/intro.xhtml".into())).unwrap();
+    let bindings = p.metadata.package.bindings.clone().unwrap();
+    assert!(!bindings.contains("mediaType"), "{bindings}");
+    assert!(!p.metadata.package.collections[0].contains("text/intro.xhtml"));
+    assert!(p.metadata.package.collections[0].contains("text/two.xhtml"));
+}

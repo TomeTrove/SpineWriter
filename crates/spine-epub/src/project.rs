@@ -52,6 +52,50 @@ pub struct PackageExtras {
     pub bindings: Option<String>,
     /// Each `<collection>` element as written.
     pub collections: Vec<String>,
+    /// Landmarks: the EPUB 3 `landmarks` nav, or the EPUB 2 `<guide>` entries it does not have.
+    pub landmarks: Vec<Landmark>,
+    /// The page list: the nav with `epub:type="page-list"`, or the NCX `pageList`.
+    pub page_list: Vec<PageTarget>,
+    /// Attributes of the modelled `dc:` elements (other than their text), e.g. `id`,
+    /// `opf:role` or `xml:lang`. Written back only while the book has as many of that element.
+    pub dc_attrs: Vec<DcAttrs>,
+    /// The `id` of the identifier the book names as unique, if it has one.
+    pub identifier_id: Option<String>,
+    /// The attributes of that identifier, other than its `id`.
+    pub identifier_attrs: Vec<(String, String)>,
+    /// Namespace prefixes declared on the package (other than `dc`), so kept attributes such as
+    /// `opf:role` keep their meaning.
+    pub namespaces: Vec<(String, String)>,
+}
+
+/// The attributes of one modelled `dc:` element.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DcAttrs {
+    /// The element name without its `dc:` prefix, e.g. `creator`.
+    pub name: String,
+    /// Which element of that name this is, in reading order.
+    pub index: usize,
+    /// How many elements of that name the book had when it was read.
+    pub count: usize,
+    pub attrs: Vec<(String, String)>,
+}
+
+/// A structural point in the book, such as its cover or where the body text starts.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Landmark {
+    /// The EPUB 3 `epub:type`, e.g. `cover`, `bodymatter`, `toc`. EPUB 2 guide types are mapped to these.
+    pub kind: String,
+    pub label: String,
+    /// Href of the file, with any `#fragment`.
+    pub href: String,
+}
+
+/// One entry of the page list.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PageTarget {
+    pub label: String,
+    /// Href of the file, with any `#fragment`.
+    pub href: String,
 }
 
 /// One manifest attribute that names another manifest item.

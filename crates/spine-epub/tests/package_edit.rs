@@ -108,7 +108,7 @@ fn edited_nav_updates_the_toc_and_drops_unknown_targets() {
     let nav = "<?xml version=\"1.0\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\">\
 <body><nav epub:type=\"toc\"><ol>\
 <li><a href=\"text/two.xhtml\">Second first</a></li>\
-<li><a href=\"styles/book.css\">Not a chapter</a></li>\
+<li><a href=\"text/missing.xhtml\">Not in the book</a></li>\
 </ol></nav></body></html>";
     apply_package_file(&mut p, "OEBPS/nav.xhtml", nav).unwrap();
     assert_eq!(

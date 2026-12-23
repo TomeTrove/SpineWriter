@@ -18,7 +18,9 @@ use quick_xml::{NsReader, Reader};
 use spine_doc::{from_xhtml, Block, Document};
 
 use crate::export::{PENDING_ID, RESERVED};
+use crate::package_refs::import_refs;
 use crate::project::{
+    DcAttrs, Landmark, PageTarget,
     Asset, AssetData, Chapter, ItemLink, MetaItem, Metadata, PackageExtras, Project, Source, SpineSlot, TocEntry,
 };
 use crate::EpubError;
@@ -66,7 +68,7 @@ fn import_archive(
     let mut report = ImportReport::default();
 
     let opf_path = find_opf(&mut files)?;
-    let opf = parse_opf(&text_of(&mut files, &opf_path, &mut report)?)?;
+    let mut opf = parse_opf(&text_of(&mut files, &opf_path, &mut report)?)?;
     report.source_version = if opf.version.is_empty() {
         "unknown".into()
     } else {
@@ -280,9 +282,12 @@ fn import_archive(
     };
 
     // 8. Contents: nav (EPUB 3) or NCX (EPUB 2), nested.
+    // Contents may point at any kept file: chapters, images, SVG, SMIL and the like.
     let chapter_final: HashMap<String, String> = chapter_entries
         .iter()
-        .map(|(p, _)| (p.clone(), final_of[p].clone()))
+        .map(|(p, _)| p)
+        .chain(asset_entries.iter().map(|(p, _)| p))
+        .map(|p| (p.clone(), final_of[p].clone()))
         .collect();
     let mut dropped = 0;
     let toc = match (nav, ncx) {
@@ -297,9 +302,50 @@ fn import_archive(
         }
         _ => Vec::new(),
     };
+    // Landmarks and the page list. The navs name them; the NCX names the page list when the nav does not.
+    let mut dropped_links = 0;
+    let mut landmark_links = Vec::new();
+    let mut page_links = Vec::new();
+    if let Some(nav) = nav {
+        let text = text_of(&mut files, &nav.path, &mut report)?;
+        landmark_links = resolved_links(parse_nav_of(&text, "landmarks"), &dir_of(&nav.path), &chapter_final, &mut dropped_links);
+        page_links = resolved_links(parse_nav_of(&text, "page-list"), &dir_of(&nav.path), &chapter_final, &mut dropped_links);
+    }
+    if page_links.is_empty() {
+        if let Some(ncx) = ncx {
+            let text = text_of(&mut files, &ncx.path, &mut report)?;
+            page_links = resolved_links(parse_ncx_pages(&text), &dir_of(&ncx.path), &chapter_final, &mut dropped_links);
+        }
+    }
+    let mut landmarks: Vec<Landmark> = landmark_links
+        .into_iter()
+        .map(|(kind, label, href)| Landmark { kind, label, href })
+        .collect();
+    // The EPUB 2 guide adds the landmarks the nav does not have.
+    for (ty, title, href) in &opf.guide {
+        let kind = guide_kind(ty);
+        if landmarks.iter().any(|l| l.kind == kind) {
+            continue;
+        }
+        match resolve_toc_href(href, &opf_dir, &chapter_final) {
+            Some(href) => landmarks.push(Landmark { kind, label: title.clone(), href }),
+            None => dropped_links += 1,
+        }
+    }
+    let page_list: Vec<PageTarget> = page_links
+        .into_iter()
+        .map(|(_, label, href)| PageTarget { label, href })
+        .collect();
+    if dropped_links > 0 {
+        report.warnings.push(format!(
+            "{dropped_links} landmark or page-list entr{} named a file that is not in the book and were dropped",
+            if dropped_links == 1 { "y" } else { "ies" }
+        ));
+    }
+
     if dropped > 0 {
         report.warnings.push(format!(
-            "{dropped} contents entr{} pointed at files that are not chapters and were dropped",
+            "{dropped} contents entr{} named a file that is not in the book and were dropped",
             if dropped == 1 { "y" } else { "ies" }
         ));
     }
@@ -325,12 +371,7 @@ fn import_archive(
             "en".into()
         }
     };
-    let identifier = opf
-        .identifiers
-        .iter()
-        .find(|(id, _)| *id == opf.unique_id)
-        .or(opf.identifiers.first())
-        .map(|(_, text)| text.clone());
+    let identifier = chosen_identifier(&opf).map(|i| opf.identifiers[i].1.clone());
     report.warnings.extend(warnings_meta);
 
     let final_by_id: HashMap<&str, &str> = items
@@ -338,9 +379,18 @@ fn import_archive(
         .filter_map(|i| final_of.get(&i.path).map(|f| (i.id.as_str(), f.as_str())))
         .collect();
     let href_of = |id: &str| final_by_id.get(id).map(|h| h.to_string());
-    let (package, missing) = package_from(&opf, &href_of);
+    // Bindings and collections name files by manifest id or by path; the model keeps hrefs.
+    let fix_path = |path: &str| fix_ref(&final_of, &opf_path, "", path);
+    opf.bindings = opf.bindings.take().map(|raw| import_refs(&raw, &href_of, &fix_path));
+    opf.collections = opf.collections.iter().map(|raw| import_refs(raw, &href_of, &fix_path)).collect();
+    let (mut package, missing) = package_from(&opf, &href_of);
+    package.landmarks = landmarks;
+    package.page_list = page_list;
+    fill_dc(&opf, &mut package);
     let links_kept = package.links.len();
+    let extra_identifiers = other_identifiers(&opf);
     let mut other = opf.other;
+    other.extend(extra_identifiers);
     link_refines(&mut other, &href_of);
     let kept = other.len();
 
@@ -372,13 +422,6 @@ fn import_archive(
         chapters.len(),
         assets.len()
     ));
-    if opf.guide_other > 0 {
-        report.notes.push(format!(
-            "The EPUB 2 guide was dropped ({} entr{} other than the cover)",
-            opf.guide_other,
-            if opf.guide_other == 1 { "y" } else { "ies" }
-        ));
-    }
     if links_kept > 0 {
         report.notes.push(format!(
             "{links_kept} link(s) between files kept (read-aloud timing and fallbacks)"
@@ -584,7 +627,12 @@ fn find_opf(files: &mut Archive) -> Result<String, EpubError> {
 struct Opf {
     version: String,
     unique_id: String,
-    identifiers: Vec<(String, String)>,
+    /// Each identifier: its `id`, its text and its other attributes.
+    identifiers: Vec<(String, String, Vec<(String, String)>)>,
+    /// Each modelled `dc:` element with its attributes, in reading order (non-empty ones only).
+    dc_seen: Vec<(String, Vec<(String, String)>)>,
+    /// Namespace prefixes declared on the package and metadata, other than `dc`.
+    namespaces: Vec<(String, String)>,
     title: Option<String>,
     authors: Vec<String>,
     language: Option<String>,
@@ -606,7 +654,9 @@ struct Opf {
     spine_toc: Option<String>,
     cover_meta: Option<String>,
     guide_cover: Option<String>,
-    guide_other: usize,
+    /// Each `<reference>` of the EPUB 2 guide: its type, title and href.
+    guide: Vec<(String, String, String)>,
+    guide_present: bool,
 }
 
 struct ManifestItem {
@@ -627,7 +677,7 @@ struct RawOpen {
 
 /// A metadata element whose text is still being read.
 enum Capture {
-    Dc { name: String, id: String },
+    Dc { name: String, attrs: Vec<(String, String)> },
     Meta(MetaItem),
 }
 
@@ -677,6 +727,7 @@ fn package_from(opf: &Opf, href_of: &dyn Fn(&str) -> Option<String>) -> (Package
         spine_properties,
         bindings: opf.bindings.clone(),
         collections: opf.collections.clone(),
+        ..Default::default()
     };
     (package, missing)
 }
@@ -785,11 +836,10 @@ fn open(
     let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
     if ns_is(ns, DC_NS) {
         if *in_metadata && start {
-            let id = attr(e, "id").unwrap_or_default();
             *capture = Some((
                 Capture::Dc {
                     name: local.clone(),
-                    id,
+                    attrs: all_attrs(e),
                 },
                 local,
                 String::new(),
@@ -806,8 +856,12 @@ fn open(
             opf.version = attr(e, "version").unwrap_or_default();
             opf.unique_id = attr(e, "unique-identifier").unwrap_or_default();
             opf.prefix = attr(e, "prefix");
+            add_namespaces(e, opf);
         }
-        "metadata" if start => *in_metadata = true,
+        "metadata" if start => {
+            *in_metadata = true;
+            add_namespaces(e, opf);
+        }
         "meta" if *in_metadata => {
             if let Some(name) = attr(e, "name") {
                 if name == "cover" {
@@ -844,12 +898,15 @@ fn open(
             opf.spine_toc = attr(e, "toc");
             opf.page_direction = attr(e, "page-progression-direction");
         }
+        "guide" => opf.guide_present = true,
         "reference" => {
-            if attr(e, "type").as_deref() == Some("cover") {
-                opf.guide_cover = attr(e, "href");
-            } else {
-                opf.guide_other += 1;
+            let kind = attr(e, "type").unwrap_or_default();
+            let title = attr(e, "title").unwrap_or_default();
+            let href = attr(e, "href").unwrap_or_default();
+            if kind == "cover" {
+                opf.guide_cover = Some(href.clone());
             }
+            opf.guide.push((kind, title, href));
         }
         _ => {}
     }
@@ -857,27 +914,38 @@ fn open(
 
 fn finish(kind: Capture, text: &str, opf: &mut Opf) {
     match kind {
-        Capture::Dc { name, id } => {
+        Capture::Dc { name, attrs } => {
             if text.is_empty() {
                 return;
             }
             let text = text.to_string();
             match name.as_str() {
-                "title" => set_first(&mut opf.title, text),
-                "creator" => opf.authors.push(text),
-                "language" => set_first(&mut opf.language, text),
-                "identifier" => opf.identifiers.push((id, text)),
-                "publisher" => set_first(&mut opf.publisher, text),
-                "date" => set_first(&mut opf.date, text),
-                "description" => set_first(&mut opf.description, text),
-                "rights" => set_first(&mut opf.rights, text),
-                "subject" => opf.subjects.push(text),
-                other => {
-                    if other.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-                        opf.extra.push((format!("dc:{other}"), text));
+                "title" => single(&mut opf.title, &mut opf.other, &mut opf.dc_seen, name.clone(), attrs, text),
+                "language" => single(&mut opf.language, &mut opf.other, &mut opf.dc_seen, name.clone(), attrs, text),
+                "publisher" => single(&mut opf.publisher, &mut opf.other, &mut opf.dc_seen, name.clone(), attrs, text),
+                "date" => single(&mut opf.date, &mut opf.other, &mut opf.dc_seen, name.clone(), attrs, text),
+                "description" => single(&mut opf.description, &mut opf.other, &mut opf.dc_seen, name.clone(), attrs, text),
+                "rights" => single(&mut opf.rights, &mut opf.other, &mut opf.dc_seen, name.clone(), attrs, text),
+                "creator" => {
+                    opf.dc_seen.push((name.clone(), attrs.clone()));
+                    opf.authors.push(text);
+                }
+                "subject" => {
+                    opf.dc_seen.push((name.clone(), attrs.clone()));
+                    opf.subjects.push(text);
+                }
+                "identifier" => {
+                    let id = attrs.iter().find(|(k, _)| k == "id").map(|(_, v)| v.clone()).unwrap_or_default();
+                    opf.identifiers.push((id, text, attrs));
+                }
+                unmodelled => {
+                    // An element with attributes is kept as written; attribute-free ones are kept as extras.
+                    if attrs.is_empty() && unmodelled.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                        opf.extra.push((format!("dc:{unmodelled}"), text));
                     } else {
                         opf.other.push(MetaItem {
-                            name: format!("dc:{other}"),
+                            name: format!("dc:{unmodelled}"),
+                            attrs,
                             text,
                             ..Default::default()
                         });
@@ -900,10 +968,109 @@ fn finish(kind: Capture, text: &str, opf: &mut Opf) {
     }
 }
 
-fn set_first(slot: &mut Option<String>, text: String) {
+/// A single-valued element. The first is modelled, with its attributes recorded; a second is
+/// kept as an element of its own, since the model has room for only one.
+fn single(
+    slot: &mut Option<String>,
+    other: &mut Vec<MetaItem>,
+    seen: &mut Vec<(String, Vec<(String, String)>)>,
+    name: String,
+    attrs: Vec<(String, String)>,
+    text: String,
+) {
     if slot.is_none() {
         *slot = Some(text);
+        seen.push((name, attrs));
+    } else {
+        other.push(MetaItem {
+            name: format!("dc:{name}"),
+            attrs,
+            text,
+            ..Default::default()
+        });
     }
+}
+
+/// The identifier the book names as unique, or the first one, as an index into `identifiers`.
+fn chosen_identifier(opf: &Opf) -> Option<usize> {
+    opf.identifiers
+        .iter()
+        .position(|(id, _, _)| *id == opf.unique_id)
+        .or((!opf.identifiers.is_empty()).then_some(0))
+}
+
+/// The identifiers the model does not use, kept as `dc:identifier` elements.
+fn other_identifiers(opf: &Opf) -> Vec<MetaItem> {
+    let chosen = chosen_identifier(opf);
+    opf.identifiers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != chosen)
+        .map(|(_, (_, text, attrs))| MetaItem {
+            name: "dc:identifier".into(),
+            attrs: attrs.clone(),
+            text: text.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Records what the package says about the modelled `dc:` elements and the identifier.
+fn fill_dc(opf: &Opf, pkg: &mut PackageExtras) {
+    pkg.dc_attrs = opf
+        .dc_seen
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, attrs))| !attrs.is_empty())
+        .map(|(i, (name, attrs))| {
+            let index = opf.dc_seen[..i].iter().filter(|(n, _)| n == name).count();
+            let count = match name.as_str() {
+                "creator" => opf.authors.len(),
+                "subject" => opf.subjects.len(),
+                _ => 1,
+            };
+            DcAttrs {
+                name: name.clone(),
+                index,
+                count,
+                attrs: attrs.clone(),
+            }
+        })
+        .collect();
+    if let Some(i) = chosen_identifier(opf) {
+        let (id, _, attrs) = &opf.identifiers[i];
+        // The export's own default id is not a stored one, so it is not recorded.
+        pkg.identifier_id = (!id.is_empty() && id != "book-id").then(|| id.clone());
+        pkg.identifier_attrs = attrs.iter().filter(|(k, _)| k != "id").cloned().collect();
+    }
+    pkg.namespaces = opf.namespaces.clone();
+}
+
+/// Records the namespace prefixes an element declares, other than `dc`.
+fn add_namespaces(e: &BytesStart, opf: &mut Opf) {
+    for a in e.attributes().flatten() {
+        let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
+            if prefix != "dc" && !opf.namespaces.iter().any(|(p, _)| p == prefix) {
+                let uri = a.unescape_value().map(|v| v.into_owned()).unwrap_or_default();
+                opf.namespaces.push((prefix.to_string(), uri));
+            }
+        }
+    }
+}
+
+/// Every attribute of an element except its namespace declarations.
+fn all_attrs(e: &BytesStart) -> Vec<(String, String)> {
+    e.attributes()
+        .flatten()
+        .filter_map(|a| {
+            let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+            if key.starts_with("xmlns") {
+                return None;
+            }
+            Some((key, a.unescape_value().map(|v| v.into_owned()).unwrap_or_default()))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -914,12 +1081,20 @@ fn set_first(slot: &mut Option<String>, text: String) {
 struct RawToc {
     label: String,
     href: String,
+    /// The `epub:type` of a nav link, such as `cover` in the landmarks nav.
+    kind: String,
     children: Vec<RawToc>,
 }
 
-/// EPUB 3 `<nav epub:type="toc">`, nested `<ol>`/`<li>`/`<a>`. An item with text
-/// but no link takes that text as its label, so it becomes a section.
+/// The EPUB 3 table of contents: the nav marked `epub:type="toc"`.
 fn parse_nav(xml: &str) -> Vec<RawToc> {
+    parse_nav_of(xml, "toc")
+}
+
+/// An EPUB 3 nav of the given `epub:type` (`toc`, `landmarks` or `page-list`), nested
+/// `<ol>`/`<li>`/`<a>`. An item with text but no link takes that text as its label, so it
+/// becomes a section. Each link keeps its own `epub:type`, which a landmark needs.
+fn parse_nav_of(xml: &str, wanted: &str) -> Vec<RawToc> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut root = Vec::new();
@@ -937,7 +1112,7 @@ fn parse_nav(xml: &str) -> Vec<RawToc> {
                 match e.local_name().as_ref() {
                     b"nav" if start => {
                         in_toc = attr(e, "epub:type")
-                            .is_some_and(|t| t.split_whitespace().any(|x| x == "toc"));
+                            .is_some_and(|t| t.split_whitespace().any(|x| x == wanted));
                     }
                     b"li" if in_toc && start => {
                         stack.push(RawToc::default());
@@ -946,6 +1121,7 @@ fn parse_nav(xml: &str) -> Vec<RawToc> {
                     b"a" if in_toc && start => {
                         if let Some(top) = stack.last_mut() {
                             top.href = attr(e, "href").unwrap_or_default();
+                            top.kind = attr(e, "epub:type").unwrap_or_default();
                         }
                         label = Some(String::new());
                     }
@@ -996,6 +1172,120 @@ fn parse_nav(xml: &str) -> Vec<RawToc> {
         }
     }
     root
+}
+
+/// EPUB 2 NCX `pageList`: each `pageTarget` with its `navLabel/text` and `content/@src`.
+fn parse_ncx_pages(xml: &str) -> Vec<RawToc> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut out = Vec::new();
+    let mut current: Option<RawToc> = None;
+    let mut text: Option<String> = None;
+    loop {
+        let Ok(event) = reader.read_event() else { break };
+        match &event {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                b"pageTarget" if matches!(event, Event::Start(_)) => current = Some(RawToc::default()),
+                b"content" => {
+                    if let Some(target) = current.as_mut() {
+                        target.href = attr(e, "src").unwrap_or_default();
+                    }
+                }
+                b"text" if matches!(event, Event::Start(_)) && current.is_some() => text = Some(String::new()),
+                _ => {}
+            },
+            Event::Text(t) => {
+                if let (Some(buf), Ok(s)) = (text.as_mut(), t.unescape()) {
+                    buf.push_str(&s);
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                b"text" => {
+                    if let (Some(s), Some(target)) = (text.take(), current.as_mut()) {
+                        target.label = collapse(&s);
+                    }
+                }
+                b"pageTarget" => {
+                    if let Some(target) = current.take() {
+                        out.push(target);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Entries in document order, with their children moved out after them.
+fn flatten_raw(entries: Vec<RawToc>, out: &mut Vec<RawToc>) {
+    for entry in entries {
+        let RawToc { label, href, kind, children } = entry;
+        out.push(RawToc { label, href, kind, children: Vec::new() });
+        flatten_raw(children, out);
+    }
+}
+
+/// Landmarks or page targets as `(kind, label, href)`, each href a project href. An entry that
+/// names a file the book does not have is counted in `dropped` and left out.
+fn resolved_links(
+    raw: Vec<RawToc>,
+    base: &str,
+    files: &HashMap<String, String>,
+    dropped: &mut usize,
+) -> Vec<(String, String, String)> {
+    let mut flat = Vec::new();
+    flatten_raw(raw, &mut flat);
+    let mut out = Vec::new();
+    for entry in flat {
+        if entry.href.is_empty() {
+            continue;
+        }
+        match resolve_toc_href(&entry.href, base, files) {
+            Some(href) => out.push((entry.kind, entry.label, href)),
+            None => *dropped += 1,
+        }
+    }
+    out
+}
+
+/// The landmark kind for an EPUB 2 guide type. The two that differ from EPUB 3 are `text`
+/// (the body text, `bodymatter`) and `title-page` (`titlepage`).
+fn guide_kind(ty: &str) -> String {
+    match ty {
+        "text" => "bodymatter".to_string(),
+        "title-page" => "titlepage".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The landmarks of an edited nav or NCX, as project hrefs. Edited text keeps the hrefs the
+/// book uses, so they resolve against the files already in the project.
+fn links_from_book(project: &Project, raw: Vec<RawToc>) -> Vec<(String, String, String)> {
+    let files: HashMap<String, String> = project
+        .chapters
+        .iter()
+        .map(|c| c.href.clone())
+        .chain(project.assets.iter().map(|a| a.href.clone()))
+        .map(|href| (href.clone(), href))
+        .collect();
+    let mut dropped = 0;
+    resolved_links(raw, "", &files, &mut dropped)
+}
+
+/// The landmarks of an edited OPF `<guide>`. An entry whose file the book does not have is left out.
+fn guide_landmarks(guide: &[(String, String, String)], kept: &HashSet<String>) -> Vec<Landmark> {
+    guide
+        .iter()
+        .filter(|(_, _, href)| kept.contains(href.split('#').next().unwrap_or("")))
+        .map(|(ty, title, href)| Landmark {
+            kind: guide_kind(ty),
+            label: title.clone(),
+            href: href.clone(),
+        })
+        .collect()
 }
 
 /// EPUB 2 NCX: nested `navPoint`s with `navLabel/text` and `content/@src`.
@@ -1406,7 +1696,8 @@ fn is_xhtml(media: &str) -> bool {
 }
 
 fn is_markup(media: &str) -> bool {
-    is_xhtml(media) || media == "image/svg+xml"
+    // SMIL read-aloud files point into chapters and audio by `src`, so they are rewritten too.
+    is_xhtml(media) || media == "image/svg+xml" || media == "application/smil+xml"
 }
 
 /// Legacy and vendor media types, mapped to the ones EPUB 3 uses.
@@ -1538,11 +1829,26 @@ pub fn apply_package_file(project: &mut Project, path: &str, text: &str) -> Resu
         "OEBPS/nav.xhtml" => {
             check_xml(text, "nav.xhtml")?;
             project.toc = toc_from_book(project, parse_nav(text));
+            let landmarks = links_from_book(project, parse_nav_of(text, "landmarks"));
+            project.metadata.package.landmarks = landmarks
+                .into_iter()
+                .map(|(kind, label, href)| Landmark { kind, label, href })
+                .collect();
+            let pages = links_from_book(project, parse_nav_of(text, "page-list"));
+            project.metadata.package.page_list = pages
+                .into_iter()
+                .map(|(_, label, href)| PageTarget { label, href })
+                .collect();
             Ok(())
         }
         "OEBPS/toc.ncx" => {
             check_xml(text, "toc.ncx")?;
             project.toc = toc_from_book(project, parse_ncx(text));
+            let pages = links_from_book(project, parse_ncx_pages(text));
+            project.metadata.package.page_list = pages
+                .into_iter()
+                .map(|(_, label, href)| PageTarget { label, href })
+                .collect();
             Ok(())
         }
         other => Err(EpubError::Invalid(format!("{other} is not a generated file"))),
@@ -1567,32 +1873,38 @@ fn toc_from_book(project: &Project, raw: Vec<RawToc>) -> Vec<TocEntry> {
     let chapters: HashMap<String, String> = project
         .chapters
         .iter()
-        .map(|c| (c.href.clone(), c.href.clone()))
+        .map(|c| c.href.clone())
+        .chain(project.assets.iter().map(|a| a.href.clone()))
+        .map(|href| (href.clone(), href))
         .collect();
     let mut dropped = 0;
     convert_toc(raw, "", &chapters, &mut dropped)
 }
 
 /// Copies the package's metadata, cover and spine (order and `linear`) into `project`.
-fn apply_opf(project: &mut Project, opf: Opf) -> Result<(), EpubError> {
+fn apply_opf(project: &mut Project, mut opf: Opf) -> Result<(), EpubError> {
     let title = opf.title.clone().unwrap_or_default();
     if title.is_empty() {
         return Err(EpubError::Invalid("dc:title is missing or empty".into()));
     }
-    let identifier = opf
-        .identifiers
-        .iter()
-        .find(|(id, _)| *id == opf.unique_id)
-        .or_else(|| opf.identifiers.first())
-        .map(|(_, text)| text.clone())
+    let identifier = chosen_identifier(&opf)
+        .map(|i| opf.identifiers[i].1.clone())
         .filter(|text| text.as_str() != PENDING_ID);
 
+    // Guide entries name files by project href, which is what the edited text keeps.
+    let kept_files: HashSet<String> = project
+        .chapters
+        .iter()
+        .map(|c| c.href.clone())
+        .chain(project.assets.iter().map(|a| a.href.clone()))
+        .collect();
     let manifest_href: HashMap<&str, &str> = opf
         .manifest
         .iter()
         .map(|item| (item.id.as_str(), item.href.as_str()))
         .collect();
     let mut other = opf.other.clone();
+    other.extend(other_identifiers(&opf));
     link_refines(&mut other, &|id| manifest_href.get(id).map(|h| h.to_string()));
 
     let m = &mut project.metadata;
@@ -1608,7 +1920,19 @@ fn apply_opf(project: &mut Project, opf: Opf) -> Result<(), EpubError> {
     m.extra = opf.extra.clone();
     m.other = other;
     m.prefix = opf.prefix.clone();
-    m.package = package_from(&opf, &|id| manifest_href.get(id).map(|h| h.to_string())).0;
+    // The package source names handlers by manifest id, so they are converted back to hrefs.
+    let by_id = |id: &str| manifest_href.get(id).map(|h| h.to_string());
+    opf.bindings = opf.bindings.take().map(|raw| import_refs(&raw, &by_id, &|path| path.to_string()));
+    opf.collections = opf.collections.iter().map(|raw| import_refs(raw, &by_id, &|path| path.to_string())).collect();
+    let (landmarks, page_list) = (m.package.landmarks.clone(), m.package.page_list.clone());
+    m.package = package_from(&opf, &by_id).0;
+    m.package.page_list = page_list;
+    m.package.landmarks = if opf.guide_present {
+        guide_landmarks(&opf.guide, &kept_files)
+    } else {
+        landmarks
+    };
+    fill_dc(&opf, &mut m.package);
 
     let cover = opf
         .manifest

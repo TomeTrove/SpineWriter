@@ -1522,6 +1522,10 @@ impl Workspace {
             return;
         }
         let Some(chapter) = self.project.chapters.iter().find(|c| c.href == href) else {
+            // Contents can point at other files in the book (images, SVG, SMIL): open those as files.
+            if self.project.assets.iter().any(|a| a.href == href) {
+                return self.open_file(&format!("OEBPS/{href}"), window, cx);
+            }
             self.fail(format!("No such chapter: {href}"));
             return;
         };

@@ -424,8 +424,36 @@ fn move_file(project: &mut Project, from: &str, to: &str) -> Result<(), String> 
             *href = to.to_string();
         }
     }
+    // Landmarks and page targets name files by href, with an optional fragment.
+    for landmark in &mut package.landmarks {
+        retarget_href(&mut landmark.href, from, to);
+    }
+    for page in &mut package.page_list {
+        retarget_href(&mut page.href, from, to);
+    }
+    // Bindings and collections name files by href inside the kept markup.
+    if let Some(raw) = &mut package.bindings {
+        *raw = spine_epub::retarget_refs(raw, from, to);
+    }
+    for raw in &mut package.collections {
+        *raw = spine_epub::retarget_refs(raw, from, to);
+    }
     retarget_toc(&mut project.toc, from, to);
     Ok(())
+}
+
+/// Moves an href (with an optional `#fragment`) from `from` to `to`.
+fn retarget_href(href: &mut String, from: &str, to: &str) {
+    if let Some(rest) = href.strip_prefix(from) {
+        if rest.is_empty() || rest.starts_with('#') {
+            *href = format!("{to}{rest}");
+        }
+    }
+}
+
+/// Whether an href (with an optional `#fragment`) points at `file`.
+fn names_file(href: &str, file: &str) -> bool {
+    href == file || href.strip_prefix(file).is_some_and(|rest| rest.starts_with('#'))
 }
 
 fn retarget_toc(entries: &mut [TocEntry], from: &str, to: &str) {
@@ -456,6 +484,14 @@ fn delete(project: &mut Project, href: &str) -> Result<(), String> {
     let package = &mut project.metadata.package;
     package.links.retain(|l| l.item != href && l.target != href);
     package.spine_properties.retain(|(h, _)| h.as_str() != href);
+    package.landmarks.retain(|l| !names_file(&l.href, href));
+    package.page_list.retain(|p| !names_file(&p.href, href));
+    if let Some(raw) = &mut package.bindings {
+        *raw = spine_epub::forget_refs(raw, href);
+    }
+    for raw in &mut package.collections {
+        *raw = spine_epub::forget_refs(raw, href);
+    }
     prune_toc(&mut project.toc, href);
     Ok(())
 }

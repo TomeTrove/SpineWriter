@@ -1,10 +1,11 @@
 //! Packages a [`Project`] as an EPUB 3 file (with an EPUB 2 NCX for older readers).
 
-use crate::project::{Asset, AssetData, Chapter, Project, TocEntry};
+use crate::package_refs::export_refs;
+use crate::project::{Asset, AssetData, Chapter, Landmark, PackageExtras, PageTarget, Project, TocEntry};
 use crate::EpubError;
 use quick_xml::escape::escape;
 use spine_doc::{to_xhtml, Block};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -401,45 +402,77 @@ fn content_opf(
     let m = &project.metadata;
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    let pkg = &m.package;
+    let id = pkg.identifier_id.as_deref().unwrap_or("book-id");
     let prefix = m.prefix.as_ref().map(|p| format!(" prefix=\"{}\"", esc(p))).unwrap_or_default();
+    let namespaces: String = pkg
+        .namespaces
+        .iter()
+        .map(|(p, uri)| format!(" xmlns:{p}=\"{}\"", esc(uri)))
+        .collect();
     s.push_str(&format!(
-        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"book-id\" xml:lang=\"{}\"{prefix}>\n",
+        "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"{id}\" xml:lang=\"{}\"{prefix}{namespaces}>\n",
         esc(&m.language)
     ));
     s.push_str("<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n");
+    let id_attrs: String = pkg
+        .identifier_attrs
+        .iter()
+        .map(|(k, v)| format!(" {k}=\"{}\"", esc(v)))
+        .collect();
+    s.push_str(&format!("<dc:identifier id=\"{id}\"{id_attrs}>{}</dc:identifier>\n", esc(identifier)));
+    s.push_str(&format!("<dc:title{}>{}</dc:title>\n", dc_attrs_for(pkg, "title", 0, 1), esc(&m.title)));
     s.push_str(&format!(
-        "<dc:identifier id=\"book-id\">{}</dc:identifier>\n",
-        esc(identifier)
+        "<dc:language{}>{}</dc:language>\n",
+        dc_attrs_for(pkg, "language", 0, 1),
+        esc(&m.language)
     ));
-    s.push_str(&format!("<dc:title>{}</dc:title>\n", esc(&m.title)));
-    s.push_str(&format!("<dc:language>{}</dc:language>\n", esc(&m.language)));
-    for author in &m.authors {
-        s.push_str(&format!("<dc:creator>{}</dc:creator>\n", esc(author)));
-    }
-    for subject in &m.subjects {
-        s.push_str(&format!("<dc:subject>{}</dc:subject>\n", esc(subject)));
-    }
-    if let Some(publisher) = &m.publisher {
-        s.push_str(&format!("<dc:publisher>{}</dc:publisher>\n", esc(publisher)));
-    }
-    if let Some(date) = &m.date {
-        s.push_str(&format!("<dc:date>{}</dc:date>\n", esc(date)));
-    }
-    if let Some(description) = &m.description {
+    for (i, author) in m.authors.iter().enumerate() {
         s.push_str(&format!(
-            "<dc:description>{}</dc:description>\n",
-            esc(description)
+            "<dc:creator{}>{}</dc:creator>\n",
+            dc_attrs_for(pkg, "creator", i, m.authors.len()),
+            esc(author)
         ));
     }
-    if let Some(rights) = &m.rights {
-        s.push_str(&format!("<dc:rights>{}</dc:rights>\n", esc(rights)));
+    for (i, subject) in m.subjects.iter().enumerate() {
+        s.push_str(&format!(
+            "<dc:subject{}>{}</dc:subject>\n",
+            dc_attrs_for(pkg, "subject", i, m.subjects.len()),
+            esc(subject)
+        ));
+    }
+    for (name, value) in [
+        ("publisher", &m.publisher),
+        ("date", &m.date),
+        ("description", &m.description),
+        ("rights", &m.rights),
+    ] {
+        if let Some(value) = value {
+            s.push_str(&format!("<dc:{name}{}>{}</dc:{name}>\n", dc_attrs_for(pkg, name, 0, 1), esc(value)));
+        }
     }
     for (name, text) in &m.extra {
         s.push_str(&format!("<{name}>{}</{name}>\n", esc(text)));
     }
+    // Ids the written package has: manifest items, the identifier and the attributed dc elements.
+    let mut written_ids: HashSet<&str> = manifest.iter().map(|i| i.id.as_str()).collect();
+    written_ids.insert(id);
+    for dc in &pkg.dc_attrs {
+        written_ids.extend(dc.attrs.iter().filter(|(k, _)| k == "id").map(|(_, v)| v.as_str()));
+    }
+    for item in &m.other {
+        written_ids.extend(item.attrs.iter().filter(|(k, _)| k == "id").map(|(_, v)| v.as_str()));
+    }
     for item in &m.other {
         // An element that refines a file the book no longer has has nothing to point at, so
-        // it is left out.
+        // it is left out, and so is one that refines an id the package no longer has.
+        let dangling = item
+            .attrs
+            .iter()
+            .any(|(k, v)| k == "refines" && !written_ids.contains(v.trim_start_matches('#')));
+        if dangling {
+            continue;
+        }
         let refines = match &item.refines {
             None => String::new(),
             Some(href) => match manifest.iter().find(|i| i.href == *href) {
@@ -504,12 +537,84 @@ fn content_opf(
         s.push_str(&format!("<itemref idref=\"{}\"{props}{linear}/>\n", item.id));
     }
     s.push_str("</spine>\n");
+    // The EPUB 2 guide carries the landmarks for older readers; the EPUB 3 nav has the same ones.
+    if !pkg.landmarks.is_empty() {
+        s.push_str("<guide>\n");
+        for landmark in &pkg.landmarks {
+            s.push_str(&format!(
+                "<reference type=\"{}\" title=\"{}\" href=\"{}\"/>\n",
+                guide_type(&landmark.kind),
+                esc(&landmark.label),
+                esc(&landmark.href)
+            ));
+        }
+        s.push_str("</guide>\n");
+    }
     // Kept as written, after the spine.
+    let id_of_href = |href: &str| manifest.iter().find(|i| i.href == href).map(|i| i.id.clone());
     for raw in pkg.bindings.iter().chain(pkg.collections.iter()) {
-        s.push_str(raw);
+        s.push_str(&export_refs(raw, &id_of_href));
         s.push('\n');
     }
     s.push_str("</package>\n");
+    s
+}
+
+/// The EPUB 2 guide type for a landmark kind: the inverse of the import's mapping.
+fn guide_type(kind: &str) -> &str {
+    match kind {
+        "bodymatter" => "text",
+        "titlepage" => "title-page",
+        other => other,
+    }
+}
+
+/// The EPUB 3 landmarks nav, or nothing when there are no landmarks.
+fn landmarks_nav(landmarks: &[Landmark]) -> String {
+    if landmarks.is_empty() {
+        return String::new();
+    }
+    let items: String = landmarks
+        .iter()
+        .map(|l| {
+            format!(
+                "<li><a epub:type=\"{}\" href=\"{}\">{}</a></li>\n",
+                esc(&l.kind),
+                esc(&l.href),
+                esc(&l.label)
+            )
+        })
+        .collect();
+    format!("<nav epub:type=\"landmarks\" hidden=\"\">\n<h2>Landmarks</h2>\n<ol>\n{items}</ol>\n</nav>\n")
+}
+
+/// The EPUB 3 page-list nav, or nothing when there is no page list.
+fn pages_nav(pages: &[PageTarget]) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let items: String = pages
+        .iter()
+        .map(|p| format!("<li><a href=\"{}\">{}</a></li>\n", esc(&p.href), esc(&p.label)))
+        .collect();
+    format!("<nav epub:type=\"page-list\" hidden=\"\">\n<ol>\n{items}</ol>\n</nav>\n")
+}
+
+/// The NCX `pageList`, or nothing when there is no page list.
+fn page_list_ncx(pages: &[PageTarget]) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("<pageList>\n");
+    for (i, page) in pages.iter().enumerate() {
+        s.push_str(&format!(
+            "<pageTarget id=\"page-{n}\" type=\"normal\" value=\"{label}\"><navLabel><text>{label}</text></navLabel><content src=\"{href}\"/></pageTarget>\n",
+            n = i + 1,
+            label = esc(&page.label),
+            href = esc(&page.href)
+        ));
+    }
+    s.push_str("</pageList>\n");
     s
 }
 
@@ -518,9 +623,11 @@ fn nav_xhtml(project: &Project) -> String {
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n\
 <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang}\">\n\
 <head>\n<meta charset=\"utf-8\"/>\n<title>Contents</title>\n</head>\n\
-<body>\n<nav epub:type=\"toc\" id=\"toc\">\n<h1>Contents</h1>\n{list}</nav>\n</body>\n</html>\n",
+<body>\n<nav epub:type=\"toc\" id=\"toc\">\n<h1>Contents</h1>\n{list}</nav>\n{landmarks}{pages}</body>\n</html>\n",
         lang = esc(&project.metadata.language),
         list = nav_list(&toc_entries(project)),
+        landmarks = landmarks_nav(&project.metadata.package.landmarks),
+        pages = pages_nav(&project.metadata.package.page_list),
     )
 }
 
@@ -561,9 +668,10 @@ fn toc_ncx(project: &Project, identifier: &str) -> String {
 <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
 <head>\n<meta name=\"dtb:uid\" content=\"{uid}\"/>\n<meta name=\"dtb:depth\" content=\"{depth}\"/>\n\
 <meta name=\"dtb:totalPageCount\" content=\"0\"/>\n<meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n</head>\n\
-<docTitle><text>{title}</text></docTitle>\n<navMap>\n{points}</navMap>\n</ncx>\n",
+<docTitle><text>{title}</text></docTitle>\n<navMap>\n{points}</navMap>\n{pages}</ncx>\n",
         uid = esc(identifier),
         title = esc(&project.metadata.title),
+        pages = page_list_ncx(&project.metadata.package.page_list),
     )
 }
 
@@ -657,6 +765,16 @@ fn chapter_title(chapter: &Chapter, index: usize) -> String {
 
 fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
+}
+
+/// The attributes a modelled `dc:` element was read with, when the book still has as many of that
+/// element as it had. Otherwise they are dropped rather than put on the wrong element.
+fn dc_attrs_for(pkg: &PackageExtras, name: &str, index: usize, count: usize) -> String {
+    pkg.dc_attrs
+        .iter()
+        .find(|d| d.name == name && d.index == index && d.count == count)
+        .map(|d| d.attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", esc(v))).collect())
+        .unwrap_or_default()
 }
 
 fn esc(s: &str) -> String {
@@ -764,6 +882,25 @@ fn check(p: &Project) -> Result<(), String> {
     for item in &p.metadata.other {
         if !plain_name(&item.name) || item.attrs.iter().any(|(k, _)| !plain_name(k)) {
             return Err(format!("unsupported metadata element: {}", item.name));
+        }
+    }
+    // A kept attribute with a prefix, such as `opf:role`, needs that prefix declared on the package.
+    let package = &p.metadata.package;
+    let declared = |prefix: &str| {
+        matches!(prefix, "xml" | "xmlns" | "dc") || package.namespaces.iter().any(|(d, _)| d == prefix)
+    };
+    let names = p
+        .metadata
+        .other
+        .iter()
+        .flat_map(|i| i.attrs.iter().map(|(k, _)| k.as_str()))
+        .chain(package.dc_attrs.iter().flat_map(|d| d.attrs.iter().map(|(k, _)| k.as_str())))
+        .chain(package.identifier_attrs.iter().map(|(k, _)| k.as_str()));
+    for name in names {
+        if let Some((prefix, _)) = name.split_once(':') {
+            if !declared(prefix) {
+                return Err(format!("metadata attribute {name} uses a prefix the package does not declare"));
+            }
         }
     }
     Ok(())
@@ -1251,15 +1388,16 @@ mod meta_tests {
                 },
             ],
             spine_properties: vec![("text/c1.xhtml".into(), "page-spread-left".into())],
-            bindings: Some("<bindings><mediaType media-type=\"x/y\" handler=\"h\"/></bindings>".into()),
+            bindings: Some("<bindings><mediaType media-type=\"x/y\" handler=\"text/c1.xhtml\"/></bindings>".into()),
             collections: vec!["<collection role=\"index\"/>".into()],
+            ..Default::default()
         };
         let opf = package_file(&project, "OEBPS/content.opf").unwrap();
         assert!(opf.contains(r#"<item id="chapter-1" href="text/c1.xhtml" media-type="application/xhtml+xml" media-overlay="asset-1"/>"#), "{opf}");
         assert!(opf.contains(r#"<item id="asset-1" href="media/c1.smil" media-type="application/smil+xml" fallback="asset-2"/>"#), "{opf}");
         assert!(opf.contains(r#"<spine toc="ncx" page-progression-direction="rtl">"#), "{opf}");
         assert!(opf.contains(r#"<itemref idref="chapter-1" properties="page-spread-left"/>"#), "{opf}");
-        assert!(opf.contains("<bindings><mediaType media-type=\"x/y\" handler=\"h\"/></bindings>"), "{opf}");
+        assert!(opf.contains("<bindings><mediaType media-type=\"x/y\" handler=\"chapter-1\"/></bindings>"), "{opf}");
         assert!(opf.contains("<collection role=\"index\"/>"), "{opf}");
         assert!(!opf.contains("gone"), "a link to a missing file is left out: {opf}");
     }

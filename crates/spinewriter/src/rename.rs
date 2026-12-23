@@ -6,7 +6,8 @@
 //! stylesheet links, raw markup, and `url()`/`@import` in CSS. The package's cover,
 //! stylesheet list and table of contents follow through `spine_script`'s move.
 //!
-//! Not rewritten: references inside SVG files and other binary assets, and `srcset`.
+//! Stylesheets, SMIL read-aloud files and SVG images are rewritten as text. Not rewritten:
+//! references inside other binary assets, and `srcset`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -208,14 +209,19 @@ pub fn apply_moves(project: &mut Project, moves: &[(String, String)]) -> Result<
         }
     }
     for asset in &mut project.assets {
-        if !asset.href.ends_with(".css") {
+        // Stylesheets, SMIL read-aloud files and SVG images hold references as text.
+        let kind = if asset.href.ends_with(".css") {
+            rewrite_css as fn(&str, &str, &str, &HashMap<String, String>) -> String
+        } else if asset.href.ends_with(".smil") || asset.href.ends_with(".svg") {
+            rewrite_markup
+        } else {
             continue;
-        }
+        };
         let Some(text) = asset.bytes().ok().and_then(|b| String::from_utf8(b.into_owned()).ok()) else {
             continue;
         };
         let old = original(&asset.href);
-        let rewritten = rewrite_css(&text, dir_of(&old), dir_of(&asset.href), &map);
+        let rewritten = kind(&text, dir_of(&old), dir_of(&asset.href), &map);
         if rewritten != text {
             asset.set_bytes(rewritten.into_bytes());
             changed.push(asset.href.clone());
@@ -499,6 +505,27 @@ mod tests {
         assert!(css.contains("@import \"base.css\""));
         assert!(css.contains("url('../images/pic.png')"));
         assert_eq!(project.stylesheets, vec!["theme/book.css".to_string()]);
+    }
+
+    #[test]
+    fn smil_references_follow_renamed_chapters_audio_and_the_smil_itself() {
+        let smil = br#"<smil><body><seq><par><text src="../text/c.xhtml#p1"/><audio src="../audio/a.mp3#t=0,1"/></par></seq></body></smil>"#;
+        let mut project = Project {
+            chapters: vec![chapter("text/c.xhtml", Document::default())],
+            assets: vec![
+                Asset::new("media/c1.smil", smil.to_vec()),
+                Asset::new("audio/a.mp3", vec![]),
+            ],
+            ..Project::default()
+        };
+        let mut moves = plan_moves(&project, &Node::Chapter("text/c.xhtml".into()), "intro").unwrap();
+        moves.extend(plan_moves(&project, &Node::Asset("audio/a.mp3".into()), "b.mp3").unwrap());
+        moves.extend(plan_moves(&project, &Node::Asset("media/c1.smil".into()), "intro.smil").unwrap());
+        apply_moves(&mut project, &moves).unwrap();
+        let bytes = project.assets.iter().find(|a| a.href == "media/intro.smil").unwrap().bytes().unwrap().into_owned();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(r#"src="../text/intro.xhtml#p1""#), "{text}");
+        assert!(text.contains(r#"src="../audio/b.mp3#t=0,1""#), "{text}");
     }
 
     #[test]
