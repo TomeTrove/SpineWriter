@@ -231,6 +231,7 @@ pub fn apply_moves(project: &mut Project, moves: &[(String, String)]) -> Result<
 }
 
 fn rewrite_document(doc: &mut Document, old_dir: &str, new_dir: &str, map: &HashMap<String, String>) {
+    doc.head_extra = rewrite_markup(&doc.head_extra, old_dir, new_dir, map);
     for sheet in &mut doc.stylesheets {
         if let Some(new) = retarget(sheet, old_dir, new_dir, map) {
             *sheet = new;

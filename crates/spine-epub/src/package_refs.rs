@@ -185,3 +185,101 @@ mod tests {
         assert!(out.contains("http://e.com/x"), "{out}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The encryption declaration (`META-INF/encryption.xml`). It names files by their
+// `OEBPS/…` path in `CipherReference` elements, so a moved or deleted font must be
+// reflected there. Without this, a renamed encrypted font is left with no declaration.
+// ---------------------------------------------------------------------------
+
+const ENCRYPTION: &str = "META-INF/encryption.xml";
+
+/// A file moved from `from` to `to` (both hrefs relative to `OEBPS/`): the declaration
+/// names its new path.
+pub fn retarget_encryption(project: &mut crate::project::Project, from: &str, to: &str) {
+    let old = format!("URI=\"OEBPS/{from}\"");
+    let new = format!("URI=\"OEBPS/{to}\"");
+    rewrite_declaration(project, |text| text.replace(&old, &new));
+}
+
+/// A file at `href` (relative to `OEBPS/`) was deleted: its declaration goes with it. If
+/// no declared file is left, the declaration itself is dropped.
+pub fn forget_encryption(project: &mut crate::project::Project, href: &str) {
+    let uri = format!("OEBPS/{href}");
+    rewrite_declaration(project, |text| without_declaration(text, &uri));
+}
+
+/// Applies `edit` to the declaration's text. A declaration that no longer names any file
+/// is removed.
+fn rewrite_declaration(project: &mut crate::project::Project, edit: impl Fn(&str) -> String) {
+    let files = &mut project.metadata.package.files;
+    let Some(i) = files.iter().position(|f| f.path == ENCRYPTION) else {
+        return;
+    };
+    // A declaration that cannot be read is kept as it is.
+    let text = match files[i].bytes() {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => return,
+    };
+    let rewritten = edit(&text);
+    if rewritten == text {
+        return;
+    }
+    if rewritten.contains("CipherReference") {
+        files[i].data = crate::project::AssetData::Memory(rewritten.into_bytes());
+    } else {
+        files.remove(i);
+    }
+}
+
+/// The declaration without the `EncryptedData` element that names `uri`.
+fn without_declaration(text: &str, uri: &str) -> String {
+    let needle = format!("URI=\"{uri}\"");
+    let Some(at) = text.find(&needle) else {
+        return text.to_string();
+    };
+    // The element starts at the last `EncryptedData` open tag before the reference, and
+    // ends at the close tag after it.
+    let Some(open) = text[..at].rfind("EncryptedData") else {
+        return text.to_string();
+    };
+    let start = text[..open].rfind('<').unwrap_or(open);
+    let close = "EncryptedData>";
+    let Some(rest) = text[at..].find(close) else {
+        return text.to_string();
+    };
+    let end = at + rest + close.len();
+    format!("{}{}", &text[..start], &text[end..])
+}
+
+/// Moves the `href` values in kept markup that name `from` (with an optional `#fragment`) to `to`.
+pub fn retarget_hrefs(raw: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find("href=\"") {
+        let start = at + "href=\"".len();
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(end) = tail.find('"') else {
+            out.push_str(tail);
+            return out;
+        };
+        let value = &tail[..end];
+        match value.strip_prefix(from) {
+            Some(r) if r.is_empty() || r.starts_with('#') => out.push_str(&format!("{to}{r}")),
+            _ => out.push_str(value),
+        }
+        out.push('"');
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether kept markup has an `href` that names `href` (with an optional `#fragment`).
+pub fn refers_to_href(raw: &str, href: &str) -> bool {
+    raw.split("href=\"").skip(1).any(|rest| {
+        let value = rest.split('"').next().unwrap_or("");
+        value == href || value.strip_prefix(href).is_some_and(|r| r.starts_with('#'))
+    })
+}

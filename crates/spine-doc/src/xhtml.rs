@@ -137,6 +137,10 @@ fn head_canon(doc: &Document) -> String {
             escape(href.as_str())
         ));
     }
+    if !doc.head_extra.is_empty() {
+        head.push_str(&doc.head_extra);
+        head.push('\n');
+    }
     head.push_str("</head>\n<body");
     head.push_str(&attrs_str(&doc.body_attrs));
     head.push('>');
@@ -249,50 +253,18 @@ fn write_runs(out: &mut String, runs: &[Run]) {
 pub fn from_xhtml(xml: &str) -> Result<Document, ParseError> {
     let (toks, spans) = tokenize(xml)?;
 
-    let title = toks
-        .windows(2)
-        .find_map(|w| match (&w[0], &w[1]) {
-            (Tok::Open(n, _), Tok::Text(t)) if n == "title" => Some(t.trim().to_string()),
-            _ => None,
-        })
-        .unwrap_or_default();
-
     let body = toks
         .iter()
         .position(|t| matches!(t, Tok::Open(n, _) if n == "body"))
         .ok_or_else(|| ParseError("no <body> element".into()))?;
-
-    let html_attrs = toks
-        .iter()
-        .find_map(|t| match t {
-            Tok::Open(n, a) if n == "html" => Some(a),
-            _ => None,
-        })
-        .map(|a| {
-            a.iter()
-                .filter(|(k, _)| k != "xmlns" && k != "xmlns:epub")
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let body_attrs = match &toks[body] {
-        Tok::Open(_, a) => a.clone(),
-        _ => Vec::new(),
-    };
-
-    let stylesheets = toks[..body]
-        .iter()
-        .filter_map(|t| match t {
-            Tok::Empty(n, a) | Tok::Open(n, a)
-                if n == "link"
-                    && attr(a, "rel").map_or(false, |r| r.split_whitespace().any(|w| w == "stylesheet")) =>
-            {
-                attr(a, "href").map(str::to_string)
-            }
-            _ => None,
-        })
-        .collect();
+    let Document {
+        title,
+        html_attrs,
+        body_attrs,
+        stylesheets,
+        head_extra,
+        ..
+    } = head_fields(&toks, &spans, xml, body);
 
     let head_end = spans[body].1;
     let recording = (fix_entities(xml).as_ref() == xml && well_formed(xml)).then(|| Recording {
@@ -316,6 +288,7 @@ pub fn from_xhtml(xml: &str) -> Result<Document, ParseError> {
         html_attrs,
         body_attrs,
         stylesheets,
+        head_extra,
         blocks,
         source: Source::default(),
     };
@@ -323,6 +296,117 @@ pub fn from_xhtml(xml: &str) -> Result<Document, ParseError> {
         doc.source = rec.finish(&doc);
     }
     Ok(doc)
+}
+
+/// The head of a chapter that does not parse as a whole: its title, stylesheets, attributes and
+/// the head elements the model does not keep. Its blocks are left empty.
+pub fn head_of(xml: &str) -> Option<Document> {
+    let (toks, spans) = tokenize(xml).ok()?;
+    let body = toks
+        .iter()
+        .position(|t| matches!(t, Tok::Open(n, _) if n == "body"))
+        .unwrap_or(toks.len());
+    Some(head_fields(&toks, &spans, xml, body))
+}
+
+/// The parts of a chapter's head the model keeps, read from its tokens. `body` is the index of
+/// the `<body>` token, or the number of tokens if there is none.
+fn head_fields(toks: &[Tok], spans: &[(usize, usize)], xml: &str, body: usize) -> Document {
+    let title = toks
+        .windows(2)
+        .find_map(|w| match (&w[0], &w[1]) {
+            (Tok::Open(n, _), Tok::Text(t)) if n == "title" => Some(t.trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let html_attrs = toks
+        .iter()
+        .find_map(|t| match t {
+            Tok::Open(n, a) if n == "html" => Some(a),
+            _ => None,
+        })
+        .map(|a| {
+            a.iter()
+                .filter(|(k, _)| k != "xmlns" && k != "xmlns:epub")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let body_attrs = match toks.get(body) {
+        Some(Tok::Open(_, a)) => a.clone(),
+        _ => Vec::new(),
+    };
+
+    let stylesheets = toks[..body]
+        .iter()
+        .filter_map(|t| match t {
+            Tok::Empty(n, a) | Tok::Open(n, a)
+                if n == "link"
+                    && attr(a, "rel").map_or(false, |r| r.split_whitespace().any(|w| w == "stylesheet")) =>
+            {
+                attr(a, "href").map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+
+    Document {
+        title,
+        html_attrs,
+        body_attrs,
+        stylesheets,
+        head_extra: head_extra(xml, toks, spans, body),
+        blocks: Vec::new(),
+        source: Source::default(),
+    }
+}
+
+/// The elements of the head the model does not keep, as written, one after another. The title,
+/// the charset and the stylesheet links are written from the model, so they are left out.
+fn head_extra(xml: &str, toks: &[Tok], spans: &[(usize, usize)], body: usize) -> String {
+    let Some(head) = toks[..body].iter().position(|t| matches!(t, Tok::Open(n, _) if n == "head")) else {
+        return String::new();
+    };
+    // Each element directly inside the head, as its first and last token.
+    let mut elements: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut first = 0usize;
+    for i in head + 1..body {
+        match &toks[i] {
+            Tok::Open(..) => {
+                if depth == 0 {
+                    first = i;
+                }
+                depth += 1;
+            }
+            Tok::Empty(..) if depth == 0 => elements.push((i, i)),
+            Tok::Close(_) if depth == 0 => break,
+            Tok::Close(_) => {
+                depth -= 1;
+                if depth == 0 {
+                    elements.push((first, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    elements
+        .into_iter()
+        .filter(|&(a, _)| {
+            let (name, attrs) = match &toks[a] {
+                Tok::Open(n, at) | Tok::Empty(n, at) => (n.as_str(), at),
+                _ => return true,
+            };
+            let charset = name == "meta" && attr(attrs, "charset").is_some();
+            let sheet = name == "link"
+                && attr(attrs, "rel").map_or(false, |r| r.split_whitespace().any(|w| w == "stylesheet"));
+            !(name == "title" || charset || sheet)
+        })
+        .map(|(a, b)| xml[spans[a].0..spans[b].1].to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 type RawAttrs = Vec<(String, String)>;

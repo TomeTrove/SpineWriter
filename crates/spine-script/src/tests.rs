@@ -651,6 +651,21 @@ fn the_book_refuses_prompts_when_asked_directly() {
 }
 
 
+#[test]
+fn metadata_links_follow_moved_and_deleted_files() {
+    let mut p = book();
+    p.metadata.other.push(spine_epub::MetaItem {
+        name: "link".into(),
+        attrs: vec![("rel".into(), "record".into()), ("href".into(), "text/one.xhtml".into())],
+        ..Default::default()
+    });
+    apply(&mut p, Request::Move("text/one.xhtml".into(), "text/intro.xhtml".into())).unwrap();
+    let link = p.metadata.other.iter().find(|i| i.name == "link").unwrap();
+    assert!(link.attrs.iter().any(|(k, v)| k == "href" && v == "text/intro.xhtml"), "{:?}", link.attrs);
+    apply(&mut p, Request::Delete("text/intro.xhtml".into())).unwrap();
+    assert!(!p.metadata.other.iter().any(|i| i.name == "link"));
+}
+
 fn with_package_links(mut p: Project) -> Project {
     p.assets.push(Asset { media_type: Some("application/smil+xml".into()), ..Asset::new("media/one.smil", b"<smil/>".to_vec()) });
     p.metadata.package.links = vec![spine_epub::ItemLink {
@@ -702,4 +717,71 @@ fn moving_and_deleting_update_bindings_and_collections() {
     assert!(!bindings.contains("mediaType"), "{bindings}");
     assert!(!p.metadata.package.collections[0].contains("text/intro.xhtml"));
     assert!(p.metadata.package.collections[0].contains("text/two.xhtml"));
+}
+
+/// An encryption declaration naming the two fonts by their `OEBPS/` paths.
+const DECLARATION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/><enc:CipherData><enc:CipherReference URI="OEBPS/fonts/a.ttf"/></enc:CipherData></enc:EncryptedData>
+<enc:EncryptedData><enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/><enc:CipherData><enc:CipherReference URI="OEBPS/fonts/c.ttf"/></enc:CipherData></enc:EncryptedData>
+</encryption>"#;
+
+/// The book with two encrypted fonts and their declaration.
+fn encrypted_book() -> Project {
+    let mut p = book();
+    p.assets.push(Asset::new("fonts/a.ttf", vec![9, 9, 9]));
+    p.assets.push(Asset::new("fonts/c.ttf", vec![8, 8, 8]));
+    p.metadata.package.files.push(spine_epub::ExtraFile {
+        path: "META-INF/encryption.xml".into(),
+        data: spine_epub::AssetData::Memory(DECLARATION.as_bytes().to_vec()),
+    });
+    p
+}
+
+fn declaration(p: &Project) -> String {
+    let file = p.metadata.package.files.iter().find(|f| f.path == "META-INF/encryption.xml");
+    String::from_utf8(file.expect("the declaration is kept").bytes().unwrap().into_owned()).unwrap()
+}
+
+#[test]
+fn moving_a_font_updates_its_encryption_declaration() {
+    let mut p = encrypted_book();
+    apply(&mut p, Request::Move("fonts/a.ttf".into(), "fonts/b.ttf".into())).unwrap();
+    let text = declaration(&p);
+    assert!(text.contains("URI=\"OEBPS/fonts/b.ttf\""), "{text}");
+    assert!(!text.contains("fonts/a.ttf"), "{text}");
+    assert!(text.contains("URI=\"OEBPS/fonts/c.ttf\""), "the other font keeps its entry");
+}
+
+#[test]
+fn deleting_a_font_removes_only_its_declaration() {
+    let mut p = encrypted_book();
+    apply(&mut p, Request::Delete("fonts/a.ttf".into())).unwrap();
+    let text = declaration(&p);
+    assert!(!text.contains("fonts/a.ttf"), "{text}");
+    assert!(text.contains("URI=\"OEBPS/fonts/c.ttf\""), "{text}");
+    assert_eq!(text.matches("<enc:EncryptedData>").count(), 1, "{text}");
+    assert_eq!(text.matches("</enc:EncryptedData>").count(), 1, "{text}");
+}
+
+#[test]
+fn the_declaration_goes_once_no_declared_font_is_left() {
+    let mut p = encrypted_book();
+    apply(&mut p, Request::Delete("fonts/a.ttf".into())).unwrap();
+    apply(&mut p, Request::Delete("fonts/c.ttf".into())).unwrap();
+    assert!(p.metadata.package.files.is_empty());
+}
+
+#[test]
+fn moving_and_deleting_update_the_other_navigation_sections() {
+    let mut p = book();
+    p.metadata.package.nav_extra = vec![
+        "<nav epub:type=\"lot\"><ol><li><a href=\"text/one.xhtml#t1\">Table</a></li></ol></nav>".into(),
+        "<nav epub:type=\"index\"><ol><li><a href=\"text/two.xhtml\">Two</a></li></ol></nav>".into(),
+    ];
+    apply(&mut p, Request::Move("text/one.xhtml".into(), "text/intro.xhtml".into())).unwrap();
+    assert!(p.metadata.package.nav_extra[0].contains("href=\"text/intro.xhtml#t1\""));
+    apply(&mut p, Request::Delete("text/two.xhtml".into())).unwrap();
+    assert_eq!(p.metadata.package.nav_extra.len(), 1, "the section that linked to the deleted file goes");
+    assert!(p.metadata.package.nav_extra[0].contains("epub:type=\"lot\""));
 }

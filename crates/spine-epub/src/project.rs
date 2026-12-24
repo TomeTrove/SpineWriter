@@ -66,6 +66,23 @@ pub struct PackageExtras {
     /// Namespace prefixes declared on the package (other than `dc`), so kept attributes such as
     /// `opf:role` keep their meaning.
     pub namespaces: Vec<(String, String)>,
+    /// Files of the original `.epub` the model keeps no other way (for example
+    /// `META-INF/encryption.xml`, or a file the manifest does not list). Written back under
+    /// the same path, as they were.
+    pub files: Vec<ExtraFile>,
+    /// The NCX's `<docAuthor>` elements as written.
+    pub ncx_doc_author: Vec<String>,
+    /// Navigation sections other than the contents, landmarks and page list (for example
+    /// `epub:type="lot"`), as written, with their links in project form.
+    pub nav_extra: Vec<String>,
+}
+
+/// A file of the original `.epub` that is written back under its own path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtraFile {
+    /// Path inside the `.epub`, e.g. `META-INF/encryption.xml`.
+    pub path: String,
+    pub data: AssetData,
 }
 
 /// The attributes of one modelled `dc:` element.
@@ -241,6 +258,22 @@ impl Source {
 
 static NEXT_SPILL: AtomicU64 = AtomicU64::new(0);
 
+/// The bytes of a file's data. Data still inside the `.epub` is read from it now.
+fn data_bytes(data: &AssetData) -> io::Result<Cow<'_, [u8]>> {
+    match data {
+        AssetData::Memory(bytes) => Ok(Cow::Borrowed(bytes)),
+        AssetData::Zipped { source, entry, .. } => Ok(Cow::Owned(read_zipped(source, entry)?)),
+        AssetData::Spilled { path, .. } => Ok(Cow::Owned(std::fs::read(path)?)),
+    }
+}
+
+impl ExtraFile {
+    /// The file's bytes. A file still inside the `.epub` is read from it now.
+    pub fn bytes(&self) -> io::Result<Cow<'_, [u8]>> {
+        data_bytes(&self.data)
+    }
+}
+
 impl Asset {
     pub fn new(href: impl Into<String>, data: Vec<u8>) -> Self {
         Asset { href: href.into(), data: AssetData::Memory(data), media_type: None, spine: None }
@@ -248,13 +281,7 @@ impl Asset {
 
     /// The file's bytes. A file still inside the `.epub` is read from it now.
     pub fn bytes(&self) -> io::Result<Cow<'_, [u8]>> {
-        match &self.data {
-            AssetData::Memory(bytes) => Ok(Cow::Borrowed(bytes)),
-            AssetData::Zipped { source, entry, .. } => {
-                Ok(Cow::Owned(read_zipped(source, entry)?))
-            }
-            AssetData::Spilled { path, .. } => Ok(Cow::Owned(std::fs::read(path)?)),
-        }
+        data_bytes(&self.data)
     }
 
     /// The size in bytes, without reading the file.
@@ -343,6 +370,12 @@ impl Project {
             if let AssetData::Zipped { source: from, entry, .. } = &mut asset.data {
                 *from = source.clone();
                 *entry = format!("OEBPS/{}", asset.href);
+            }
+        }
+        // An extra file keeps its path in the saved book, so only its source changes.
+        for extra in &mut self.metadata.package.files {
+            if let AssetData::Zipped { source: from, .. } = &mut extra.data {
+                *from = source.clone();
             }
         }
         Ok(())
