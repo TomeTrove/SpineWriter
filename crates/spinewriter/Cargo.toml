@@ -33,8 +33,8 @@ section = "editors"
 priority = "optional"
 depends = "$auto"
 assets = [
-    ["../../target/x86_64-unknown-linux-gnu/release/spinewriter", "usr/bin/", "755"],
-    ["../../target/x86_64-unknown-linux-gnu/release/spinewriter-mcp", "usr/bin/", "755"],
+    ["target/release/spinewriter", "usr/bin/", "755"],
+    ["target/release/spinewriter-mcp", "usr/bin/", "755"],
     ["../../packaging/linux/spinewriter.desktop", "usr/share/applications/", "644"],
     ["../../assets/dist/icon-512.png", "usr/share/icons/hicolor/512x512/apps/spinewriter.png", "644"],
     ["../../LICENSE", "usr/share/doc/spinewriter/", "644"],
