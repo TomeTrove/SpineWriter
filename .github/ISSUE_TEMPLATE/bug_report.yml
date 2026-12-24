@@ -1,0 +1,82 @@
+name: Bug report
+description: Something in SpineWriter does not work the way it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. The more specific the steps, the faster it can be fixed.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What went wrong?
+      description: A short description of the problem.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps, starting from opening SpineWriter.
+      placeholder: |
+        1. Open the book
+        2. Go to ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what happened instead?
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SpineWriter version
+      description: Find it in Settings → About.
+      placeholder: "for example 0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: textarea
+    id: book
+    attributes:
+      label: About the book
+      description: |
+        Where the EPUB came from, and whether the problem also happens with other books.
+        Do not attach a book you do not have the right to share. A small EPUB that reproduces the problem is welcome.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or Problems panel text
+      description: Copy any text from the Output or Problems panel.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Drag images into this box if they help.
+    validations:
+      required: false
