@@ -30,6 +30,7 @@
 
 mod export;
 mod import;
+mod obfuscation;
 mod package_refs;
 mod project;
 mod validate;
@@ -57,6 +58,8 @@ mod lazy_tests;
 pub enum EpubError {
     /// The project cannot be exported as it stands; the message says why.
     Invalid(String),
+    /// The book cannot be opened for editing; the message says why (for example DRM).
+    Unsupported(String),
     Io(std::io::Error),
     Zip(zip::result::ZipError),
 }
@@ -65,6 +68,7 @@ impl fmt::Display for EpubError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EpubError::Invalid(msg) => write!(f, "cannot export EPUB: {msg}"),
+            EpubError::Unsupported(msg) => write!(f, "cannot open EPUB: {msg}"),
             EpubError::Io(e) => write!(f, "I/O error: {e}"),
             EpubError::Zip(e) => write!(f, "zip error: {e}"),
         }

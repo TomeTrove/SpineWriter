@@ -66,6 +66,10 @@ fn import_archive(
 ) -> Result<(Project, ImportReport), EpubError> {
     let mut files = Archive::new(reader)?;
     let mut report = ImportReport::default();
+    // A protected book is refused before anything is read: saving it would write back
+    // content the editor cannot read.
+    refuse_protected(&mut files)?;
+    report.warnings.extend(container_warnings(&mut files));
 
     let opf_path = find_opf(&mut files)?;
     let mut opf = parse_opf(&text_of(&mut files, &opf_path, &mut report)?)?;
@@ -139,7 +143,13 @@ fn import_archive(
                 .push(format!("spine item {idref} is not in the manifest"));
             continue;
         };
-        if consumed.contains(&item.path) || !seen.insert(item.path.clone()) {
+        if consumed.contains(&item.path) {
+            continue;
+        }
+        if !seen.insert(item.path.clone()) {
+            report
+                .warnings
+                .push(format!("spine item {idref} is listed more than once; the repeat was dropped"));
             continue;
         }
         if is_xhtml(&item.media_type) {
@@ -277,6 +287,8 @@ fn import_archive(
     claimed.insert("META-INF/container.xml".into());
     // Paths the book writes itself. An unlisted file at one of them cannot be kept.
     let exported: HashSet<String> = final_of.values().map(|h| format!("OEBPS/{h}")).collect();
+    // The unique identifier, which the font obfuscation keys are derived from.
+    let identifier = chosen_identifier(&opf).map(|i| opf.identifiers[i].1.clone());
     let mut unlisted: Vec<String> = files.index.keys().filter(|n| !claimed.contains(*n)).cloned().collect();
     unlisted.sort();
     let mut extra_files: Vec<ExtraFile> = Vec::new();
@@ -291,8 +303,34 @@ fn import_archive(
             report.warnings.push(format!("{name} was not kept: the book writes its own file at that path"));
             continue;
         }
+        let mut declaration: Option<Vec<u8>> = None;
         if name == "META-INF/encryption.xml" {
-            let xml = String::from_utf8_lossy(&files.read(&name)?).into_owned();
+            let mut xml = String::from_utf8_lossy(&files.read(&name)?).into_owned();
+            // Obfuscated fonts are unscrambled here, so the book no longer needs their
+            // declaration. A font that cannot be unscrambled keeps its declaration.
+            let mut unlocked = 0;
+            for (algorithm, uri) in cipher_entries(&xml) {
+                let Some(href) = final_of.get(&uri) else { continue };
+                let Some(asset) = assets.iter_mut().find(|a: &&mut Asset| a.href == *href) else {
+                    continue;
+                };
+                if !files.has(&uri) {
+                    continue;
+                }
+                let scrambled = files.read(&uri)?;
+                if let Some(plain) = crate::obfuscation::unobfuscate(&algorithm, identifier.as_deref(), &scrambled) {
+                    asset.data = AssetData::Memory(plain);
+                    xml = crate::package_refs::without_declaration(&xml, &uri);
+                    unlocked += 1;
+                }
+            }
+            if unlocked > 0 {
+                report.notes.push(format!("{unlocked} obfuscated font(s) were unlocked"));
+            }
+            if unlocked > 0 && !xml.contains("CipherReference") {
+                // Every declared file is now plain, so the declaration goes.
+                continue;
+            }
             // The declaration names files by path, so it is kept only if each of them keeps its path.
             let names_kept = cipher_uris(&xml).iter().all(|uri| match final_of.get(uri) {
                 Some(href) => format!("OEBPS/{href}") == *uri,
@@ -304,14 +342,18 @@ fn import_archive(
                 );
                 continue;
             }
+            if unlocked > 0 {
+                declaration = Some(xml.into_bytes());
+            }
         }
-        let data = match &source {
+        let data = match (declaration, &source) {
+            (Some(bytes), _) => AssetData::Memory(bytes),
             // Still inside the .epub: copied from it when saved.
-            Some(source) => {
+            (None, Some(source)) => {
                 let (entry, size) = files.entry(&name)?;
                 AssetData::Zipped { source: source.clone(), entry, size }
             }
-            None => AssetData::Memory(files.read(&name)?),
+            (None, None) => AssetData::Memory(files.read(&name)?),
         };
         extra_files.push(ExtraFile { path: name, data });
     }
@@ -443,7 +485,6 @@ fn import_archive(
             "en".into()
         }
     };
-    let identifier = chosen_identifier(&opf).map(|i| opf.identifiers[i].1.clone());
     report.warnings.extend(warnings_meta);
 
     let final_by_id: HashMap<&str, &str> = items
@@ -672,6 +713,101 @@ impl Archive {
         let entry = self.zip.by_index(i)?;
         Ok((entry.name().to_string(), entry.size()))
     }
+}
+
+/// Algorithms that only scramble a font file. They are the only encryption the editor
+/// handles; anything else is DRM.
+const FONT_OBFUSCATION: [&str; 2] = ["http://ns.adobe.com/pdf/enc#RC", "http://www.idpf.org/2008/embedding"];
+
+/// Refuses a DRM-protected book: one with `META-INF/rights.xml`, or with an
+/// `encryption.xml` that uses an algorithm other than font obfuscation.
+fn refuse_protected(files: &mut Archive) -> Result<(), EpubError> {
+    if files.has("META-INF/rights.xml") {
+        return Err(EpubError::Unsupported(
+            "this book is protected by DRM (META-INF/rights.xml) and cannot be edited".into(),
+        ));
+    }
+    if files.has("META-INF/encryption.xml") {
+        let xml = String::from_utf8_lossy(&files.read("META-INF/encryption.xml")?).into_owned();
+        if let Some(method) = encryption_methods(&xml).into_iter().find(|m| !FONT_OBFUSCATION.contains(&m.as_str())) {
+            return Err(EpubError::Unsupported(format!(
+                "this book is encrypted with {method} (DRM) and cannot be edited"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Warnings about `container.xml` content the editor does not keep. The editor writes a new
+/// container with one package document, so a second one is kept as a file but not edited,
+/// and `<links>` are dropped.
+fn container_warnings(files: &mut Archive) -> Vec<String> {
+    if !files.has("META-INF/container.xml") {
+        return Vec::new();
+    }
+    let Ok(bytes) = files.read("META-INF/container.xml") else {
+        return Vec::new();
+    };
+    let xml = String::from_utf8_lossy(&bytes).into_owned();
+    let mut reader = Reader::from_str(&xml);
+    let (mut rootfiles, mut links) = (0usize, false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "rootfile") => rootfiles += 1,
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "links") => links = true,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if rootfiles > 1 {
+        out.push(format!(
+            "container.xml lists {rootfiles} package documents: the first is edited, the others are kept as files and not edited"
+        ));
+    }
+    if links {
+        out.push("container.xml's <links> were dropped: the editor writes its own container.xml".into());
+    }
+    out
+}
+
+/// The `Algorithm` of every `EncryptionMethod` element in an `encryption.xml`.
+fn encryption_methods(xml: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Start(e) | Event::Empty(e) if local_is(&e, "EncryptionMethod") => {
+                out.extend(attr(&e, "Algorithm"));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Each file an `encryption.xml` declares, with the algorithm that scrambles it. The
+/// algorithm comes from the `EncryptionMethod` that precedes the file's `CipherReference`.
+fn cipher_entries(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut algorithm = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "EncryptionMethod") => {
+                algorithm = attr(&e, "Algorithm").unwrap_or_default();
+            }
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "CipherReference") => {
+                if let Some(uri) = attr(&e, "URI") {
+                    out.push((algorithm.clone(), percent_decode(&uri)));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The file paths an `encryption.xml` names in its `CipherReference` elements.

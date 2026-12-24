@@ -233,7 +233,7 @@ fn rewrite_declaration(project: &mut crate::project::Project, edit: impl Fn(&str
 }
 
 /// The declaration without the `EncryptedData` element that names `uri`.
-fn without_declaration(text: &str, uri: &str) -> String {
+pub(crate) fn without_declaration(text: &str, uri: &str) -> String {
     let needle = format!("URI=\"{uri}\"");
     let Some(at) = text.find(&needle) else {
         return text.to_string();
