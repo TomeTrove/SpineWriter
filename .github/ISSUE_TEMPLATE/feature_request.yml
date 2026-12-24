@@ -20,11 +20,11 @@ body:
       label: Area
       options:
         - Editor
-        - EPUB open and save
+        - Reader
         - Contents and metadata
         - Scripting
-        - AI assistant (MCP)
         - Packaging and install
+        - AI assistant (MCP)
         - Other
     validations:
       required: false
