@@ -11,7 +11,7 @@ body:
     id: summary
     attributes:
       label: What went wrong?
-      description: A short description of the problem.
+      description: A short description of the problem. What did you expect, and what happened instead?
     validations:
       required: true
 
@@ -24,13 +24,6 @@ body:
         1. Open the book
         2. Go to ...
         3. ...
-    validations:
-      required: true
-
-  - type: textarea
-    id: expected
-    attributes:
-      label: What did you expect, and what happened instead?
     validations:
       required: true
 

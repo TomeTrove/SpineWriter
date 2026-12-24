@@ -8,27 +8,11 @@ body:
         Thanks for the suggestion. Describe the problem first, then the change you would like.
 
   - type: textarea
-    id: problem
-    attributes:
-      label: What problem would this solve?
-      description: What are you trying to do that is hard or impossible today?
-    validations:
-      required: true
-
-  - type: textarea
     id: change
     attributes:
-      label: What would you like SpineWriter to do?
+      label: Describe the Feature/Enhancement?
     validations:
       required: true
-
-  - type: textarea
-    id: alternatives
-    attributes:
-      label: Alternatives you have tried
-      description: Workarounds or other tools, if any.
-    validations:
-      required: false
 
   - type: dropdown
     id: area
@@ -44,3 +28,20 @@ body:
         - Other
     validations:
       required: false
+    
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: What are you trying to do that is hard or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Visualize feature's UI
+      description: Please help us visualize by including a doodle or screenshot.
+    validations:
+      required: false
+
