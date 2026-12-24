@@ -5279,6 +5279,7 @@ version = "0.0.0"
 dependencies = [
  "encoding_rs",
  "quick-xml 0.37.5",
+ "sha1",
  "spine-doc",
  "uuid",
  "zip",

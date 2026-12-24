@@ -18,4 +18,4 @@ pub use ops::{
     adjacent_cell, add_row_for_tab, cell_grid, in_cell, insert_blocks, insert_table, link_at, position_of_id,
     table_edit, table_span, CellAt, TableEdit, MAX_TABLE,
 };
-pub use xhtml::{from_xhtml, to_xhtml, ParseError};
+pub use xhtml::{from_xhtml, head_of, to_xhtml, ParseError};

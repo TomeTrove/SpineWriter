@@ -21,7 +21,7 @@ use crate::export::{PENDING_ID, RESERVED};
 use crate::package_refs::import_refs;
 use crate::project::{
     DcAttrs, Landmark, PageTarget,
-    Asset, AssetData, Chapter, ItemLink, MetaItem, Metadata, PackageExtras, Project, Source, SpineSlot, TocEntry,
+    Asset, AssetData, Chapter, ExtraFile, ItemLink, MetaItem, Metadata, PackageExtras, Project, Source, SpineSlot, TocEntry,
 };
 use crate::EpubError;
 
@@ -66,6 +66,10 @@ fn import_archive(
 ) -> Result<(Project, ImportReport), EpubError> {
     let mut files = Archive::new(reader)?;
     let mut report = ImportReport::default();
+    // A protected book is refused before anything is read: saving it would write back
+    // content the editor cannot read.
+    refuse_protected(&mut files)?;
+    report.warnings.extend(container_warnings(&mut files));
 
     let opf_path = find_opf(&mut files)?;
     let mut opf = parse_opf(&text_of(&mut files, &opf_path, &mut report)?)?;
@@ -139,7 +143,13 @@ fn import_archive(
                 .push(format!("spine item {idref} is not in the manifest"));
             continue;
         };
-        if consumed.contains(&item.path) || !seen.insert(item.path.clone()) {
+        if consumed.contains(&item.path) {
+            continue;
+        }
+        if !seen.insert(item.path.clone()) {
+            report
+                .warnings
+                .push(format!("spine item {idref} is listed more than once; the repeat was dropped"));
             continue;
         }
         if is_xhtml(&item.media_type) {
@@ -266,6 +276,98 @@ fn import_archive(
         });
     }
 
+    // 6b. Files the model keeps no other way go back as they were: the encryption
+    // declaration, and any file the manifest does not list. Everything the book defines
+    // (chapters, files, contents, the package) is claimed above and is not repeated here.
+    let mut claimed: HashSet<String> = chapter_entries.iter().map(|(p, _)| p.clone()).collect();
+    claimed.extend(asset_entries.iter().map(|(p, _)| p.clone()));
+    claimed.extend(consumed.iter().cloned());
+    claimed.insert(opf_path.clone());
+    claimed.insert("mimetype".into());
+    claimed.insert("META-INF/container.xml".into());
+    // Paths the book writes itself. An unlisted file at one of them cannot be kept.
+    let exported: HashSet<String> = final_of.values().map(|h| format!("OEBPS/{h}")).collect();
+    // The unique identifier, which the font obfuscation keys are derived from.
+    let identifier = chosen_identifier(&opf).map(|i| opf.identifiers[i].1.clone());
+    let mut unlisted: Vec<String> = files.index.keys().filter(|n| !claimed.contains(*n)).cloned().collect();
+    unlisted.sort();
+    let mut extra_files: Vec<ExtraFile> = Vec::new();
+    for name in unlisted {
+        if name == "META-INF/signatures.xml" {
+            report.notes.push(
+                "META-INF/signatures.xml was left out: a signature no longer matches once the book is edited".into(),
+            );
+            continue;
+        }
+        if exported.contains(&name) {
+            report.warnings.push(format!("{name} was not kept: the book writes its own file at that path"));
+            continue;
+        }
+        let mut declaration: Option<Vec<u8>> = None;
+        if name == "META-INF/encryption.xml" {
+            let mut xml = String::from_utf8_lossy(&files.read(&name)?).into_owned();
+            // Obfuscated fonts are unscrambled here, so the book no longer needs their
+            // declaration. A font that cannot be unscrambled keeps its declaration.
+            let mut unlocked = 0;
+            for (algorithm, uri) in cipher_entries(&xml) {
+                let Some(href) = final_of.get(&uri) else { continue };
+                let Some(asset) = assets.iter_mut().find(|a: &&mut Asset| a.href == *href) else {
+                    continue;
+                };
+                if !files.has(&uri) {
+                    continue;
+                }
+                let scrambled = files.read(&uri)?;
+                if let Some(plain) = crate::obfuscation::unobfuscate(&algorithm, identifier.as_deref(), &scrambled) {
+                    asset.data = AssetData::Memory(plain);
+                    xml = crate::package_refs::without_declaration(&xml, &uri);
+                    unlocked += 1;
+                }
+            }
+            if unlocked > 0 {
+                report.notes.push(format!("{unlocked} obfuscated font(s) were unlocked"));
+            }
+            if unlocked > 0 && !xml.contains("CipherReference") {
+                // Every declared file is now plain, so the declaration goes.
+                continue;
+            }
+            // The declaration names files by path, so it is kept only if each of them keeps its path.
+            let names_kept = cipher_uris(&xml).iter().all(|uri| match final_of.get(uri) {
+                Some(href) => format!("OEBPS/{href}") == *uri,
+                None => files.has(uri) && !consumed.contains(uri) && *uri != opf_path,
+            });
+            if !names_kept {
+                report.warnings.push(
+                    "META-INF/encryption.xml was left out: a file it describes is renamed or missing".into(),
+                );
+                continue;
+            }
+            if unlocked > 0 {
+                declaration = Some(xml.into_bytes());
+            }
+        }
+        let data = match (declaration, &source) {
+            (Some(bytes), _) => AssetData::Memory(bytes),
+            // Still inside the .epub: copied from it when saved.
+            (None, Some(source)) => {
+                let (entry, size) = files.entry(&name)?;
+                AssetData::Zipped { source: source.clone(), entry, size }
+            }
+            (None, None) => AssetData::Memory(files.read(&name)?),
+        };
+        extra_files.push(ExtraFile { path: name, data });
+    }
+    if !extra_files.is_empty() {
+        let shown: Vec<&str> = extra_files.iter().take(5).map(|f| f.path.as_str()).collect();
+        let more = extra_files.len().saturating_sub(shown.len());
+        report.notes.push(format!(
+            "{} file(s) the editor does not model kept as they were: {}{}",
+            extra_files.len(),
+            shown.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() }
+        ));
+    }
+
     // 7. Cover: must be one of the image files.
     let cover = match &cover_zip {
         None => None,
@@ -289,6 +391,13 @@ fn import_archive(
         .chain(asset_entries.iter().map(|(p, _)| p))
         .map(|p| (p.clone(), final_of[p].clone()))
         .collect();
+    // The NCX's author entries are kept whichever contents file the book uses: export writes
+    // an NCX beside the nav, so a saved book reads them back from it.
+    let mut ncx_authors: Vec<String> = Vec::new();
+    if let Some(ncx) = ncx {
+        ncx_authors = elements_named(&text_of(&mut files, &ncx.path, &mut report)?, "docAuthor");
+    }
+    let mut nav_extras: Vec<String> = Vec::new();
     let mut dropped = 0;
     let toc = match (nav, ncx) {
         (Some(nav), _) => {
@@ -310,6 +419,11 @@ fn import_archive(
         let text = text_of(&mut files, &nav.path, &mut report)?;
         landmark_links = resolved_links(parse_nav_of(&text, "landmarks"), &dir_of(&nav.path), &chapter_final, &mut dropped_links);
         page_links = resolved_links(parse_nav_of(&text, "page-list"), &dir_of(&nav.path), &chapter_final, &mut dropped_links);
+        // Other navigation sections keep their links in the form the book wrote them.
+        nav_extras = other_navs(&text)
+            .iter()
+            .map(|raw| rewrite_attrs(raw, &|r: &str| fix_ref(&final_of, &nav.path, "nav.xhtml", r)))
+            .collect();
     }
     if page_links.is_empty() {
         if let Some(ncx) = ncx {
@@ -371,7 +485,6 @@ fn import_archive(
             "en".into()
         }
     };
-    let identifier = chosen_identifier(&opf).map(|i| opf.identifiers[i].1.clone());
     report.warnings.extend(warnings_meta);
 
     let final_by_id: HashMap<&str, &str> = items
@@ -386,11 +499,23 @@ fn import_archive(
     let (mut package, missing) = package_from(&opf, &href_of);
     package.landmarks = landmarks;
     package.page_list = page_list;
+    package.files = extra_files;
+    package.ncx_doc_author = ncx_authors;
+    package.nav_extra = nav_extras;
     fill_dc(&opf, &mut package);
     let links_kept = package.links.len();
     let extra_identifiers = other_identifiers(&opf);
     let mut other = opf.other;
     other.extend(extra_identifiers);
+    // A metadata `<link>` names a file relative to the package; it follows the file's final name.
+    for item in other.iter_mut().filter(|i| i.name == "link") {
+        for (key, value) in item.attrs.iter_mut() {
+            if key == "href" && !value.contains(':') {
+                let fixed = fix_ref(&final_of, &opf_path, "", value.as_str());
+                *value = fixed;
+            }
+        }
+    }
     link_refines(&mut other, &href_of);
     let kept = other.len();
 
@@ -493,7 +618,7 @@ fn parse_chapters(
             Err(err) => (
                 Document {
                     blocks: vec![Block::Raw(body_of(&input.xml))],
-                    ..Default::default()
+                    ..spine_doc::head_of(&input.xml).unwrap_or_default()
                 },
                 Some(format!(
                     "{} is not well-formed XHTML ({}); its body is kept as one raw block",
@@ -588,6 +713,110 @@ impl Archive {
         let entry = self.zip.by_index(i)?;
         Ok((entry.name().to_string(), entry.size()))
     }
+}
+
+/// Algorithms that only scramble a font file. They are the only encryption the editor
+/// handles; anything else is DRM.
+const FONT_OBFUSCATION: [&str; 2] = ["http://ns.adobe.com/pdf/enc#RC", "http://www.idpf.org/2008/embedding"];
+
+/// Refuses a DRM-protected book: one with `META-INF/rights.xml`, or with an
+/// `encryption.xml` that uses an algorithm other than font obfuscation.
+fn refuse_protected(files: &mut Archive) -> Result<(), EpubError> {
+    if files.has("META-INF/rights.xml") {
+        return Err(EpubError::Unsupported(
+            "this book is protected by DRM (META-INF/rights.xml) and cannot be edited".into(),
+        ));
+    }
+    if files.has("META-INF/encryption.xml") {
+        let xml = String::from_utf8_lossy(&files.read("META-INF/encryption.xml")?).into_owned();
+        if let Some(method) = encryption_methods(&xml).into_iter().find(|m| !FONT_OBFUSCATION.contains(&m.as_str())) {
+            return Err(EpubError::Unsupported(format!(
+                "this book is encrypted with {method} (DRM) and cannot be edited"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Warnings about `container.xml` content the editor does not keep. The editor writes a new
+/// container with one package document, so a second one is kept as a file but not edited,
+/// and `<links>` are dropped.
+fn container_warnings(files: &mut Archive) -> Vec<String> {
+    if !files.has("META-INF/container.xml") {
+        return Vec::new();
+    }
+    let Ok(bytes) = files.read("META-INF/container.xml") else {
+        return Vec::new();
+    };
+    let xml = String::from_utf8_lossy(&bytes).into_owned();
+    let mut reader = Reader::from_str(&xml);
+    let (mut rootfiles, mut links) = (0usize, false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "rootfile") => rootfiles += 1,
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "links") => links = true,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if rootfiles > 1 {
+        out.push(format!(
+            "container.xml lists {rootfiles} package documents: the first is edited, the others are kept as files and not edited"
+        ));
+    }
+    if links {
+        out.push("container.xml's <links> were dropped: the editor writes its own container.xml".into());
+    }
+    out
+}
+
+/// The `Algorithm` of every `EncryptionMethod` element in an `encryption.xml`.
+fn encryption_methods(xml: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Start(e) | Event::Empty(e) if local_is(&e, "EncryptionMethod") => {
+                out.extend(attr(&e, "Algorithm"));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Each file an `encryption.xml` declares, with the algorithm that scrambles it. The
+/// algorithm comes from the `EncryptionMethod` that precedes the file's `CipherReference`.
+fn cipher_entries(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut algorithm = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "EncryptionMethod") => {
+                algorithm = attr(&e, "Algorithm").unwrap_or_default();
+            }
+            Ok(Event::Start(e) | Event::Empty(e)) if local_is(&e, "CipherReference") => {
+                if let Some(uri) = attr(&e, "URI") {
+                    out.push((algorithm.clone(), percent_decode(&uri)));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The file paths an `encryption.xml` names in its `CipherReference` elements.
+fn cipher_uris(xml: &str) -> Vec<String> {
+    xml.split("CipherReference URI=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(|uri| percent_decode(uri))
+        .collect()
 }
 
 /// The package document: the `container.xml` rootfile, else the first `.opf`.
@@ -1434,6 +1663,7 @@ fn rewrite_document(
     for css in &mut doc.stylesheets {
         *css = fix(css.as_str());
     }
+    doc.head_extra = rewrite_attrs(&doc.head_extra, &fix);
     for block in &mut doc.blocks {
         match block {
             Block::Image { src, .. } => *src = fix(src.as_str()),
@@ -1546,6 +1776,66 @@ fn rewrite_bytes(bytes: Vec<u8>, f: impl Fn(&str) -> String) -> Vec<u8> {
     } else {
         rewritten.into_bytes()
     }
+}
+
+/// Each element called `name` in `xml`, as written (`<name …>…</name>` or `<name …/>`).
+fn elements_named(xml: &str, name: &str) -> Vec<String> {
+    let open = format!("<{name}");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find(&open) {
+        let after = &rest[at + open.len()..];
+        // Only the element itself, not a longer name that starts the same way.
+        if !after.chars().next().is_some_and(|c| c.is_whitespace() || c == '>' || c == '/') {
+            rest = after;
+            continue;
+        }
+        let Some(tag_end) = after.find('>') else {
+            break;
+        };
+        let end = if after[..tag_end].ends_with('/') {
+            at + open.len() + tag_end + 1
+        } else {
+            let close = format!("</{name}>");
+            let Some(c) = after.find(&close) else {
+                break;
+            };
+            at + open.len() + c + close.len()
+        };
+        out.push(rest[at..end].to_string());
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// The `<nav>` elements other than the contents, landmarks and page list, as written.
+fn other_navs(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find("<nav") {
+        let after_name = &rest[at + "<nav".len()..];
+        let Some(close) = rest[at..].find("</nav>").map(|e| at + e + "</nav>".len()) else {
+            break;
+        };
+        // A `<nav…>` tag, not a longer name, whose type is not one the model keeps itself.
+        if after_name.chars().next().is_some_and(|c| c.is_whitespace() || c == '>') {
+            let element = &rest[at..close];
+            let tag = &element[..element.find('>').unwrap_or(element.len())];
+            let kinds = tag
+                .split("epub:type=\"")
+                .nth(1)
+                .and_then(|v| v.split('"').next())
+                .unwrap_or("");
+            let modelled = kinds
+                .split_whitespace()
+                .any(|k| matches!(k, "toc" | "landmarks" | "page-list"));
+            if !modelled {
+                out.push(element.to_string());
+            }
+        }
+        rest = &rest[close..];
+    }
+    out
 }
 
 /// The body of a document, used when its markup cannot be read as XHTML.
@@ -1834,6 +2124,7 @@ pub fn apply_package_file(project: &mut Project, path: &str, text: &str) -> Resu
                 .into_iter()
                 .map(|(kind, label, href)| Landmark { kind, label, href })
                 .collect();
+            project.metadata.package.nav_extra = other_navs(text);
             let pages = links_from_book(project, parse_nav_of(text, "page-list"));
             project.metadata.package.page_list = pages
                 .into_iter()
@@ -1844,6 +2135,7 @@ pub fn apply_package_file(project: &mut Project, path: &str, text: &str) -> Resu
         "OEBPS/toc.ncx" => {
             check_xml(text, "toc.ncx")?;
             project.toc = toc_from_book(project, parse_ncx(text));
+            project.metadata.package.ncx_doc_author = elements_named(text, "docAuthor");
             let pages = links_from_book(project, parse_ncx_pages(text));
             project.metadata.package.page_list = pages
                 .into_iter()
@@ -1925,8 +2217,13 @@ fn apply_opf(project: &mut Project, mut opf: Opf) -> Result<(), EpubError> {
     opf.bindings = opf.bindings.take().map(|raw| import_refs(&raw, &by_id, &|path| path.to_string()));
     opf.collections = opf.collections.iter().map(|raw| import_refs(raw, &by_id, &|path| path.to_string())).collect();
     let (landmarks, page_list) = (m.package.landmarks.clone(), m.package.page_list.clone());
+    let files = std::mem::take(&mut m.package.files);
+    let (ncx_authors, nav_extras) = (m.package.ncx_doc_author.clone(), m.package.nav_extra.clone());
     m.package = package_from(&opf, &by_id).0;
     m.package.page_list = page_list;
+    m.package.files = files;
+    m.package.ncx_doc_author = ncx_authors;
+    m.package.nav_extra = nav_extras;
     m.package.landmarks = if opf.guide_present {
         guide_landmarks(&opf.guide, &kept_files)
     } else {

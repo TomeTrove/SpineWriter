@@ -81,32 +81,26 @@ pub fn write_epub<W: Write + Seek>(project: &Project, out: W) -> Result<W, EpubE
     zip.start_file("META-INF/container.xml", deflated)?;
     zip.write_all(CONTAINER_XML.as_bytes())?;
 
+    let mut written: HashSet<String> =
+        HashSet::from(["mimetype".to_string(), "META-INF/container.xml".to_string()]);
     for (path, text) in package_documents(project, &identifier, &modified) {
-        zip.start_file(format!("OEBPS/{path}"), deflated)?;
+        let name = format!("OEBPS/{path}");
+        written.insert(name.clone());
+        zip.start_file(name, deflated)?;
         zip.write_all(text.as_bytes())?;
     }
-    // Each source .epub is opened once, however many of its assets are copied.
+    // Each source .epub is opened once, however many of its files are copied.
     let mut sources: HashMap<PathBuf, zip::ZipArchive<BufReader<File>>> = HashMap::new();
     for asset in &project.assets {
         let name = format!("OEBPS/{}", asset.href);
-        match &asset.data {
-            AssetData::Zipped { source, entry, .. } => {
-                // Still inside its .epub: the compressed bytes are copied as they are, so
-                // nothing is inflated and deflated again.
-                source.check()?;
-                let archive = open_source(&mut sources, &source.path)?;
-                let index = archive.index_for_name(entry).ok_or_else(|| {
-                    EpubError::Invalid(format!("{entry} is missing from {}", source.path.display()))
-                })?;
-                zip.raw_copy_file_rename(archive.by_index_raw(index)?, name)?;
-            }
-            _ => {
-                // Images, fonts and audio are already compressed; storing them avoids
-                // spending time to shrink them again.
-                let method = if is_compressed_media(&asset.href) { stored } else { deflated };
-                zip.start_file(name, method)?;
-                copy_asset(asset, &mut zip)?;
-            }
+        written.insert(name.clone());
+        write_file(&mut zip, &mut sources, name, &asset.data, is_compressed_media(&asset.href))?;
+    }
+    // Files the model keeps no other way go back as they were. A path the book writes
+    // itself is left out, so no name is written twice.
+    for extra in &project.metadata.package.files {
+        if written.insert(extra.path.clone()) {
+            write_file(&mut zip, &mut sources, extra.path.clone(), &extra.data, is_compressed_media(&extra.path))?;
         }
     }
     Ok(zip.finish()?)
@@ -135,17 +129,42 @@ fn is_compressed_media(href: &str) -> bool {
     )
 }
 
-/// Streams an in-memory or spilled asset's bytes into the book being written. Spilled
-/// ones are read from their file, so they are not held in memory whole. Lazy assets are
-/// raw-copied by the caller instead.
-fn copy_asset<W: Write>(asset: &Asset, out: &mut W) -> Result<(), EpubError> {
-    match &asset.data {
+/// Writes one file of the book under `name`. A lazy file is copied as it is stored in its
+/// source; anything else is streamed in, and stored rather than deflated when `compressed`.
+fn write_file<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    sources: &mut HashMap<PathBuf, zip::ZipArchive<BufReader<File>>>,
+    name: String,
+    data: &AssetData,
+    compressed: bool,
+) -> Result<(), EpubError> {
+    if let AssetData::Zipped { source, entry, .. } = data {
+        // Still inside its .epub: the compressed bytes are copied as they are, so nothing
+        // is inflated and deflated again.
+        source.check()?;
+        let archive = open_source(sources, &source.path)?;
+        let index = archive.index_for_name(entry).ok_or_else(|| {
+            EpubError::Invalid(format!("{entry} is missing from {}", source.path.display()))
+        })?;
+        zip.raw_copy_file_rename(archive.by_index_raw(index)?, name)?;
+        return Ok(());
+    }
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    zip.start_file(name, if compressed { stored } else { deflated })?;
+    copy_data(data, zip)
+}
+
+/// Streams an in-memory or spilled file's bytes into the book being written. Spilled
+/// ones are read from their file, so they are not held in memory whole.
+fn copy_data<W: Write>(data: &AssetData, out: &mut W) -> Result<(), EpubError> {
+    match data {
         AssetData::Memory(bytes) => out.write_all(bytes)?,
         AssetData::Spilled { path, .. } => {
             std::io::copy(&mut File::open(path)?, out)?;
         }
         AssetData::Zipped { .. } => {
-            return Err(EpubError::Invalid("a lazy asset is copied from its source".into()));
+            return Err(EpubError::Invalid("a lazy file is copied from its source".into()));
         }
     }
     Ok(())
@@ -623,11 +642,12 @@ fn nav_xhtml(project: &Project) -> String {
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n\
 <html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"{lang}\">\n\
 <head>\n<meta charset=\"utf-8\"/>\n<title>Contents</title>\n</head>\n\
-<body>\n<nav epub:type=\"toc\" id=\"toc\">\n<h1>Contents</h1>\n{list}</nav>\n{landmarks}{pages}</body>\n</html>\n",
+<body>\n<nav epub:type=\"toc\" id=\"toc\">\n<h1>Contents</h1>\n{list}</nav>\n{landmarks}{pages}{extra}</body>\n</html>\n",
         lang = esc(&project.metadata.language),
         list = nav_list(&toc_entries(project)),
         landmarks = landmarks_nav(&project.metadata.package.landmarks),
         pages = pages_nav(&project.metadata.package.page_list),
+        extra = project.metadata.package.nav_extra.iter().map(|n| format!("{n}\n")).collect::<String>(),
     )
 }
 
@@ -668,9 +688,10 @@ fn toc_ncx(project: &Project, identifier: &str) -> String {
 <ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n\
 <head>\n<meta name=\"dtb:uid\" content=\"{uid}\"/>\n<meta name=\"dtb:depth\" content=\"{depth}\"/>\n\
 <meta name=\"dtb:totalPageCount\" content=\"0\"/>\n<meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n</head>\n\
-<docTitle><text>{title}</text></docTitle>\n<navMap>\n{points}</navMap>\n{pages}</ncx>\n",
+<docTitle><text>{title}</text></docTitle>\n{authors}<navMap>\n{points}</navMap>\n{pages}</ncx>\n",
         uid = esc(identifier),
         title = esc(&project.metadata.title),
+        authors = project.metadata.package.ncx_doc_author.iter().map(|a| format!("{a}\n")).collect::<String>(),
         pages = page_list_ncx(&project.metadata.package.page_list),
     )
 }
@@ -820,6 +841,17 @@ fn check(p: &Project) -> Result<(), String> {
         return Err("the book has no chapters".into());
     }
 
+    for extra in &p.metadata.package.files {
+        let path = extra.path.as_str();
+        let unsafe_path = path.is_empty()
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path.split('/').any(|part| part.is_empty() || part == "..")
+            || path == "mimetype";
+        if unsafe_path {
+            return Err(format!("{path} cannot be written as a file of the book"));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let hrefs = p
         .chapters
@@ -906,14 +938,16 @@ fn check(p: &Project) -> Result<(), String> {
     Ok(())
 }
 
-/// Every table-of-contents entry must point at a chapter in the book.
+/// Every table-of-contents entry must point at a file in the book: a chapter, or another
+/// file the book keeps (a non-spine XHTML page imports as one).
 fn check_toc(entries: &[TocEntry], p: &Project) -> Result<(), String> {
     for entry in entries {
         // A section has no target of its own, so there is nothing to check.
         if !entry.href.is_empty() {
             let file = entry.href.split('#').next().unwrap_or("");
-            if !p.chapters.iter().any(|c| c.href == file) {
-                return Err(format!("contents entry points outside the chapters: {}", entry.href));
+            let kept = p.chapters.iter().any(|c| c.href == file) || p.assets.iter().any(|a| a.href == file);
+            if !kept {
+                return Err(format!("contents entry points outside the book: {}", entry.href));
             }
         }
         check_toc(&entry.children, p)?;
@@ -1176,14 +1210,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_toc_entries_outside_the_chapters() {
+    fn contents_entries_must_name_a_file_in_the_book() {
         let mut p = project();
         p.toc = vec![TocEntry {
-            label: "Image".into(),
-            href: "images/cover.svg".into(),
+            label: "Missing".into(),
+            href: "images/missing.svg".into(),
             children: vec![],
         }];
-        assert!(write_epub(&p, Cursor::new(Vec::new())).is_err());
+        assert!(write_epub(&p, Cursor::new(Vec::new())).is_err(), "no such file in the book");
+        // A file the book keeps (not only a chapter) may be a contents target.
+        p.toc[0].href = "images/cover.svg".into();
+        assert!(write_epub(&p, Cursor::new(Vec::new())).is_ok(), "a kept file");
     }
 
     #[test]

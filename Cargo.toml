@@ -4,7 +4,7 @@ members = ["crates/spine-doc", "crates/spine-epub", "crates/spine-format", "crat
 
 [workspace.package]
 edition = "2021"
-version = "0.0.0"
+version = "0.0.1"
 license = "GPL-3.0-only"
 repository = "https://github.com/TomeTrove/SpineWriter"
 

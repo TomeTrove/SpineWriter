@@ -43,6 +43,10 @@ pub struct Document {
     pub body_attrs: Attrs,
     /// `href`s of `<link rel="stylesheet">` elements in the chapter's `<head>`.
     pub stylesheets: Vec<String>,
+    /// Elements of the `<head>` the model does not keep (for example `<meta http-equiv>`,
+    /// `<style>`, `<script>`), as written, one after another. The title, the charset and the
+    /// stylesheet links are written from the fields above instead.
+    pub head_extra: String,
     pub blocks: Vec<Block>,
     /// The text this chapter was read from (empty for a new chapter). The writer uses it to
     /// write back the parts that have not changed; see [`Source`].

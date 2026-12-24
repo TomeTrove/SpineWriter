@@ -438,7 +438,19 @@ fn move_file(project: &mut Project, from: &str, to: &str) -> Result<(), String> 
     for raw in &mut package.collections {
         *raw = spine_epub::retarget_refs(raw, from, to);
     }
+    for raw in &mut package.nav_extra {
+        *raw = spine_epub::retarget_hrefs(raw, from, to);
+    }
+    // Metadata links name files by href.
+    for item in project.metadata.other.iter_mut().filter(|i| i.name == "link") {
+        for (key, value) in item.attrs.iter_mut() {
+            if key == "href" {
+                retarget_href(value, from, to);
+            }
+        }
+    }
     retarget_toc(&mut project.toc, from, to);
+    spine_epub::retarget_encryption(project, from, to);
     Ok(())
 }
 
@@ -492,7 +504,14 @@ fn delete(project: &mut Project, href: &str) -> Result<(), String> {
     for raw in &mut package.collections {
         *raw = spine_epub::forget_refs(raw, href);
     }
+    // A contents section that links to a deleted file goes with it.
+    package.nav_extra.retain(|raw| !spine_epub::refers_to_href(raw, href));
+    // A metadata link to a deleted file goes with it.
+    project.metadata.other.retain(|item| {
+        !(item.name == "link" && item.attrs.iter().any(|(k, v)| k == "href" && names_file(v, href)))
+    });
     prune_toc(&mut project.toc, href);
+    spine_epub::forget_encryption(project, href);
     Ok(())
 }
 
