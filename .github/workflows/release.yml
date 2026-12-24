@@ -1,10 +1,14 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds every platform and publishes a GitHub Release.
-# Running the workflow by hand builds the same artifacts without publishing them.
+# Releases come from the version in Cargo.toml (the workspace `version`):
+#  - Merging to main with a new version creates the tag v<version> and publishes a GitHub Release.
+#    Merges that keep the version, or leave it at 0.0.0, publish nothing.
+#  - Pushing a tag such as v0.1.0 builds every platform and publishes a GitHub Release.
+#  - Running the workflow by hand builds the same artifacts without publishing them.
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -14,22 +18,53 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+      build: ${{ steps.read.outputs.build }}
+      publish: ${{ steps.read.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
       - name: Work out the release version
         id: read
         run: |
-          # A tag such as v0.2.0 sets the version; a manual run uses Cargo.toml's.
+          build=true
+          publish=false
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            # A tag such as v0.2.0 sets the version and is always published.
             version="${GITHUB_REF_NAME#v}"
+            tag="$GITHUB_REF_NAME"
+            publish=true
           else
             version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+            tag="v$version"
+            if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+              # A merge to main publishes only a version that has no tag yet.
+              if [ "$version" = "0.0.0" ]; then
+                echo "Cargo.toml still says 0.0.0: no release"
+                build=false
+              elif git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null 2>&1; then
+                echo "$tag already exists: no release"
+                build=false
+              else
+                git tag "$tag" "$GITHUB_SHA"
+                git push origin "refs/tags/$tag"
+                publish=true
+              fi
+            fi
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "build=$build"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
 
   contributors:
+    needs: version
+    if: needs.version.outputs.build == 'true'
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -48,6 +83,7 @@ jobs:
 
   build:
     needs: [version, contributors]
+    if: needs.version.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -138,7 +174,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.version.outputs.publish == 'true'
     needs: [version, build]
     runs-on: ubuntu-22.04
     permissions:
@@ -158,4 +194,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --title "SpineWriter $GITHUB_REF_NAME" --generate-notes dist/*
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release create "$TAG" --title "SpineWriter $TAG" --generate-notes dist/*
